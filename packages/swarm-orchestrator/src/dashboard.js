@@ -510,12 +510,15 @@ export async function createDashboardServer({
           update: readJson(path.join(swarmHome(), "update-check.json")),
           notifyEnabled,
         };
+        const live = supervisor && typeof supervisor.getBoardLiveAgents === "function"
+          ? supervisor.getBoardLiveAgents(state.project || rawProject || null, state.swarm || "default", state)
+          : null;
         return send(
           res,
           200,
           "application/json",
           JSON.stringify({
-            ...snapshot(state),
+            ...snapshot(state, live),
             wave,
             managerPrompt: buildManagerPrompt({
               project: state.project || u.searchParams.get("project") || null,
@@ -1107,7 +1110,7 @@ function crew(d) {
     const job = a.task
       ? '<div class="t"><span class="mono">#' + a.task.id + "</span> " + esc(a.task.title) + '</div><div class="rule"><i style="width:' + a.task.progress + '%"></i></div><div class="d num">' + a.task.progress + "%" + (a.task.eta ? " · eta " + esc(a.task.eta) : "") + " · claimed " + rel(a.task.claimedAt) + " ago · last update " + rel(a.task.progressAt) + " ago</div>"
       : '<div class="d">' + esc(a.state) + (a.waitingUntil ? " · waiting in a call until " + clock(a.waitingUntil) : "") + "</div>";
-    const overdue = a.task && Date.now() - Date.parse(a.task.progressAt || a.task.claimedAt) > 2 * HEARTBEAT;
+    const overdue = a.task && !a.liveStreaming && Date.now() - Date.parse(a.task.progressAt || a.task.claimedAt) > 2 * HEARTBEAT;
     const extra = [
       a.lastAction ? 'last action <span class="mono">' + esc(a.lastAction.tool) + "</span> " + esc(a.lastAction.target) + " · " + rel(a.lastAction.at) + " ago" : "",
       overdue ? '<span class="owe">progress update overdue</span>' : "",

@@ -1325,6 +1325,25 @@ export class SwarmSupervisor {
     });
   }
 
+  getBoardLiveAgents(project, swarm, state, nowMs = Date.now()) {
+    const sidebarFresh = Array.isArray(this.lastSidebarEntries)
+      && this.lastSidebarAt > 0
+      && nowMs - this.lastSidebarAt < 60_000
+      && Boolean(this.lastBridgeHealth?.ok && this.lastBridgeHealth?.authorized);
+    const streamingAgents = new Set();
+    if (!sidebarFresh || !state?.agents) return { sidebarFresh, streamingAgents };
+    const ops = this.store.readBoardOps(project || null, swarm || "default");
+    const convMap = ops?.conversationIdByAgent || {};
+    const genericNames = new Set(["manager", "worker", "reviewer", "agent", "assistant"]);
+    for (const name of Object.keys(state.agents)) {
+      const mappedId = convMap?.[name] || convMap?.[name.toLowerCase()];
+      if (genericNames.has(name.toLowerCase()) && !mappedId) continue;
+      const { entry } = matchSidebarForAssignee(this.lastSidebarEntries, name, convMap);
+      if (entry?.is_in_progress) streamingAgents.add(name);
+    }
+    return { sidebarFresh, streamingAgents };
+  }
+
   reloadConfig() {
     this.config = loadSupervisorConfig({ axConfigPath: this.axConfigPath, supervisorConfigPath: this.supervisorConfigPath });
     this.bridge.baseUrl = this.config.bridgeUrl;

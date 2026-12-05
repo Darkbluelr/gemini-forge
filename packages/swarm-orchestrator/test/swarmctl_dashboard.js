@@ -8,6 +8,7 @@ import path from "node:path";
 import { runSwarmCtl } from "../src/swarmctl.js";
 import { buildManagerPrompt, buildWorkerLaunchPrompt } from "../src/launcher.js";
 import { createDashboardServer, evaluateWaveNotification, sortBoardsAsc } from "../src/dashboard.js";
+import { snapshot } from "../src/server.js";
 import { sanitizeSwarmName } from "../src/store.js";
 import { swarmNamePrefix } from "../src/launch_cli.js";
 
@@ -406,6 +407,87 @@ try {
     const forceState = JSON.parse(fs.readFileSync(path.join(proj, ".swarm", "强制结项测试.json"), "utf8"));
     assert.ok(forceState.finishedAt);
     assert.ok(forceState.events.some((e) => e.type === "finish" && e.text.includes("--force with 1 open")));
+  }
+
+  // 13. Stop-on-Idle swarmctl presence & live AX sidebar streaming merge (no false STOPPED/NEEDS ATTENTION alerts)
+  {
+    const nowMs = Date.now();
+    const isoAgo = (min) => new Date(nowMs - min * 60_000).toISOString();
+    const mockState = {
+      swarm: "实跑态校验",
+      goal: "Verify live presence",
+      project: proj,
+      round: 1,
+      createdAt: isoAgo(180),
+      rev: 1,
+      seq: { task: 2, message: 0, event: 0 },
+      agents: {
+        manager: { name: "manager", role: "manager", client: "swarmctl", status: "online", joinedAt: isoAgo(180), lastSeen: isoAgo(159) },
+        "board-mgr-1": { name: "board-mgr-1", role: "manager", client: "swarmctl", status: "online", joinedAt: isoAgo(5), lastSeen: isoAgo(4) },
+        "board-w1": { name: "board-w1", role: "worker", client: "swarmctl", status: "online", joinedAt: isoAgo(30), lastSeen: isoAgo(15) },
+        "board-w2": { name: "board-w2", role: "worker", client: "swarmctl", status: "online", joinedAt: isoAgo(30), lastSeen: isoAgo(15) },
+        "mcp-legacy": { name: "mcp-legacy", role: "worker", client: "Claude Code", status: "online", joinedAt: isoAgo(10), lastSeen: isoAgo(5) },
+      },
+      tasks: [
+        { id: 1, title: "Streaming worker task", status: "in_progress", assignee: "board-w1", progress: 40, dependsOn: [], createdAt: isoAgo(30), claimedAt: isoAgo(30), progressAt: isoAgo(15), updatedAt: isoAgo(15), notes: [] },
+        { id: 2, title: "Actually stalled worker task", status: "in_progress", assignee: "board-w2", progress: 40, dependsOn: [], createdAt: isoAgo(30), claimedAt: isoAgo(30), progressAt: isoAgo(15), updatedAt: isoAgo(15), notes: [] },
+      ],
+      locks: {},
+      notes: {},
+      messages: [],
+      events: [],
+    };
+
+    const snap = snapshot(mockState, { sidebarFresh: true, streamingAgents: new Set(["board-mgr-1", "board-w1"]) });
+    const byName = Object.fromEntries(snap.agents.map((a) => [a.name, a]));
+
+    // Stop-on-Idle initial manager (idle 159m) -> standby/left, ZERO alert
+    assert.equal(byName["manager"].presence, "left");
+    assert.match(byName["manager"].state, /standby \(stop-on-idle\)/);
+    assert.ok(!snap.alerts.some((a) => a.startsWith("manager ")), "stop-on-idle initial manager must not raise NEEDS ATTENTION");
+
+    // Closeout manager actively streaming in Gemini (4m since last swarmctl call) -> WORKING, ZERO alert
+    assert.equal(byName["board-mgr-1"].presence, "working");
+    assert.equal(byName["board-mgr-1"].liveStreaming, true);
+    assert.match(byName["board-mgr-1"].state, /running in live chat/);
+    assert.ok(!snap.alerts.some((a) => a.includes("board-mgr-1")), "streaming closeout manager must not raise NEEDS ATTENTION");
+
+    // Streaming worker quiet 15m -> WORKING, ZERO stall alert
+    assert.equal(byName["board-w1"].presence, "working");
+    assert.equal(byName["board-w1"].liveStreaming, true);
+    assert.ok(!snap.alerts.some((a) => a.includes("board-w1")), "live-streaming worker must not raise false stall alert");
+
+    // Non-streaming worker holding task quiet 15m -> real stall alert STILL preserved
+    assert.ok(snap.alerts.some((a) => a.includes("board-w2") && a.includes("#2")), "genuinely stalled worker must keep stall alert");
+
+    // Legacy MCP agent quiet 5m -> STILL flagged stopped with alert (backward compatibility)
+    assert.equal(byName["mcp-legacy"].presence, "stopped");
+    assert.ok(snap.alerts.some((a) => a.includes("mcp-legacy") && a.includes("stopped responding")));
+
+    // End-to-end getBoardLiveAgents + /api enrichment + generic-name guard
+    const srvInfo = await createDashboardServer({
+      port: 0,
+      enableWatcher: false,
+      enableSupervisor: false,
+    });
+    const coord = srvInfo.supervisor;
+    try {
+      const ops = coord.store.readBoardOps(proj, "实跑态校验");
+      ops.conversationIdByAgent = { "board-mgr-1": "sidebar.conversation.c_live_mgr" };
+      coord.store.writeBoardOps(proj, "实跑态校验", ops);
+      coord.lastBridgeHealth = { ok: true, authorized: true };
+      coord.lastSidebarAt = nowMs;
+      coord.lastSidebarEntries = [
+        { id: "sidebar.conversation.c_live_mgr", title: "项目波次收官验收", is_in_progress: true },
+        { id: "sidebar.conversation.c_other", title: "Password Manager App", is_in_progress: true },
+      ];
+      const liveInfo = coord.getBoardLiveAgents(proj, "实跑态校验", mockState, nowMs);
+      assert.equal(liveInfo.sidebarFresh, true);
+      assert.equal(liveInfo.streamingAgents.has("board-mgr-1"), true, "bound closeout manager must be detected as live streaming");
+      assert.equal(liveInfo.streamingAgents.has("manager"), false, "generic 'manager' must not falsely match unrelated chat title");
+    } finally {
+      srvInfo.server.close();
+    }
   }
 
   console.log("swarmctl & dashboard launch tests passed");

@@ -80,33 +80,52 @@ function isActive(agent) {
 }
 
 
+function isStopOnIdleCli(a) {
+  return String(a?.client || "").toLowerCase() === "swarmctl";
+}
+
+function isLiveStreaming(a, live) {
+  if (!live?.streamingAgents) return false;
+  if (live.streamingAgents instanceof Set) return live.streamingAgents.has(a.name);
+  return Array.isArray(live.streamingAgents) && live.streamingAgents.includes(a.name);
+}
+
 /** Not waiting, not holding a task, and quiet: it won't notice new work until its user nudges it. */
-function seemsStopped(state, a) {
+function seemsStopped(state, a, live = null) {
+  if (isLiveStreaming(a, live)) return false;
   if (a.status === "offline") return true;
   if (isWaiting(a) || state.tasks.some((t) => t.assignee === a.name && t.status === "in_progress")) return false;
+  // Stop-on-Idle CLI agents (swarmctl) do not long-poll; never raise false "stopped responding" alerts for them.
+  if (isStopOnIdleCli(a)) return false;
   return Date.now() - Date.parse(a.lastSeen) > IDLE_MS;
 }
 
 /** Coarse presence: what the manager needs to notice changing. */
-function presence(state, a) {
+function presence(state, a, live = null) {
+  if (isLiveStreaming(a, live)) return "working";
   if (a.status === "offline") return "left";
   if (isWaiting(a)) return "waiting";
   if (state.tasks.some((t) => t.assignee === a.name && t.status === "in_progress")) return "working";
-  return seemsStopped(state, a) ? "stopped" : "active";
+  if (isStopOnIdleCli(a)) {
+    const quiet = Date.now() - Date.parse(a.lastSeen);
+    if (live?.sidebarFresh) return quiet <= IDLE_MS ? "active" : "left";
+    return quiet <= STALE_TASK_MS ? "active" : "left";
+  }
+  return seemsStopped(state, a, live) ? "stopped" : "active";
 }
 
 /**
  * Tell the manager when an agent stops responding or comes back. Joins and leaves arrive as board activity;
  * this covers what no event marks: an agent whose turn ended quietly. One alert per change.
  */
-function presenceAlerts(state, me) {
+function presenceAlerts(state, me, live = null) {
   const alerts = [];
   for (const a of Object.values(state.agents)) {
     if (a.name === me) continue;
-    const p = presence(state, a);
+    const p = presence(state, a, live);
     const key = `presence:${a.name}:${p === "stopped" ? "stopped" : "up"}:${p === "stopped" ? a.lastSeen : ""}`;
     if (p === "stopped")
-      alerts.push({ key, text: `${a.name} has stopped responding (${agentState(state, a)}). Its app's turn probably ended: ask the user to tell ${a.name} to continue, and move its tasks if needed.` });
+      alerts.push({ key, text: `${a.name} has stopped responding (${agentState(state, a, live)}). Its app's turn probably ended: ask the user to tell ${a.name} to continue, and move its tasks if needed.` });
   }
   return alerts;
 }
@@ -130,22 +149,32 @@ export function teamText(state) {
   return out.join("\n");
 }
 
-function agentState(state, a) {
+function agentState(state, a, live = null) {
+  const streaming = isLiveStreaming(a, live);
+  const current = state.tasks.filter((t) => t.assignee === a.name && t.status === "in_progress");
+  if (streaming) {
+    return current.length
+      ? `working on ${ids(current)} (live chat streaming)`
+      : "running in live chat";
+  }
   if (a.status === "offline") return "offline";
   if (isWaiting(a)) return a.role.toLowerCase() === "manager" ? "watching the board" : "waiting for work";
   const quiet = Date.now() - Date.parse(a.lastSeen);
-  const current = state.tasks.filter((t) => t.assignee === a.name && t.status === "in_progress");
   if (current.length)
     return `working on ${ids(current)}${quiet > STALE_TASK_MS ? ` (no activity for ${minutes(quiet)}m — may be stuck or waiting for its user)` : ""}`;
+  if (isStopOnIdleCli(a)) {
+    const p = presence(state, a, live);
+    return p === "active" ? "active (stop-on-idle)" : "standby (stop-on-idle)";
+  }
   if (quiet > IDLE_MS) return `idle ${minutes(quiet)}m, not waiting for work — probably stopped`;
   return "active";
 }
 
 /** Assigned work that nobody is doing. No event fires for these, so they are computed. */
-function stallAlerts(state, me) {
+function stallAlerts(state, me, live = null) {
   const alerts = [];
   for (const a of Object.values(state.agents)) {
-    if (a.name === me || a.status === "offline" || isWaiting(a)) continue;
+    if (a.name === me || a.status === "offline" || isWaiting(a) || isLiveStreaming(a, live)) continue;
     const quiet = Date.now() - Date.parse(a.lastSeen);
     const holding = state.tasks.filter((t) => t.assignee === a.name && t.status === "in_progress");
     const queued = state.tasks.filter((t) => t.assignee === a.name && t.status === "todo");
@@ -217,12 +246,12 @@ const ago = (iso) => {
 };
 
 /** The board as plain data, for the dashboard and swarm_report. */
-export function snapshot(state) {
-  const live = state.tasks.filter((t) => t.status !== "cancelled");
-  const count = (s) => live.filter((t) => t.status === s).length;
+export function snapshot(state, live = null) {
+  const liveTasks = state.tasks.filter((t) => t.status !== "cancelled");
+  const count = (s) => liveTasks.filter((t) => t.status === s).length;
   const credit = { done: 100, review: 90 };
-  const percent = live.length
-    ? Math.round(live.reduce((n, t) => n + (credit[t.status] ?? (t.status === "in_progress" ? t.progress || 0 : 0)), 0) / live.length)
+  const percent = liveTasks.length
+    ? Math.round(liveTasks.reduce((n, t) => n + (credit[t.status] ?? (t.status === "in_progress" ? t.progress || 0 : 0)), 0) / liveTasks.length)
     : 0;
   return {
     swarm: state.swarm,
@@ -231,7 +260,7 @@ export function snapshot(state) {
     round: state.round || 1,
     finished: !!state.finishedAt,
     updatedAt: state.events.at(-1)?.at || state.createdAt,
-    totals: { tasks: live.length, done: count("done"), review: count("review"), inProgress: count("in_progress"), todo: count("todo"), blocked: count("blocked"), percent },
+    totals: { tasks: liveTasks.length, done: count("done"), review: count("review"), inProgress: count("in_progress"), todo: count("todo"), blocked: count("blocked"), percent },
     createdAt: state.createdAt,
     finishedAt: state.finishedAt || null,
     rev: state.rev,
@@ -244,8 +273,9 @@ export function snapshot(state) {
         role: a.role,
         client: a.client,
         about: a.about,
-        presence: presence(state, a),
-        state: agentState(state, a),
+        presence: presence(state, a, live),
+        state: agentState(state, a, live),
+        liveStreaming: isLiveStreaming(a, live),
         joinedAt: a.joinedAt,
         lastSeen: a.lastSeen,
         waitingUntil: isWaiting(a) ? a.waitingUntil : null,
@@ -279,7 +309,7 @@ export function snapshot(state) {
     })),
     locks: Object.entries(state.locks).map(([p, l]) => ({ path: p, by: l.by, taskId: l.taskId, at: l.at })),
     notes: Object.entries(state.notes).map(([key, n]) => ({ key, by: n.by, at: n.at, value: n.value })),
-    alerts: [...presenceAlerts(state, null), ...stallAlerts(state, null)].map((x) => x.text),
+    alerts: [...presenceAlerts(state, null, live), ...stallAlerts(state, null, live)].map((x) => x.text),
     activity: state.events.slice(-250).reverse().map((e) => ({ id: e.id, at: e.at, by: e.by, type: e.type, text: e.text })),
     messages: state.messages.slice(-300).reverse().map((m) => ({
       id: m.id,
