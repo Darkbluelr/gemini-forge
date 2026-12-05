@@ -664,8 +664,172 @@ def cmd_image(args: argparse.Namespace) -> int:
     return overall_rc
 
 
+BATCH_PARALLEL_KINDS = ("read", "refs", "tree", "run")
+BATCH_BARRIER_KINDS = ("patch", "check")
+
+
+def _self_argv(sub_args: list[str]) -> list[str]:
+    return [sys.executable, os.path.abspath(__file__), *sub_args]
+
+
+def _batch_step_argv(kind: str, spec: Any) -> tuple[list[str] | None, str | None, str]:
+    """Translate one batch step into (argv, stdin_text, label). argv=None means invalid spec."""
+    if kind == "read":
+        opts = spec if isinstance(spec, dict) else {"specs": spec}
+        specs = opts.get("specs") or []
+        if isinstance(specs, str):
+            specs = [specs]
+        if not specs:
+            return None, None, "read: empty specs"
+        argv = ["read", *map(str, specs)]
+        if opts.get("max_lines"):
+            argv += ["--max-lines", str(int(opts["max_lines"]))]
+        return _self_argv(argv), None, f"read {' '.join(map(str, specs))[:120]}"
+    if kind == "refs":
+        opts = spec if isinstance(spec, dict) else {"pattern": spec}
+        pattern = opts.get("pattern")
+        if not pattern:
+            return None, None, "refs: missing pattern"
+        argv = ["refs", str(pattern), "--scope", str(opts.get("scope", "."))]
+        for flag, key in (("--fixed", "fixed"), ("--ignore-case", "ignore_case"), ("--files", "files")):
+            if opts.get(key):
+                argv.append(flag)
+        if opts.get("context"):
+            argv += ["--context", str(int(opts["context"]))]
+        for g in opts.get("glob") or []:
+            argv += ["--glob", str(g)]
+        if opts.get("max_matches"):
+            argv += ["--max-matches", str(int(opts["max_matches"]))]
+        return _self_argv(argv), None, f"refs {pattern!r} @ {opts.get('scope', '.')}"
+    if kind == "tree":
+        opts = spec if isinstance(spec, dict) else {"scope": spec}
+        argv = ["tree", "--scope", str(opts.get("scope", "."))]
+        if opts.get("glob"):
+            argv += ["--glob", str(opts["glob"])]
+        if opts.get("depth"):
+            argv += ["--depth", str(int(opts["depth"]))]
+        if opts.get("max_files"):
+            argv += ["--max-files", str(int(opts["max_files"]))]
+        return _self_argv(argv), None, f"tree {opts.get('scope', '.')}"
+    if kind == "run":
+        cmd = spec.get("cmd") if isinstance(spec, dict) else spec
+        if not isinstance(cmd, str) or not cmd.strip():
+            return None, None, "run: empty command"
+        return ["/bin/bash", "-c", cmd], None, f"run {cmd[:120]}"
+    if kind == "patch":
+        opts = spec if isinstance(spec, dict) and "edits" in spec else {"edits": spec}
+        edits = opts.get("edits")
+        if not isinstance(edits, list) or not edits:
+            return None, None, "patch: expected non-empty edits list"
+        argv = ["patch"]
+        if opts.get("dry_run"):
+            argv.append("--dry-run")
+        if opts.get("allow_outside_cwd"):
+            argv.append("--allow-outside-cwd")
+        return _self_argv(argv), json.dumps(edits, ensure_ascii=False), f"patch {len(edits)} item(s)"
+    if kind == "check":
+        opts = spec if isinstance(spec, dict) else {"cmds": spec}
+        cmds = opts.get("cmds") or []
+        if isinstance(cmds, str):
+            cmds = [cmds]
+        if not cmds:
+            return None, None, "check: empty cmds"
+        argv = ["check"]
+        for c in cmds:
+            argv += ["-c", str(c)]
+        if opts.get("serial"):
+            argv.append("--serial")
+        if opts.get("timeout"):
+            argv += ["--timeout", str(int(opts["timeout"]))]
+        return _self_argv(argv), None, f"check {len(cmds)} cmd(s)"
+    return None, None, f"unknown step kind {kind!r}"
+
+
+def _run_batch_step(idx: int, step: Any, cwd: str | None, timeout: int, max_output: int) -> tuple[int, str]:
+    t0 = time.monotonic()
+    if not isinstance(step, dict) or len(step) != 1:
+        return 2, f"=== [{idx}] INVALID step (expected a single-key object like {{\"read\": [...]}}) ==="
+    kind, spec = next(iter(step.items()))
+    argv, stdin_text, label = _batch_step_argv(kind, spec)
+    if argv is None:
+        return 2, f"=== [{idx}] INVALID {label} ==="
+    try:
+        proc = subprocess.run(argv, cwd=cwd, input=stdin_text, capture_output=True, text=True, timeout=timeout)
+        rc = proc.returncode
+        out = "\n".join(x for x in (proc.stdout.rstrip(), proc.stderr.rstrip()) if x)
+    except subprocess.TimeoutExpired:
+        rc, out = 124, f"[TIMEOUT after {timeout}s]"
+    dt = time.monotonic() - t0
+    if kind == "run" and rc != 0:
+        out = _compact_failure(out, 35, max_output)
+    elif kind == "run":
+        lines = out.splitlines()
+        if len(lines) > max_output:
+            out = "\n".join(lines[:max_output] + [f"... [{len(lines) - max_output} more lines omitted]"])
+    status = "OK" if rc == 0 else f"rc={rc}"
+    return rc, f"=== [{idx}] {label} [{status} {dt:.2f}s] ===" + (f"\n{out}" if out else "")
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    raw_json = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        print(f"[BATCH_JSON_ERROR] {exc}", file=sys.stderr)
+        return 2
+    steps = payload.get("steps") if isinstance(payload, dict) else payload
+    if not isinstance(steps, list) or not steps:
+        print('[BATCH_SCHEMA_ERROR] expected non-empty JSON array or {"steps": [...]}', file=sys.stderr)
+        return 2
+
+    wall_t0 = time.monotonic()
+    blocks: dict[int, str] = {}
+    rcs: dict[int, int] = {}
+    skipped: set[int] = set()
+    overall_rc = 0
+    i = 0
+    n = len(steps)
+    while i < n:
+        kind = next(iter(steps[i])) if isinstance(steps[i], dict) and len(steps[i]) == 1 else None
+        if kind in BATCH_PARALLEL_KINDS:
+            # Consecutive read-only steps run concurrently in ONE tool call.
+            j = i
+            while j < n and isinstance(steps[j], dict) and len(steps[j]) == 1 and next(iter(steps[j])) in BATCH_PARALLEL_KINDS:
+                j += 1
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, j - i)) as pool:
+                futs = {
+                    pool.submit(_run_batch_step, k + 1, steps[k], args.cwd, args.timeout, args.max_output): k
+                    for k in range(i, j)
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    k = futs[fut]
+                    rcs[k], blocks[k] = fut.result()
+            i = j
+            continue
+        # Barrier step (patch/check/invalid): runs alone, after everything before it finished.
+        rcs[i], blocks[i] = _run_batch_step(i + 1, steps[i], args.cwd, args.timeout, args.max_output)
+        if rcs[i] != 0 and kind in BATCH_BARRIER_KINDS + (None,):
+            for k in range(i + 1, n):
+                skipped.add(k)
+                label = next(iter(steps[k])) if isinstance(steps[k], dict) and steps[k] else "?"
+                blocks[k] = f"=== [{k + 1}] {label} [SKIPPED: step {i + 1} failed] ==="
+            break
+        i += 1
+
+    for k in range(n):
+        if k in blocks:
+            print(blocks[k])
+        rc = rcs.get(k, 0)
+        if rc != 0 and overall_rc == 0:
+            overall_rc = rc
+    failed = sum(1 for k, rc in rcs.items() if rc != 0)
+    ok = sum(1 for rc in rcs.values() if rc == 0)
+    print(f"[BATCH_DONE {time.monotonic() - wall_t0:.2f}s steps={n} ok={ok} failed={failed} skipped={len(skipped)}]")
+    return overall_rc
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="gbatch", description="Batch read/refs/tree/atomic-patch/check/image CLI")
+    p = argparse.ArgumentParser(prog="gbatch", description="Batch read/refs/tree/atomic-patch/check/batch/image CLI")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     p_read = sub.add_parser("read", help="Batch read multiple files/line ranges concurrently")
@@ -708,6 +872,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--serial", action="store_true", help="Run commands sequentially instead of in parallel")
     p_check.add_argument("--keep-going", action="store_true")
     p_check.set_defaults(func=cmd_check)
+
+    p_batch = sub.add_parser("batch", help="Mixed read/refs/tree/run (parallel) + atomic patch + check in ONE call (JSON stdin/--file)")
+    p_batch.add_argument("--file", "-f", help="Path to JSON steps (default: stdin)")
+    p_batch.add_argument("--cwd", default=None)
+    p_batch.add_argument("--timeout", type=int, default=180, help="Per-step timeout seconds")
+    p_batch.add_argument("--max-output", type=int, default=160, help="Max lines kept per run step")
+    p_batch.set_defaults(func=cmd_batch)
 
     p_image = sub.add_parser("image", help="Offline local image diagnostics + Apple Vision OCR (bypasses Scotty view_file)")
     p_image.add_argument("paths", nargs="+", help="Image file paths (.png/.jpg/.webp/.heic)")

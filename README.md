@@ -249,6 +249,7 @@ gemini-forge/
 | **`tree`** | `gbatch tree --scope src --depth 3 --glob "*.tsx"` | 轻量目录树枚举，替代易超时的内置 `find_by_name` |
 | **`patch`** | `gbatch patch <<'JSON' ... JSON` | 两阶段跨文件原子补丁：内存全量预检，任一失配 0 写入，写盘异常整批回滚 |
 | **`check`** | `gbatch check -c "cmd1" -c "cmd2"` | 默认并发执行只读校验，尽量压在 `10s` 同步返回线内；有依赖时加 `--serial` |
+| **`batch`** | `gbatch batch <<'JSON' {"steps":[{"read":[...]},{"refs":{...}},{"run":"..."},{"patch":[...]},{"check":[...]}]} JSON` | 一次工具调用跑完「读→搜→改→测」：连续只读步骤并行，`patch` 原子屏障，失败后续步骤自动跳过；桌面 App 的 `run_command` 全局串行排队，合并调用直接省掉整轮模型往返 |
 | **`image`** | `gbatch image shot1.png shot2.png` | 调用原生 Apple `Vision` 进行中英双语 OCR（输出 `[x%,y%]` 坐标）+ 主题/主色调/黑白屏检测，纯离线 `~0.66s` |
 
 ### 2. `packages/swarm-orchestrator`（零 MCP 多窗编排与 `SwarmSupervisor`）

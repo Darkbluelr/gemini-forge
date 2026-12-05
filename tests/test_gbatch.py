@@ -131,6 +131,59 @@ class TestGBatch(unittest.TestCase):
         self.assertEqual(r_stop.returncode, 7)
         self.assertNotIn("SHOULD_NOT_RUN", r_stop.stdout)
 
+    def test_batch_parallel_reads_then_patch_then_check(self):
+        import time
+        steps = {
+            "steps": [
+                {"read": ["a.ts:1-2"]},
+                {"refs": {"pattern": "alpha", "scope": "."}},
+                {"run": "sleep 0.5 && echo RUN_A"},
+                {"run": "sleep 0.5 && echo RUN_B"},
+                {"patch": [{"path": "a.ts", "target": "alpha = 1", "replacement": "alpha = 7"}]},
+                {"check": ["grep -q 'alpha = 7' a.ts && echo '1 passed'"]},
+            ]
+        }
+        t0 = time.monotonic()
+        r = run_gb(["batch"], cwd=self.root, stdin_text=json.dumps(steps))
+        dt = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        # Output stays in step order, every step reported
+        for i in range(1, 7):
+            self.assertIn(f"=== [{i}] ", out)
+        self.assertLess(out.index("=== [1] "), out.index("=== [6] "))
+        self.assertIn("export const alpha = 1;", out, "read step must see the pre-patch content")
+        self.assertNotIn("node_modules", out)
+        self.assertIn("RUN_A", out)
+        self.assertIn("RUN_B", out)
+        self.assertIn("[PATCH_OK]", out)
+        self.assertIn("[PASS", out)
+        self.assertIn("[BATCH_DONE", out)
+        self.assertIn("alpha = 7", (self.root / "a.ts").read_text(encoding="utf-8"))
+        # The two 0.5s run steps share the read-only parallel group
+        self.assertLess(dt, 2.5, f"read-only steps should run concurrently, took {dt:.2f}s")
+
+    def test_batch_patch_failure_skips_following_steps(self):
+        orig = (self.root / "a.ts").read_text(encoding="utf-8")
+        steps = [
+            {"patch": [{"path": "a.ts", "target": "DOES_NOT_EXIST", "replacement": "x"}]},
+            {"check": ["echo SHOULD_NOT_RUN"]},
+        ]
+        r = run_gb(["batch"], cwd=self.root, stdin_text=json.dumps(steps))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("[PATCH_ABORTED]", r.stdout)
+        self.assertIn("SKIPPED", r.stdout)
+        self.assertNotIn("SHOULD_NOT_RUN\n", r.stdout.split("SKIPPED")[0])
+        self.assertEqual((self.root / "a.ts").read_text(encoding="utf-8"), orig)
+
+    def test_batch_rejects_bad_schema(self):
+        r = run_gb(["batch"], cwd=self.root, stdin_text="{}")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("BATCH_SCHEMA_ERROR", r.stderr)
+        r2 = run_gb(["batch"], cwd=self.root, stdin_text=json.dumps([{"read": ["a.ts"], "run": "x"}]))
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("INVALID", r2.stdout)
+
     def test_image_diagnostics_blank_detection_and_missing_file(self):
         import json
         import struct

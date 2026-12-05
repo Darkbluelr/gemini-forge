@@ -12,6 +12,7 @@
     * 检索与目录：`gbatch refs <pattern> --scope <dir>`、`gbatch tree --scope <dir>`
     * 跨文件原子改码：`gbatch patch <<'JSON' ... JSON`
     * 并发校验：`gbatch check -c "cmd1" -c "cmd2"`（默认并发压进 10 秒同步返回，减少 `command_status` 轮询；有前后依赖时加 `--serial`）
+    * 一次调用混合批处理：`gbatch batch <<'JSON' {"steps":[{"read":["a.ts:1-80"]},{"refs":{"pattern":"Foo","scope":"src"}},{"patch":[...]},{"check":["<test>"]}]} JSON`（只读步骤并行、patch 原子、失败即停）；同一轮只发 1 个 `run_command`，后台命令用 `command_status` 且 `WaitDurationSeconds=45`
     * 离线读图/截图诊断：`gbatch image shot1.png shot2.png`（本地 Apple Vision OCR + 黑白屏/主题/坐标诊断，0 网络依赖；仅当网络正常且需像素级美学评审时才对图片使用 `view_file`）。
 ```
 

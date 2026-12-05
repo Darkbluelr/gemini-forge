@@ -25,6 +25,14 @@ Execute ALL high-frequency local coding actions through built-in `run_command` c
    - Run independent read-only checks together in 1 turn: `gbatch check -c "<cmd1>" -c "<cmd2>"` (runs in **parallel by default** to stay under the ~10–13s synchronous cutoff and returns a noise-free failure digest; pass `--serial` only when a later command depends on an earlier one).
 5. **Zero Dead MCP Probing — NEVER call `list_mcp`**:
    - Do not probe or depend on disabled external MCP servers. All local reads, searches, atomic patches, image diagnostics, and checks go directly through `run_command` + `gbatch`.
+6. **Mixed One-Call Batch — collapse read → search → edit → verify into ONE tool call**:
+   - `gbatch batch <<'JSON'` + `{"steps":[{"read":["a.ts:1-120","b.ts"]},{"refs":{"pattern":"useFoo","scope":"src"}},{"run":"git status --short"},{"patch":[{"path":"a.ts","target":"...","replacement":"..."}]},{"check":["<scoped test>","<typecheck>"]}]}` + `JSON`.
+   - Consecutive `read`/`refs`/`tree`/`run` steps execute **in parallel**; `patch` is an atomic barrier (0 files touched on mismatch); steps after a failed `patch`/`check` are skipped. Output stays in step order with `[BATCH_DONE ...]`.
+   - Every tool call costs a full model round-trip (~15s of thinking). Fewer, fatter calls beat many small ones; plan the whole reconnaissance or the whole edit+verify in one batch whenever the inputs are known.
+7. **One `run_command` per turn — NEVER emit several `run_command` calls in the same turn**:
+   - The desktop app runs every command through a serialized ~0.5s pre-spawn gate shared by ALL chats, so parallel `run_command` calls just queue one after another (plus extra gate cost each). Merge them into a single `gbatch batch` / `gbatch check` call instead.
+8. **Long commands — wait once, wait long**:
+   - Use `WaitMsBeforeAsync: 10000` for builds/tests. If the command still goes to the background, call `command_status` with `WaitDurationSeconds: 45` (the maximum), and only call it again if it is still running. NEVER poll with short waits.
 </tool_execution_protocol>
 
 <phase_state_machine>
@@ -107,5 +115,6 @@ Execute non-trivial coding tasks as a 5-phase loop with **severity-based backtra
   - Use `/opt/homebrew/bin/swarmctl` via `run_command` (NEVER call `list_mcp` or old Swarm MCP tools; NEVER use `--swarm default`).
   - Before editing files, register locks via `swarmctl lock --project "<abs_path>" --swarm "<name>" --agent "<agent>" --task <id> <files...>`. Respect cross-board active lock conflicts (work on unlocked files first; only use `--allow-shared` after re-reading latest content via `gbatch read` for genuinely disjoint edits to shared files).
   - As Manager: derive a concise task name as `--swarm "<name>"`, run `swarmctl join --project "<abs_path>" --swarm "<name>" --agent manager --role manager --goal "..."`, save shared contracts via `swarmctl note-set`, and batch-create disjoint tasks (with `depends_on` for waves) in ONE `swarmctl create` JSON call.
+  - **Worker turn contract**: When working a swarm task, the LAST action of every turn must be `swarmctl done --task <id> ...` (or `--status blocked` with the real reason) and you must see the `[SWARM_DONE]` receipt. Never end a turn with only a summary report, and never leave "run `swarmctl status` to confirm" as the next step.
   - **HARD STOP-ON-IDLE (0 quota burn)**: Immediately end your turn after creating tasks (or whenever `swarmctl claim` returns `[SWARM_IDLE]` / `NEXT_RUNNABLE=0`). Tell the user the exact board name and Wave 1 count so they can launch the wave on `http://127.0.0.1:56432`. NEVER loop, sleep, or poll.
 </subagent_and_cloud_boundary>

@@ -100,6 +100,7 @@ export function buildManagerCloseoutPrompt({ name = "manager-closeout", project,
     `   - 若有 blocked 任务或遗留收尾项，确认真实根因并就地收口、拆出最小修复项，或明确汇报需我拍板的阻塞点。`,
     `   - 若全部任务均已 done 且末项任务结果已包含完整 Gate 验证通过证据，直接做定向核查/抽验即可，无需盲目重跑耗时全仓大套件；发现缺口再补最小范围校验。`,
     `   - 严禁在既有目标之外临时发散新需求或 P2/P3 扩展项。`,
+    `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把读/搜/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
     `3. 所有有效任务验收通过且无未解阻塞后，通过 \`/opt/homebrew/bin/swarmctl finish${baseFlags} --summary "<终验结论与验证退出码>"\` 正式结项，然后直接总结回复结束本轮。`,
   );
   return lines.join("\n");
@@ -127,6 +128,7 @@ export function buildWorkerLaunchPrompt({ name, role = "worker", project, swarm 
         `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明；如果输出包含 \`[SWARM_IDLE]\`，说明当前暂无可领任务，直接回复结束本轮即可。`,
         `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> <文件路径...>\` 登记要修改的文件。`,
         `3. 严禁调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`（避免云端上传与大仓检索超时）：代码阅读/检索/改码/校验全部统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / patch / check），查看截图或图片使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
+        `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把读/搜/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
         `4. 验证通过后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --summary "<改动说明与验证退出码>"\` 提交结单，看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status blocked），禁止只写总结汇报而不结单，也不要把"运行 swarmctl status 核实结单"留作下一步。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
         `5. 若本机命令通道临时断连，暂停等待我回复继续即可，不必把已完成的工作标为 blocked；若遇真实代码或环境阻塞，用 \`swarmctl done${baseFlags} --task <id> --status blocked --summary "..."\` 汇报后结束。`,
       );
