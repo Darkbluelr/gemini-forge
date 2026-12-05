@@ -1,7 +1,7 @@
 # Gemini Forge
 
 <p align="center">
-  <strong>High-Throughput Engineering Toolkit for Gemini Desktop App (macOS)</strong><br/>
+  <strong>把官方 macOS Gemini Desktop App（任务模式）武装成日常编码主力</strong><br/>
   Batch CLI · Offline Apple Vision OCR · Zero-MCP Multi-Window Swarm · Automated Supervisor · Native macOS AX Bridge
 </p>
 
@@ -13,28 +13,92 @@
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue.svg" />
 </p>
 
-> 基于对 macOS Gemini Desktop App 诊断日志（`diagnostic*.log`）的定量剖析与 **5,000+ 次生产级工具调用** 实测，整理而成的一套完整开源工程工具集。  
-> 提供**全量源码 + 一键安装脚本 + 6 份可复制给 AI 自动执行配置的提示词**，既支持单窗口高吞吐编码，也支持最多 12~15 路并行的零 MCP 多窗口协同与自动调度闭环。
+> 官方 Gemini Desktop App 自带旗舰模型与充裕订阅额度，但默认用于中大型项目编码时，受限于串行工具派发、读文件走云端上传、大仓搜索超时、缺少多窗并行协同以及频繁审批中断，体验与 **Antigravity / Claude Code / Codex** 等专业编码 Agent 存在明显代差。  
+> **Gemini Forge** 基于对 `diagnostic*.log` 诊断日志的定量剖析与 **5,000+ 次生产级工具调用** 实测，用一套纯本地开源工具链补齐这些短板——**既可轻量单窗当编码主力，也可按需开启多窗并行与 0%→100% 自动调度闭环**。
 
 ---
 
 ## 目录
 
+- [为什么用 Gemini Forge](#为什么用-gemini-forge)
+- [安全与风控说明](#安全与风控说明)
 - [性能基准对比](#性能基准对比)
 - [系统架构](#系统架构)
 - [快速开始](#快速开始)
 - [AI 自动配置提示词库](#ai-自动配置提示词库)
 - [仓库目录结构](#仓库目录结构)
 - [核心模块说明](#核心模块说明)
-- [客户端底层机制剖析（8 项日志实证）](#客户端底层机制剖析8-项日志实证)
+- [客户端底层机制剖析](#客户端底层机制剖析)
 - [环境体检与日志诊断](#环境体检与日志诊断)
-- [安全边界与致谢](#安全边界与致谢)
+- [致谢与许可](#致谢与许可)
+
+---
+
+## 为什么用 Gemini Forge
+
+### 装完之后，与 Antigravity 的体验差距有多小？
+
+很多人尝试用 Gemini Desktop App 写项目后很快放弃，不是模型不够强，而是**默认工具链路太慢、太容易断**。Gemini Forge 不魔改客户端，而是通过「单次命令折叠批量读写改验 + 离线读图 + 零 MCP 多窗协同 + 后台安全桥接」，把日常高频编码体验拉到与 Antigravity 同一个量级：
+
+| 编码能力维度 | 默认 Gemini Desktop App | **Gemini Forge 改造后** | 专业编码 Agent（如 Antigravity） |
+| :--- | :--- | :--- | :--- |
+| **读代码与跨文件改码** | `1/1` 串行调用；`view_file` 走云端上传（中位 `3.61s`） | **`gbatch` 单轮并发读多文件 + 原子跨文件补丁**（单次均值 `0.41s`，耗时降 **76%**） | 原生多工具并行读写与编辑 |
+| **大仓检索与目录浏览** | 内置 `grep_search` 超时率 `14.7%` | **`gbatch refs / tree`**（封装 `ripgrep` 毫秒返回，自动忽略依赖与锁文件，**0 超时**） | 原生 `ripgrep` / LSP 检索 |
+| **测试、类型检查与 Lint** | 超过 `10s` 转后台，频繁 `command_status` 空等 | **`gbatch check` 默认并发执行**，把多项只读检查压进 `10s` 同步返回，只输出失败摘要 | 内置终端快速回显 |
+| **前端截图与 UI 验收** | 附件走云端上传，代理分流异常时易 100% 失败 | **`gbatch image` 纯离线 Apple Vision OCR（`~0.66s`）** + 代理对齐后原生上传 **100%** 稳定 | 内置浏览器与视觉检查 |
+| **多任务并行（对标 Subagent）** | 仅单窗；挂外部 MCP 轮询 1 小时烧光配额 | **零 MCP `swarmctl` + 实时 Web 看板 + 跨看板文件锁 + Stop-on-Idle（等待 0 配额消耗）** | 原生 Subagent / 多代理编排 |
+| **长任务续航与审批体验** | 撞 120 步或断流就停住；弹窗全靠手动反复点 | **`SwarmSupervisor` 自动续跑 / 换新窗 / 终验结项** + **`GeminiAXBridge` 后台无侵入安全审批** | 内置自动执行策略与长程任务 |
+| **订阅成本与模型能力** | 直接用现有 Gemini 订阅额度 | **继续直接吃 Gemini 订阅额度**，无需额外按量购买高价编码 API | 各自独立订阅或按量计费 |
+
+> **坦诚说明差异**：Gemini Desktop App 本身不是 IDE，因此不会像 Antigravity 那样自带内联 Diff 编辑器或内置浏览器面板；此外原生 Apple Vision OCR 与 AX Bridge 面向 macOS。但在**真实工程交付（需求开发、模块重构、Bug 定位、单测与类型检查闭环、多波次并行推进）**上，装完 Gemini Forge 后的 Gemini Desktop App 已经完全可以作为日常主力编码工具使用。
+
+### 按需分层启用（不强制全家桶）
+
+你可以完全按自己的习惯和风险偏好选择启用哪一层：
+
+- **档位 1 · 轻量单窗主力（推荐大多数人起步）**：运行 `./scripts/install.sh --gbatch-only` + 导入 Skill + 写入项目 `GEMINI.md`。**零常驻守护进程、零 UI 自动化、零辅助功能权限**，100% 人工交互，立刻获得 76% 工具提速、大仓 0 超时和离线读图能力。
+- **档位 2 · 多窗协同 + 无人值守闭环**：运行 `./scripts/install.sh --with-daemon` 并启动 `GeminiAXBridge.app`。把大型需求拆成互斥波次交给多个窗口并行开发，由 Web 看板、`SwarmSupervisor` 与后台安全审批接管繁琐重复操作。
+
+---
+
+## 安全与风控说明
+
+在安装任何能执行本地命令或辅助点击的工具前，安全边界必须讲透。Gemini Forge 按**三道独立防线**设计，全部源码开源可审计：
+
+### 1. 本机执行与代码安全（Fail-Closed，绝不盲放高危操作）
+
+- **高危操作永久硬拦截**：`GeminiAXBridge` 内置高危安全黑名单与 `BridgeSafetyGuard`，即使开启后台自动审批，也**永久拦截**以下操作并交由人工确认：
+  - 破坏性 Shell / Git 命令：`rm -rf`、`git push`、`git reset --hard`、`git clean`、`git checkout --`、`sudo`、`curl | sh`、`npm publish`、`DROP TABLE`、`killall`、`shutdown` 等；
+  - 敏感凭据与系统路径：`~/.ssh`、`.env`、`.aws`、`.git/hooks`、`/etc/`、路径穿越 `../`；
+  - 敏感界面与非开发工具：含密码框（`AXSecureTextField`）的弹窗、系统设置/钥匙串进程，以及邮件、日历、信息、通讯录、AppleScript、浏览器填表与支付类工具；
+  - **自动跳过过度授权**：永远不点击 `Always allow` / `始终允许`，仅处理单次确认。
+- **双审批模式热切换**：菜单栏可随时在 `blacklist_only`（默认：安全开发操作自动放行，高危项硬拦截）与更保守的 **`strict` 严格白名单模式**（仅放行已登记的只读工具与白名单命令前缀，其余全部暂停等你确认）之间切换。
+- **原子改码与工作区隔离**：`gbatch patch` 默认拒绝修改当前工作目录之外的文件，写入前全量内存预检（任一失配 **0 写入**），写盘异常整批回滚；`swarmctl lock` 与内置 Skill 共同防止并发窗口覆盖彼此改动或误跑破坏性 Git 命令。
+
+### 2. 数据隐私与本地通信安全（纯本地、零遥测）
+
+- **零遥测、零云端中转**：本仓库不收集任何使用数据，不含任何私有地址或第三方统计。
+- **减少本地源码外传**：代码阅读与截图诊断默认由 `gbatch read` / `gbatch image` 在本机直接完成，不再每次把本地文件上传到 Google Scotty 服务器。
+- **严格回环监听与鉴权**：所有本地 HTTP 服务仅绑定 `127.0.0.1`，绝不暴露局域网或公网：
+  - Swarm Dashboard (`127.0.0.1:56432`)：写操作接口强制 CSRF Token 与 `Origin` 校验；
+  - AX Bridge (`127.0.0.1:56433`)：强制 `~/.swarm-mcp/ax-bridge.token`（`0600` 权限）Bearer Token 鉴权。
+- **凭据最小暴露**：可选的轻量决策模型配置仅写入本地 `chmod 600` 的 `config.json`（已加入 `.gitignore`），状态接口 `/api/supervisor/state` 永不回显 API Key。
+
+### 3. 账号合规与风控建议
+
+本方案仅驱动**未修改的官方 macOS Gemini Desktop App**，**不抽取 OAuth Token、不搭建第三方 API 反代、不做多号池轮询**。但多窗高并发自动化仍会形成区别于人工单窗的流量特征，建议按以下实践控制风险：
+
+1. **按需选择自动化程度**：若对自动化零容忍，仅安装 `./scripts/install.sh --gbatch-only`（纯本地批处理 CLI，零 UI 自动化，100% 人工操作）。
+2. **隔离主力个人账号**：开启多窗无人值守调度时，不要使用绑定核心个人数据（Gmail / Drive / 照片）的主力 Google 账号，建议使用独立正常订阅账号。
+3. **固定单一干净出口 IP**：务必按 [`prompts/02-network-and-proxy-setup.md`](./prompts/02-network-and-proxy-setup.md) 手动固定单一稳定节点并关闭测速自动切换；多窗并发建议优先使用独享静态干净 IP，避免在万人共用节点上持续高并发运行。
+4. **合理控制并发与节流**：`SwarmSupervisor` 默认并发上限设为 **6 路**（日常推荐 **4 ~ 6 路**，避免长期满载撞击 5 小时配额墙）；`GeminiAXBridge` 默认已启用 `1000 ~ 3800ms` 审批随机延迟与 `12 次/分钟` 频率上限。
+5. **正确理解 `3p_tool_sybill_policy` / `POLICY_DECISION_DENY`**：该报错来自 Google 客户端工具调用防间接提示词注入安全分类器对**单个会话上下文**（如超长上下文压缩或含大量规则指令的文件内容）的误判保护，**并非账号风控封禁**；`SwarmSupervisor` 会拉黑该旧会话并最多自动换 **1 次**干净新窗恢复，若同一任务在新窗内再次命中则暂停交人工核查具体文件内容。
 
 ---
 
 ## 性能基准对比
 
-在大型 TypeScript / Python / Rust 仓库中直接使用 Gemini Desktop App（Task Mode），主要瓶颈来自五个方面：`1/1` 串行工具派发、`view_file` 走 Scotty 云端上传、大仓内置搜索超时、外部 MCP 轮询空转以及代理分流脑裂导致的断流与上传失败。
+以下数据来自对大型 TypeScript / Python / Rust 仓库中 **5,000+ 次真实工具调用** 的 `diagnostic*.log` 逐行统计：
 
 | 指标 | 默认内置工具 + 多 MCP | Gemini Forge（`gbatch` + `swarmctl` + `Supervisor` + 稳态 TUN） |
 | :--- | :--- | :--- |
@@ -102,20 +166,22 @@ flowchart TB
 环境要求：macOS 13+（Apple Silicon / Intel）、Xcode Command Line Tools（`swiftc`）、Python 3.10+、Node.js 18+，建议安装 `ripgrep`（`brew install ripgrep`）。
 
 ```bash
-# 1. 安装全套组件 + 编译原生 Swift 二进制 + 注册 LaunchAgent
-#    （如只需单窗口批处理，改用 ./scripts/install.sh --gbatch-only）
+# 选项 1（轻量单窗主力，零常驻服务/零 UI 自动化）：
+./scripts/install.sh --gbatch-only
+
+# 选项 2（完整版：含多窗编排、实时看板 LaunchAgent 与 GeminiAXBridge.app）：
 ./scripts/install.sh --with-daemon
 
-# 2. 启动原生无障碍桥接服务（首次请在 系统设置 -> 隐私与安全性 -> 辅助功能 勾选 GeminiAXBridge）
+# 若选择完整版，启动原生无障碍桥接服务（首次请在 系统设置 -> 隐私与安全性 -> 辅助功能 勾选 GeminiAXBridge）
 open packages/ax-bridge/GeminiAXBridge.app
 
-# 3. 全链路体检（依赖、二进制、常驻服务、AX 授权及 6 个 Google 核心域名 TLS）
+# 全链路体检（依赖、二进制、常驻服务、AX 授权及 Google 核心域名 TLS）
 ./scripts/doctor.sh
 
-# 4. 在 Gemini Desktop App 中完成基础设置：
-#    - 左侧「自定义 -> Skills」上传 skill/gemini-engineering.zip（停用冲突旧 Skill）
-#    - 停用冗余本地 MCP，将规则模板写入项目根目录 GEMINI.md（见 templates/GEMINI-snippet.md）
-#    - 浏览器访问 http://127.0.0.1:56432 打开看板与 Supervisor 控制台
+# 在 Gemini Desktop App 中完成基础设置：
+# - 左侧「自定义 -> Skills」上传 skill/gemini-engineering.zip（停用冲突旧 Skill）
+# - 停用冗余本地 MCP，将规则模板写入项目根目录 GEMINI.md（见 templates/GEMINI-snippet.md）
+# - 完整版可在浏览器访问 http://127.0.0.1:56432 打开看板与 Supervisor 控制台
 ```
 
 ---
@@ -156,7 +222,7 @@ gemini-forge/
 ├── prompts/                                    # 6 份开箱即用的 AI 自动配置提示词
 ├── scripts/
 │   ├── install.sh                              # macOS 一键安装器（支持 --with-daemon / --gbatch-only）
-│   ├── doctor.sh                               # 全链路依赖、服务与 Google 6 域名 TLS 体检
+│   ├── doctor.sh                               # 全链路依赖、服务与 Google 核心域名 TLS 体检
 │   ├── uninstall.sh                            # 安全卸载脚本
 │   └── gemini-log-audit.mjs                    # Gemini Desktop App 诊断日志流式分析器
 ├── skill/
@@ -186,23 +252,26 @@ gemini-forge/
 | **`image`** | `gbatch image shot1.png shot2.png` | 调用原生 Apple `Vision` 进行中英双语 OCR（输出 `[x%,y%]` 坐标）+ 主题/主色调/黑白屏检测，纯离线 `~0.66s` |
 
 ### 2. `packages/swarm-orchestrator`（零 MCP 多窗编排与 `SwarmSupervisor`）
-* **`swarmctl` CLI**：通过内置 `run_command` 读写 `.swarm/<board>.json`，执行 `join` / `create` / `claim` / `lock` / `progress` / `done` / `finish`，彻底移除 MCP 轮询空转。
-* **跨看板活跃锁防护**：`swarmctl lock` 扫描同项目所有未结项看板的活跃锁（默认 fail-closed 原子拦截，自动放行已结项/已完成/`>90m` 僵尸锁，并支持显式 `--allow-shared` 共享编辑留痕）。
-* **实时看板 (`http://127.0.0.1:56432`)**：
-  * 下拉列表按完成度从低到高（`0% → 100% ✓`）稳定升序排列，结合侧边栏实时流式状态准确区分 `跑 / 停`；
-  * 顶部展示 `Gemini实跑 X · 看板占槽 Y/6`，支持单看板级「自动调度 / 仅观测」切换、跨看板锁冲突告警与决策卡片。
-* **`SwarmSupervisor`（0%→100% 自动调度器）**：通过 AX Bridge 0ms 缓存感知会话存活与不可变 `conversationId`，自动续跑 120 步停流会话、催补 `swarmctl done`、释放死锁并开启洁净新会话接管、自动推进下一波并在全部完成时唤醒终验 Manager 完成 `swarmctl finish`。
+
+- **`swarmctl` CLI**：通过内置 `run_command` 读写 `.swarm/<board>.json`，执行 `join` / `create` / `claim` / `lock` / `progress` / `done` / `finish`，彻底移除 MCP 轮询空转。
+- **跨看板活跃锁防护**：`swarmctl lock` 扫描同项目所有未结项看板的活跃锁（默认 fail-closed 原子拦截，自动放行已结项/已完成/`>90m` 僵尸锁，并支持显式 `--allow-shared` 共享编辑留痕）。
+- **实时多项目看板 (`http://127.0.0.1:56432`)**：
+  - 自动发现本地工作区项目并支持浏览器顶部一键切换项目或通过 `+ 项目` 添加目录；
+  - 看板列表按完成度从低到高（`0% → 100% ✓`）稳定升序排列，结合侧边栏实时流式状态准确区分 `跑 / 停`；
+  - 顶部展示 `Gemini实跑 X · 看板占槽 Y/6`，支持单看板级「自动调度 / 仅观测」切换、跨看板锁冲突告警与决策卡片。
+- **`SwarmSupervisor`（0%→100% 自动调度器）**：通过 AX Bridge 0ms 缓存感知会话存活与不可变 `conversationId`，自动续跑 120 步停流会话、催补 `swarmctl done`、释放死锁并开启洁净新会话接管、自动推进下一波并在全部完成时唤醒终验 Manager 完成 `swarmctl finish`。
 
 ### 3. `packages/ax-bridge`（`GeminiAXBridge.app`）
-* 基于 macOS `AXUIElement` / `AXObserver` / `AXPress` 的原生后台服务，不移动鼠标、不抢占焦点；
-* 内置高危安全黑名单与 `BridgeSafetyGuard`（拦截 `rm -rf`、`git push`、`reset --hard`、`sudo`、敏感凭据路径及邮件/日历/支付类危险操作）；
-* 仅监听 `127.0.0.1:56433`（`~/.swarm-mcp/ax-bridge.token` Bearer 鉴权），提供 `/health`、0ms 内存缓存 `/sidebar`、`/inspect-chat`、`/reply-chat` 与 TCC 代理 `/launch-workers`。
+
+- 基于 macOS `AXUIElement` / `AXObserver` / `AXPress` 的原生后台服务，不移动鼠标、不抢占焦点；
+- 内置高危安全黑名单与 `BridgeSafetyGuard`，支持 `blacklist_only` / `strict` 双模式热切换；
+- 仅监听 `127.0.0.1:56433`（`~/.swarm-mcp/ax-bridge.token` Bearer 鉴权），提供 `/health`、0ms 内存缓存 `/sidebar`、`/inspect-chat`、`/reply-chat` 与 TCC 代理 `/launch-workers`。
 
 ---
 
-## 客户端底层机制剖析（8 项日志实证）
+## 客户端底层机制剖析
 
-以下结论均来自对 `~/Library/Caches/com.google.GeminiMacOS/Logs/diagnostic*.log` 的逐行统计：
+以下 8 项结论均来自对 `~/Library/Caches/com.google.GeminiMacOS/Logs/diagnostic*.log` 的逐行统计：
 
 1. **任务模式后端固定 `1/1` 串行派发工具**：100% 请求均为 `Received tool call with 1 function`。提速只能通过 **Tool Collapsing**——在单次 `run_command` 中完成批量操作。
 2. **`view_file` 读本地代码会先上传至 Google Scotty 服务器**：约 87% 调用走云端上传（中位 `3.61s`、P90 `8.26s`），网络抖动时极易超时。代码/文本统一走 `gbatch read`，截图优先走离线 `gbatch image`。
@@ -218,7 +287,7 @@ gemini-forge/
 ## 环境体检与日志诊断
 
 ```bash
-# 全链路依赖、服务、AX 授权与 Google 6 域名 TLS 检查
+# 全链路依赖、服务、AX 授权与 Google 核心域名 TLS 检查
 ./scripts/doctor.sh
 
 # 流式分析当日 Gemini Desktop App 诊断日志（支持 --minutes 60）
@@ -236,21 +305,7 @@ node scripts/gemini-log-audit.mjs
 
 ---
 
-## 账号安全与风控隔离建议
+## 致谢与许可
 
-本方案仅驱动未修改的官方 macOS Gemini Desktop App，不抽取 OAuth Token、不搭建第三方 API 反代，也不做多号池轮询。但多窗高并发自动化仍会形成区别于人工单窗的流量特征，建议按以下实践控制风险：
-
-1. **隔离主力账号**：不要用绑定核心个人数据（Gmail / Drive / 照片）的主力 Google 账号长期运行多窗无人值守自动化；建议使用独立正常订阅账号。
-2. **优先干净固定出口 IP**：务必按 [`prompts/02-network-and-proxy-setup.md`](./prompts/02-network-and-proxy-setup.md) 手动固定单一节点并关闭测速自动切换；多窗高并发场景建议优先使用独享静态干净 IP，避免在万人共用机场节点上持续高并发运行。
-3. **按需分层启用、控制日常并发**：
-   - 仅追求单窗提速与稳定性时，直接安装 `./scripts/install.sh --gbatch-only`（零 UI 自动化，100% 人工交互）；
-   - 开启 `SwarmSupervisor` 多窗协作时，日常推荐将并发窗口控制在 **4 ~ 6 路**，避免 24 小时连续满载撞击 5h 配额墙；`GeminiAXBridge` 默认配置已采用 `1000 ~ 3800ms` 审批随机延迟与 `12 次/分钟` 频率上限。
-4. **正确理解 `3p_tool_sybill_policy` / `POLICY_DECISION_DENY`**：该提示源自 Google 客户端工具调用防间接提示词注入安全分类器对**单个会话上下文**（如长上下文压缩或含大量规则指令的文件内容）的误判拦截，用于保护本机不被恶意文本劫持执行命令，并非账号风控封禁；`SwarmSupervisor` 会拉黑该旧会话并最多自动换 **1 次**干净新窗恢复，若同一任务在新窗内再次命中则暂停并交人工核查具体提示词或文件内容。
-
----
-
-## 安全边界与致谢
-
-- 仓库不含任何真实 API Key、Token、代理订阅或私仓路径；运行期配置与鉴权令牌均以 `0600` 权限仅留存本地并已加入 `.gitignore`。
-- 所有本地 HTTP 服务严格绑定 `127.0.0.1`，绝不暴露公网。
+- 本项目基于 [MIT License](./LICENSE) 开源。
 - `packages/swarm-orchestrator` 基于 MIT 协议的 [Pratik-3706/swarm_mcp](https://github.com/Pratik-3706/swarm_mcp) 扩展构建。
