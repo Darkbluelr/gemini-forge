@@ -3543,6 +3543,7 @@ final class AppWatcher {
     private var lastSidebarElements: [String: AXUIElement] = [:]
     private var lastSidebarToggleButton: AXUIElement? = nil
     private var cachedSidebarEntries: [SidebarConversationInfo] = []
+    private var cachedSidebarIsPartial: Bool = false
     private var cachedSidebarUpdatedAt: Date = .distantPast
     private var cachedOpenId: String = ""
     private var cachedOpenTitle: String = ""
@@ -4337,13 +4338,32 @@ final class AppWatcher {
             elemMap[entry.info.id] = entry.element
             titleMap[entry.info.id] = entry.info.title
         }
+        let sidebarScanComplete = foundSidebarOutline && !hitSidebarBudget && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !isStopped
         uiLock.lock()
-        if !elemMap.isEmpty { lastSidebarElements = elemMap }
+        if sidebarScanComplete && !elemMap.isEmpty {
+            lastSidebarElements = elemMap
+        } else if !elemMap.isEmpty {
+            for (k, v) in elemMap { lastSidebarElements[k] = v }
+        }
         if !allSidebarEntries.isEmpty {
-            cachedSidebarEntries = allSidebarEntries.map { $0.info }
+            let freshInfos = allSidebarEntries.map { $0.info }
+            if sidebarScanComplete {
+                cachedSidebarEntries = freshInfos
+                cachedSidebarIsPartial = false
+            } else if cachedSidebarEntries.isEmpty {
+                cachedSidebarEntries = freshInfos
+                cachedSidebarIsPartial = true
+            } else {
+                // 提前中断扫描（命中审批按钮/冷却/预算）时，仅增量更新已扫到的条目，绝不用残缺列表覆盖完整缓存
+                let freshById = Dictionary(freshInfos.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                let existingIds = Set(cachedSidebarEntries.map { $0.id })
+                let newOnes = freshInfos.filter { !existingIds.contains($0.id) }
+                let updatedExisting = cachedSidebarEntries.map { freshById[$0.id] ?? $0 }
+                cachedSidebarEntries = Array((newOnes + updatedExisting).prefix(60))
+            }
             cachedSidebarUpdatedAt = Date()
-            cachedOpenId = openConvIdNow ?? ""
-            cachedOpenTitle = openConvTitleNow
+            if let oid = openConvIdNow, !oid.isEmpty { cachedOpenId = oid }
+            if !openConvTitleNow.isEmpty { cachedOpenTitle = openConvTitleNow }
         }
         if let tb = sidebarToggleBtn { lastSidebarToggleButton = tb }
         uiLock.unlock()
@@ -5363,6 +5383,7 @@ final class AppWatcher {
         if !allowScroll {
             uiLock.lock()
             let cached = cachedSidebarEntries
+            let cachedPartial = cachedSidebarIsPartial
             let updatedAt = cachedSidebarUpdatedAt
             let openIdCached = cachedOpenId
             let openTitleCached = cachedOpenTitle
@@ -5376,6 +5397,7 @@ final class AppWatcher {
                 return BridgeResponse(statusCode: 200, body: [
                     "ok": true,
                     "cached": true,
+                    "sidebar_partial": cachedPartial,
                     "cache_age_ms": Int(cacheAge * 1000.0),
                     "open_conversation_id": openIdCached,
                     "open_conversation_title": String(openTitleCached.prefix(160)),
@@ -5413,9 +5435,21 @@ final class AppWatcher {
             let openTitle = scanned.entries.first(where: { $0.info.isSelected })?.info.title
                 ?? self.stripGeminiPrefix(winTitles.first ?? "")
 
+            let scannedInfos = scanned.entries.map { $0.info }
+            if !scannedInfos.isEmpty {
+                self.uiLock.lock()
+                if scannedInfos.count >= self.cachedSidebarEntries.count || self.cachedSidebarIsPartial {
+                    self.cachedSidebarEntries = Array(scannedInfos.prefix(60))
+                    self.cachedSidebarIsPartial = false
+                    self.cachedSidebarUpdatedAt = Date()
+                }
+                self.uiLock.unlock()
+            }
+
             return BridgeResponse(statusCode: 200, body: [
                 "ok": true,
                 "cached": false,
+                "sidebar_partial": false,
                 "open_conversation_id": openId ?? "",
                 "open_conversation_title": String(openTitle.prefix(160)),
                 "user_interacting": userInteracting,

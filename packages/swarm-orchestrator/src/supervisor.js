@@ -1198,20 +1198,40 @@ export function findRenamedBlueDotCandidates(entries, swarmName, conversationIdB
   return hits;
 }
 
-function matchSidebarForAssignee(entries, assignee, conversationIdByAgent = {}) {
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function titleContainsExactAgent(title, targetLower) {
+  const t = String(title || "").trim().toLowerCase();
+  if (!t || !targetLower) return false;
+  if (t === targetLower) return true;
+  const re = new RegExp(`(^|[^a-z0-9_-])${escapeRegExp(targetLower)}($|[^a-z0-9_-])`, "i");
+  return re.test(t);
+}
+
+export function matchSidebarForAssignee(entries, assignee, conversationIdByAgent = {}) {
   const raw = String(assignee || "").trim();
   const target = raw.toLowerCase();
   if (!target) return { entry: null, matchedBy: "none" };
   const mappedId = conversationIdByAgent?.[raw] || conversationIdByAgent?.[target];
-  if (mappedId) {
-    const byId = entries.find((e) => e.id === mappedId);
-    if (byId) return { entry: byId, matchedBy: "id" };
+  const byId = mappedId ? entries.find((e) => e.id === mappedId) : null;
+
+  // Self-heal stale/mismatched conversationId: if a live streaming/flagged sidebar entry explicitly carries
+  // this exact agent signature in its title while the mapped ID is missing or idle, prefer the live session!
+  const liveMention = entries.find((e) => (e.is_in_progress || e.is_flagged) && titleContainsExactAgent(e.title, target));
+  if (liveMention && (!byId || (byId.id !== liveMention.id && !byId.is_in_progress && !byId.is_flagged))) {
+    return { entry: liveMention, matchedBy: "live_title_rebind", reboundFrom: byId?.id || mappedId || null };
   }
+
+  if (byId) return { entry: byId, matchedBy: "id" };
   const exact = entries.find((e) => String(e.title || "").trim().toLowerCase() === target);
   if (exact) return { entry: exact, matchedBy: "title" };
+  const mention = entries.find((e) => titleContainsExactAgent(e.title, target));
+  if (mention) return { entry: mention, matchedBy: "title_mention" };
   const prefix = entries.find((e) => {
     const t = String(e.title || "").trim().toLowerCase();
-    return t && (t.startsWith(target) || target.startsWith(t));
+    return t && t.length >= Math.min(target.length, 8) && target.startsWith(t);
   });
   if (prefix) return { entry: prefix, matchedBy: "prefix" };
   return { entry: null, matchedBy: "none" };
@@ -1268,6 +1288,7 @@ export class SwarmSupervisor {
     this.leaseTimer = null;
     this.inFlight = false;
     this.stoppedFirstSeen = new Map();
+    this.missingStreaks = new Map();
     this.lastScanAt = null;
     this.lastError = null;
     this.lastBridgeHealth = { ok: false, authorized: false, error: "not_checked" };
@@ -1718,6 +1739,7 @@ export class SwarmSupervisor {
 
       let sidebarEntries = [];
       let sidebarOk = false;
+      let sidebarPartial = false;
       let sidebarErr = null;
       let userInteracting = false;
       let idleSeconds = 999;
@@ -1725,6 +1747,7 @@ export class SwarmSupervisor {
         const sb = await this.bridge.listSidebar({ allowScroll: false });
         if (sb?.ok && Array.isArray(sb.entries)) {
           sidebarOk = true;
+          sidebarPartial = Boolean(sb.sidebar_partial);
           sidebarEntries = sb.entries;
           this.lastSidebarEntries = sb.entries;
           this.lastSidebarAt = Date.now();
@@ -1834,10 +1857,27 @@ export class SwarmSupervisor {
           const lastMovedMs = Date.parse(task.progressAt || task.updatedAt || task.claimedAt || "") || 0;
           if (!force && lastMovedMs > 0 && nowMs - lastMovedMs < 120_000) {
             this.stoppedFirstSeen.delete(trackKey);
+            this.missingStreaks.delete(trackKey);
             continue;
           }
 
           let { entry, matchedBy } = matchSidebarForAssignee(sidebarEntries, task.assignee, ops.conversationIdByAgent);
+
+          if (matchedBy === "live_title_rebind" && entry?.id) {
+            ops.conversationIdByAgent[task.assignee] = entry.id;
+            this.store.writeBoardOps(proj, sw, ops);
+            this.store.clearCardsFor({ project: proj, swarm: sw, taskId: task.id });
+            this.store.appendTimeline({
+              kind: "rebind",
+              swarm: sw,
+              taskId: task.id,
+              summary: `发现 ${task.assignee} 实际在活跃会话「${String(entry.title || "").slice(0, 48)}」运行，已自动纠偏绑定 ID`,
+            });
+          }
+
+          if (entry) {
+            this.missingStreaks.delete(trackKey);
+          }
 
           if (entry?.is_in_progress || entry?.is_flagged) {
             this.stoppedFirstSeen.delete(trackKey);
@@ -1899,10 +1939,38 @@ export class SwarmSupervisor {
             }
           }
 
-          // Case A2: Still missing from sidebar & silent beyond staleSilenceMinutes -> auto-handover ONCE when board has 0 streaming chats, else escalate card!
+          // Case A2: Still missing from sidebar & silent beyond staleSilenceMinutes -> debounce >= 3 cycles + full-scroll verify before auto-handover or alert!
           if (!entry) {
+            if (!force && sidebarPartial) continue;
             const effMoved = lastMovedMs || nowMs;
             if (!force && nowMs - effMoved < this.config.staleSilenceMinutes * 60_000) continue;
+
+            const prevMiss = this.missingStreaks.get(trackKey) || { count: 0, firstAt: nowMs };
+            const nextMiss = { count: prevMiss.count + 1, firstAt: prevMiss.firstAt };
+            this.missingStreaks.set(trackKey, nextMiss);
+            if (!force && nextMiss.count < 3) continue;
+
+            // Final fail-closed check: perform a full-scroll sidebar verification before declaring missing!
+            let deepVerifiedMissing = true;
+            try {
+              const deepSb = await this.bridge.listSidebar({ allowScroll: true });
+              if (!deepSb?.ok || !Array.isArray(deepSb.entries)) {
+                // Fail-closed: never emit false missing-worker alarms when deep sidebar verification fails/times out
+                continue;
+              }
+              const deepMatch = matchSidebarForAssignee(deepSb.entries, task.assignee, ops.conversationIdByAgent);
+              if (deepMatch.entry) {
+                deepVerifiedMissing = false;
+                this.missingStreaks.delete(trackKey);
+                if (deepMatch.matchedBy === "live_title_rebind" && deepMatch.entry.id) {
+                  ops.conversationIdByAgent[task.assignee] = deepMatch.entry.id;
+                  this.store.writeBoardOps(proj, sw, ops);
+                }
+              }
+            } catch {
+              continue;
+            }
+            if (!deepVerifiedMissing) continue;
 
             if (canLaunchForeground && !boardHasStreamingChat && (caseFile?.handoverCount || 0) < 1 && globalActive < this.config.maxGlobalWorkers) {
               const ho = await this._launchHandoverWorker({
@@ -2548,10 +2616,14 @@ export class SwarmSupervisor {
           return false;
         }
       }
-      if (sidebarEntries && String(c.dedupKey || "").startsWith("missing:") && c.assignee) {
-        const ops = this.store.readBoardOps(c.project || null, c.swarm);
-        const { entry } = matchSidebarForAssignee(sidebarEntries, c.assignee, ops.conversationIdByAgent);
-        if (entry) return false;
+      if (sidebarEntries && c.assignee) {
+        const keyStr = String(c.dedupKey || "");
+        if (keyStr.startsWith("missing:") || keyStr.startsWith("inspect_failed:")) {
+          const ops = this.store.readBoardOps(c.project || null, c.swarm);
+          const { entry } = matchSidebarForAssignee(sidebarEntries, c.assignee, ops.conversationIdByAgent);
+          if (keyStr.startsWith("missing:") && entry) return false;
+          if (keyStr.startsWith("inspect_failed:") && (entry?.is_in_progress || entry?.is_flagged)) return false;
+        }
       }
       return true;
     });

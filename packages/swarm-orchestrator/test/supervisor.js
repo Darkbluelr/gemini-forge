@@ -17,6 +17,7 @@ import {
   hardPreFilterChat,
   isEligibleAutoBoard,
   loadSupervisorConfig,
+  matchSidebarForAssignee,
   nextFreshWorkerName,
   parseSupervisorPrescription,
   resolveChatCompletionsUrl,
@@ -738,6 +739,141 @@ try {
         assert.ok(spawnedWaveWorker, "must launch a fresh wave worker");
         const afterPa = await paBoard.view();
         assert.equal(afterPa.tasks[1].assignee, null, "stale offline pre-assignment must be cleared so new worker can claim #2");
+      }
+
+      // Regression: Missing-worker anti-false-alarm (partial snapshot + 3-cycle debounce + allowScroll verify) & live-title rebind
+      {
+        const m1 = matchSidebarForAssignee(
+          [
+            { id: "c_old", title: "DemoApp 旧空闲会话", is_in_progress: false, is_ready: false },
+            { id: "c_w30", title: "已以署名 demo-w30 认领 Task #30", is_in_progress: true },
+            { id: "c_real", title: "已以署名 demo-w3 认领 Task #3", is_in_progress: true },
+          ],
+          "demo-w3",
+          { "demo-w3": "c_old" },
+        );
+        assert.equal(m1.entry?.id, "c_real", "must self-heal stale mapped ID to actively streaming session carrying exact agent signature");
+        assert.equal(m1.matchedBy, "live_title_rebind");
+
+        const mBound = matchSidebarForAssignee(
+          [{ id: "c_w30", title: "已以署名 demo-w30 认领 Task #30", is_in_progress: true }],
+          "demo-w3",
+          {},
+        );
+        assert.equal(mBound.entry, null, "agent boundary match must NEVER confuse demo-w3 with demo-w30");
+
+        const ghostBoard = await openBoard("防假失联验证", regProj);
+        const oldGhostIso = new Date(Date.now() - 40 * 60_000).toISOString();
+        await ghostBoard.update((st) => {
+          st.goal = "防假失联与自愈重绑回归";
+          st.project = regProj;
+          st.agents["防假失联验证-w3"] = { name: "防假失联验证-w3", role: "worker", status: "online", lastSeen: oldGhostIso };
+          st.tasks.push({
+            id: 3,
+            title: "长耗时在跑任务",
+            status: "in_progress",
+            assignee: "防假失联验证-w3",
+            dependsOn: [],
+            claimedAt: oldGhostIso,
+            updatedAt: oldGhostIso,
+          });
+        });
+        const gStore = new SupervisorCaseStore(regHome);
+        const gOps = gStore.readBoardOps(regProj, "防假失联验证");
+        gOps.conversationIdByAgent["防假失联验证-w3"] = "c_stale_idle";
+        gStore.writeBoardOps(regProj, "防假失联验证", gOps);
+        gStore.upsertCard({
+          dedupKey: "inspect_failed:x#3",
+          swarm: "防假失联验证",
+          project: regProj,
+          taskId: 3,
+          assignee: "防假失联验证-w3",
+          title: "旧体检超时卡",
+        });
+
+        let ghostNotifies = 0;
+        let deepCalls = 0;
+        let inspectCount = 0;
+        let sidebarMode = "partial";
+        const ghostSup = new SwarmSupervisor({
+          homeDir: regHome,
+          axConfigPath: path.join(regHome, "no-ax.json"),
+          supervisorConfigPath: path.join(regHome, "ghost-supervisor.json"),
+          ignoreTempProjects: false,
+          notifyFn: () => {
+            ghostNotifies++;
+          },
+          listBoardsFn: () => [{ swarm: "防假失联验证", project: regProj, label: "防假失联验证" }],
+          openStoreFn: async () => ghostBoard,
+          launchFn: async () => ({ ok: false, code: "UNEXPECTED_LAUNCH", results: [] }),
+          bridgeClient: {
+            baseUrl: "http://127.0.0.1:56433",
+            health: async () => ({ ok: true, authorized: true, launcher_lock_active: false, external_supervisor_active: true }),
+            listSidebar: async ({ allowScroll = false } = {}) => {
+              if (allowScroll) {
+                deepCalls++;
+                if (sidebarMode === "deep_found") {
+                  return {
+                    ok: true,
+                    user_interacting: false,
+                    idle_seconds: 60,
+                    entries: [{ id: "c_live_real", title: "已以署名 防假失联验证-w3 认领 #3", is_in_progress: true }],
+                  };
+                }
+                return { ok: true, user_interacting: false, idle_seconds: 60, entries: [] };
+              }
+              if (sidebarMode === "partial") {
+                return { ok: true, sidebar_partial: true, user_interacting: false, idle_seconds: 60, entries: [{ id: "c_other", title: "其他对话" }] };
+              }
+              if (sidebarMode === "rebind_live") {
+                return {
+                  ok: true,
+                  sidebar_partial: false,
+                  user_interacting: false,
+                  idle_seconds: 60,
+                  entries: [
+                    { id: "c_stale_idle", title: "旧空闲窗", is_in_progress: false, is_ready: false },
+                    { id: "c_live_real", title: "已以署名 防假失联验证-w3 认领 #3", is_in_progress: true },
+                  ],
+                };
+              }
+              return { ok: true, sidebar_partial: false, user_interacting: false, idle_seconds: 60, entries: [{ id: "c_other", title: "其他对话" }] };
+            },
+            inspectChat: async () => {
+              inspectCount++;
+              return { ok: true, is_streaming: false };
+            },
+          },
+        });
+        ghostSup.config.enabled = true;
+        ghostSup.config.staleSilenceMinutes = 25;
+
+        // 1) Partial sidebar snapshot -> 0 alarms, 0 deep calls
+        await ghostSup.runCycle({ force: false });
+        assert.equal(ghostNotifies, 0);
+        assert.equal(deepCalls, 0);
+
+        // 2) Two transient misses (< 3 consecutive strikes) -> STILL 0 alarms, 0 deep calls
+        sidebarMode = "deep_found";
+        await ghostSup.runCycle({ force: false });
+        await ghostSup.runCycle({ force: false });
+        assert.equal(ghostNotifies, 0);
+        assert.equal(deepCalls, 0);
+
+        // 3) 3rd consecutive miss triggers allowScroll verification -> finds live worker -> auto-rebinds, 0 alarms!
+        await ghostSup.runCycle({ force: false });
+        assert.equal(deepCalls, 1);
+        assert.equal(ghostNotifies, 0);
+        assert.equal(gStore.readBoardOps(regProj, "防假失联验证").conversationIdByAgent["防假失联验证-w3"], "c_live_real");
+
+        // 4) Reset ops to stale idle ID, run normal cycle with live rebind -> clears stale inspect_failed card & skips inspectChat!
+        gOps.conversationIdByAgent["防假失联验证-w3"] = "c_stale_idle";
+        gStore.writeBoardOps(regProj, "防假失联验证", gOps);
+        sidebarMode = "rebind_live";
+        await ghostSup.runCycle({ force: false });
+        assert.equal(inspectCount, 0, "must NOT inspect dead old window when live session carries exact agent signature");
+        assert.equal(gStore.readBoardOps(regProj, "防假失联验证").conversationIdByAgent["防假失联验证-w3"], "c_live_real");
+        assert.equal(gStore.readCards().some((c) => c.swarm === "防假失联验证"), false, "stale inspect_failed card must auto-prune once live worker matched");
       }
 
       // Prompt enforcement: CLI worker & closeout prompts forbid view_file and direct image checks to gbatch image
