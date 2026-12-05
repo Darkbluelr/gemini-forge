@@ -5381,6 +5381,17 @@ final class AppWatcher {
         return nil
     }
 
+    private final class SendableTimeoutBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flag = false
+        func markTimedOut() {
+            lock.lock(); flag = true; lock.unlock()
+        }
+        func isTimedOut() -> Bool {
+            lock.lock(); defer { lock.unlock() }; return flag
+        }
+    }
+
     private func runOnScanQueueSync(timeoutSec: TimeInterval = 11.0, _ block: @escaping () -> BridgeResponse) -> BridgeResponse {
         if isStopped || app.isTerminated {
             return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "target_app_unavailable"])
@@ -5389,8 +5400,7 @@ final class AppWatcher {
         bridgeWaitersCount += 1
         scanStateLock.unlock()
 
-        let callStateLock = NSLock()
-        var timedOut = false
+        let timeoutBox = SendableTimeoutBox()
         let sem = DispatchSemaphore(value: 0)
         var result: BridgeResponse? = nil
 
@@ -5413,10 +5423,7 @@ final class AppWatcher {
                 }
                 sem.signal()
             }
-            callStateLock.lock()
-            let alreadyTimedOut = timedOut
-            callStateLock.unlock()
-            if alreadyTimedOut { return }
+            if timeoutBox.isTimedOut() { return }
 
             guard let self = self, !self.isStopped, !self.app.isTerminated else {
                 result = BridgeResponse(statusCode: 503, body: ["ok": false, "error": "target_app_unavailable"])
@@ -5425,9 +5432,7 @@ final class AppWatcher {
             result = block()
         }
         if sem.wait(timeout: .now() + timeoutSec) == .timedOut {
-            callStateLock.lock()
-            timedOut = true
-            callStateLock.unlock()
+            timeoutBox.markTimedOut()
             return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "scan_queue_timeout"])
         }
         return result ?? BridgeResponse(statusCode: 500, body: ["ok": false, "error": "empty_bridge_result"])
@@ -5937,6 +5942,14 @@ final class ProcessMonitor {
         if let parsed = try? JSONSerialization.jsonObject(with: outData) as? [String: Any] {
             let ok = (parsed["ok"] as? Bool) ?? false
             Logger.log("BRIDGE-LAUNCH", "通过 AX Bridge 代理开窗完成: count=\(workers.count) ok=\(ok) code=\(parsed["code"] ?? "")")
+            if ok {
+                let results = (parsed["results"] as? [[String: Any]]) ?? []
+                let launched = results.filter { ($0["submitted"] as? Bool) == true || ($0["status"] as? String) == "launched" }.count
+                let inc = max(1, launched)
+                for _ in 0..<inc {
+                    onEvent?("SWARM_RESPAWNED", "代理新开 \(inc) 个窗口", nil)
+                }
+            }
             return BridgeResponse(statusCode: ok ? 200 : 422, body: parsed)
         }
         let outStr = String(data: outData, encoding: .utf8) ?? ""
@@ -6346,9 +6359,20 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let hiStr = hi.rounded() == hi ? "\(Int(hi))" : String(format: "%.1f", hi)
             return " · 延迟 \(loStr)-\(hiStr)s"
         }()
-        let modeLine = NSMenuItem(title: "    模式：\(policyLabel)\(delaySuffix)", action: nil, keyEquivalent: "")
+        let modeLine = NSMenuItem(title: "    模式：\(policyLabel)\(delaySuffix) · 限流 \(config.policy.maxClicksPerMinute)/分", action: nil, keyEquivalent: "")
         modeLine.isEnabled = false
         menu.addItem(modeLine)
+
+        let supervisorOnline = ExternalSupervisorLease.isActive()
+        let pendingCardCount = readPendingBoardCardCount()
+        let bridgeLabel: String = {
+            let supText = supervisorOnline ? "Supervisor 接管中" : "看板服务未连接"
+            let cardText = pendingCardCount > 0 ? "（待确认 \(pendingCardCount)）" : ""
+            return "    桥接：AX :\(LocalAXBridgeServer.defaultPort) 在线 · \(supText)\(cardText)"
+        }()
+        let bridgeLine = NSMenuItem(title: bridgeLabel, action: nil, keyEquivalent: "")
+        bridgeLine.isEnabled = false
+        menu.addItem(bridgeLine)
 
         let statLine = NSMenuItem(
             title: "    统计：放行 \(stats.pressedCount) · 续跑 \(stats.swarmResumedCount) · 新窗 \(stats.swarmRespawnedCount) · 拦截 \(stats.blockedCount)",
@@ -6443,6 +6467,17 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(NSMenuItem.separator())
         }
 
+        let dashboardTitle = pendingCardCount > 0
+            ? "打开 Swarm 看板（\(pendingCardCount) 项待确认）"
+            : "打开 Swarm 看板 (127.0.0.1:56432)"
+        let openDashItem = NSMenuItem(
+            title: dashboardTitle,
+            action: #selector(openSwarmDashboard),
+            keyEquivalent: "o"
+        )
+        openDashItem.target = self
+        menu.addItem(openDashItem)
+
         let pauseItem = NSMenuItem(
             title: isPaused ? "恢复自动点击" : "暂停自动点击",
             action: #selector(togglePause),
@@ -6476,6 +6511,25 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         strictModeItem.state = isStrictMode ? .on : .off
         strictModeItem.toolTip = "仅自动放行已信任工具与安全命令，未登记工具需人工确认"
         menu.addItem(strictModeItem)
+
+        // 审批节奏与限流预设子菜单
+        let paceMenuItem = NSMenuItem(title: "审批节奏与限流", action: nil, keyEquivalent: "")
+        let paceSubmenu = NSMenu()
+        let pacePresets: [(title: String, minMs: Int, maxMs: Int, rpm: Int)] = [
+            ("极速档 (0.6-1.8s · 20次/分)", 600, 1800, 20),
+            ("均衡推荐档 (1.0-3.8s · 12次/分)", 1000, 3800, 12),
+            ("保守拟人档 (1.5-5.0s · 8次/分)", 1500, 5000, 8),
+        ]
+        for (idx, preset) in pacePresets.enumerated() {
+            let pItem = NSMenuItem(title: preset.title, action: #selector(selectPacePreset(_:)), keyEquivalent: "")
+            pItem.target = self
+            pItem.tag = idx
+            let isCurrent = (config.humanDelayMinMs == preset.minMs && config.humanDelayMaxMs == preset.maxMs && config.policy.maxClicksPerMinute == preset.rpm)
+            pItem.state = isCurrent ? .on : .off
+            paceSubmenu.addItem(pItem)
+        }
+        paceMenuItem.submenu = paceSubmenu
+        menu.addItem(paceMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -6567,124 +6621,67 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         returnPrevItem.state = config.returnToPreviousConversation ? .on : .off
         menu.addItem(returnPrevItem)
 
-        // Swarm 断点续跑子菜单（两级检测：本地看板地面真相 + 规则/可选中转站 AI 二审）
+        // 决策 AI 模型配置子菜单（由 SwarmSupervisor 实时共享读取 config.json，移除旧版内置续跑开关）
         let sr = config.swarmAutoResume
-        let swarmMenuTitle = sr.isEnabled
-            ? (sr.isLLMEnabled && sr.isLLMConfigured ? "Swarm 断点续跑 (AI)" : "Swarm 断点续跑")
-            : "Swarm 断点续跑 (已关闭)"
-        let swarmMenuItem = NSMenuItem(title: swarmMenuTitle, action: nil, keyEquivalent: "")
-        swarmMenuItem.toolTip = "仅对 .swarm 看板中仍为 in_progress 且侧边栏已停的 Worker 自动后台发送「继续」"
-        let swarmSubmenu = NSMenu()
+        let aiMenuTitle: String = {
+            if sr.isLLMEnabled && sr.isLLMConfigured {
+                let modelShort = AXHelper.normalizeText(sr.llmModel, maxLength: 18)
+                return "决策 AI 模型 (\(modelShort))"
+            }
+            if sr.isLLMEnabled {
+                return "决策 AI 模型 (待配置)"
+            }
+            return "决策 AI 模型 (纯规则)"
+        }()
+        let aiMenuItem = NSMenuItem(title: aiMenuTitle, action: nil, keyEquivalent: "")
+        aiMenuItem.toolTip = "供 SwarmSupervisor 读取，用于研判中断会话是原地续跑、换新窗还是上报人工"
+        let aiSubmenu = NSMenu()
 
         let judgeModeDesc: String = {
             if sr.isLLMEnabled && sr.isLLMConfigured {
-                let modelShort = AXHelper.normalizeText(sr.llmModel, maxLength: 20)
+                let modelShort = AXHelper.normalizeText(sr.llmModel, maxLength: 22)
                 let effortSuffix = sr.llmReasoningEffort.isEmpty ? "" : " · \(sr.llmReasoningEffort)"
-                return "中转站 AI (\(modelShort)\(effortSuffix))"
+                return "当前：\(modelShort)\(effortSuffix)（Supervisor 共享）"
             }
             if sr.isLLMEnabled {
-                return "中转站 AI (未配置)"
+                return "当前：未填写 API（自动回退本地规则）"
             }
-            return "本地确定性规则"
+            return "当前：仅本地确定性规则"
         }()
-        let swarmStatusHdr = NSMenuItem(
-            title: "判别：\(judgeModeDesc) · 续跑 \(stats.swarmResumedCount) · 新窗 \(stats.swarmRespawnedCount)",
-            action: nil,
-            keyEquivalent: ""
-        )
-        swarmStatusHdr.isEnabled = false
-        swarmSubmenu.addItem(swarmStatusHdr)
-        swarmSubmenu.addItem(NSMenuItem.separator())
-
-        let toggleSwarmItem = NSMenuItem(
-            title: "启用 Swarm 中断自动续跑",
-            action: #selector(toggleSwarmAutoResume),
-            keyEquivalent: ""
-        )
-        toggleSwarmItem.target = self
-        toggleSwarmItem.state = sr.isEnabled ? .on : .off
-        swarmSubmenu.addItem(toggleSwarmItem)
-
-        let toggleRespawnItem = NSMenuItem(
-            title: "新任务自动换新窗口接力（推荐）",
-            action: #selector(toggleSwarmRespawnFreshWindow),
-            keyEquivalent: ""
-        )
-        toggleRespawnItem.target = self
-        toggleRespawnItem.state = sr.isRespawnFreshWindowEnabled ? .on : .off
-        toggleRespawnItem.toolTip = "已开跑看板解锁新任务时直接新开干净空白会话接力（不复用老长会话，防触发 POLICY_DECISION_DENY）"
-        swarmSubmenu.addItem(toggleRespawnItem)
-
-        let toggleBlueDotItem = NSMenuItem(
-            title: "巡检并清理蓝点会话（准备就绪）",
-            action: #selector(toggleSwarmBlueDotGeneral),
-            keyEquivalent: ""
-        )
-        toggleBlueDotItem.target = self
-        toggleBlueDotItem.state = sr.isBlueDotGeneralChatsEnabled ? .on : .off
-        toggleBlueDotItem.toolTip = "逐个核查蓝点会话：普通蓝点仅确认断流才发「继续」，已完工 Swarm 蓝点体检无封禁后自动清点"
-        swarmSubmenu.addItem(toggleBlueDotItem)
-
-        let toggleScrollSidebarItem = NSMenuItem(
-            title: "自动滚动侧边栏查找更多会话",
-            action: #selector(toggleSwarmAutoScrollSidebar),
-            keyEquivalent: ""
-        )
-        toggleScrollSidebarItem.target = self
-        toggleScrollSidebarItem.state = sr.isAutoScrollSidebarEnabled ? .on : .off
-        toggleScrollSidebarItem.toolTip = "仅在必要时自顶向下小步滚动侧边栏查找屏幕外的 Worker 与蓝点，后半页无蓝点立刻早停"
-        swarmSubmenu.addItem(toggleScrollSidebarItem)
-
-        let runSwarmNowItem = NSMenuItem(
-            title: "立即巡检（含蓝点核查与换新窗）",
-            action: #selector(triggerSwarmResumeNow),
-            keyEquivalent: ""
-        )
-        runSwarmNowItem.target = self
-        runSwarmNowItem.isEnabled = isAuthorized && !isPaused
-        swarmSubmenu.addItem(runSwarmNowItem)
-
-        swarmSubmenu.addItem(NSMenuItem.separator())
+        let aiStatusHdr = NSMenuItem(title: judgeModeDesc, action: nil, keyEquivalent: "")
+        aiStatusHdr.isEnabled = false
+        aiSubmenu.addItem(aiStatusHdr)
+        aiSubmenu.addItem(NSMenuItem.separator())
 
         let toggleLLMItem = NSMenuItem(
-            title: "启用中转站 AI 判别",
+            title: "启用决策 AI 模型",
             action: #selector(toggleSwarmResumeLLM),
             keyEquivalent: ""
         )
         toggleLLMItem.target = self
         toggleLLMItem.state = sr.isLLMEnabled ? .on : .off
-        toggleLLMItem.toolTip = "开启后调用配置好的 OpenAI 兼容中转站模型二次研判最后一条回复"
-        swarmSubmenu.addItem(toggleLLMItem)
+        toggleLLMItem.toolTip = "开启后 SwarmSupervisor 将调用下方 OpenAI 兼容模型辅助决策，未开启则走纯规则"
+        aiSubmenu.addItem(toggleLLMItem)
 
         let configLLMItem = NSMenuItem(
-            title: "配置中转站 API (URL / Key / Model / 推理强度)...",
+            title: "配置 API (URL / Key / Model / 推理强度)...",
             action: #selector(promptConfigureSwarmLLM),
             keyEquivalent: ""
         )
         configLLMItem.target = self
-        swarmSubmenu.addItem(configLLMItem)
+        aiSubmenu.addItem(configLLMItem)
 
         let testLLMItem = NSMenuItem(
-            title: "测试中转站连通性",
+            title: "测试 API 连通性",
             action: #selector(testSwarmRelayLLM),
             keyEquivalent: ""
         )
         testLLMItem.target = self
         testLLMItem.isEnabled = sr.isLLMConfigured
-        swarmSubmenu.addItem(testLLMItem)
+        aiSubmenu.addItem(testLLMItem)
 
-        swarmSubmenu.addItem(NSMenuItem.separator())
-
-        let resetSwarmLimitsItem = NSMenuItem(
-            title: "重置续跑与蓝点巡检记录",
-            action: #selector(resetSwarmResumeLimits),
-            keyEquivalent: ""
-        )
-        resetSwarmLimitsItem.target = self
-        swarmSubmenu.addItem(resetSwarmLimitsItem)
-
-        swarmMenuItem.submenu = swarmSubmenu
-        menu.addItem(swarmMenuItem)
+        aiMenuItem.submenu = aiSubmenu
+        menu.addItem(aiMenuItem)
 
         let qCount = monitor.totalQuarantinedCount
         if qCount > 0 {
@@ -6718,11 +6715,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let inspectItem = NSMenuItem(title: "导出界面快照", action: #selector(triggerInspectDump), keyEquivalent: "i")
-        inspectItem.target = self
-        inspectItem.toolTip = "静默保存当前目标界面结构至 logs/inspect_dump.txt"
-        menu.addItem(inspectItem)
-
         let advItem = NSMenuItem(title: "设置与日志", action: nil, keyEquivalent: "")
         let advSubmenu = NSMenu()
 
@@ -6734,9 +6726,24 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openCfgItem.target = self
         advSubmenu.addItem(openCfgItem)
 
-        let openLogItem = NSMenuItem(title: "查看运行日志", action: #selector(openLogFile), keyEquivalent: "l")
+        let openLogItem = NSMenuItem(title: "查看 AX 运行日志", action: #selector(openLogFile), keyEquivalent: "l")
         openLogItem.target = self
         advSubmenu.addItem(openLogItem)
+
+        let openDashLogItem = NSMenuItem(title: "查看 Swarm 看板日志", action: #selector(openDashboardLogFile), keyEquivalent: "")
+        openDashLogItem.target = self
+        advSubmenu.addItem(openDashLogItem)
+
+        advSubmenu.addItem(NSMenuItem.separator())
+
+        let inspectItem = NSMenuItem(title: "导出界面快照（调试）", action: #selector(triggerInspectDump), keyEquivalent: "i")
+        inspectItem.target = self
+        inspectItem.toolTip = "静默保存当前目标界面结构至 logs/inspect_dump.txt"
+        advSubmenu.addItem(inspectItem)
+
+        let resetStatsItem = NSMenuItem(title: "重置本次统计计数", action: #selector(resetMenuStats), keyEquivalent: "")
+        resetStatsItem.target = self
+        advSubmenu.addItem(resetStatsItem)
 
         let revealItem = NSMenuItem(title: "打开程序目录", action: #selector(revealProjectFolder), keyEquivalent: "")
         revealItem.target = self
@@ -7227,6 +7234,70 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openConfigFile() {
         ConfigStore.ensureDefaultFile(at: config.effectiveConfigURL)
         NSWorkspace.shared.open(config.effectiveConfigURL)
+    }
+
+    private func swarmHomeDirPath() -> String {
+        if let env = ProcessInfo.processInfo.environment["SWARM_MCP_HOME"], !env.isEmpty {
+            return env
+        }
+        return (FileManager.default.homeDirectoryForCurrentUser.path as NSString).appendingPathComponent(".swarm-mcp")
+    }
+
+    private func readPendingBoardCardCount() -> Int {
+        let p = (swarmHomeDirPath() as NSString).appendingPathComponent("supervisor-cards.json")
+        guard let data = FileManager.default.contents(atPath: p),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return 0
+        }
+        return arr.count
+    }
+
+    @objc private func openSwarmDashboard() {
+        if let url = URL(string: "http://127.0.0.1:56432/") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func selectPacePreset(_ sender: NSMenuItem) {
+        let presets: [(label: String, minMs: Int, maxMs: Int, rpm: Int)] = [
+            ("极速档 (0.6-1.8s · 20/分)", 600, 1800, 20),
+            ("均衡推荐档 (1.0-3.8s · 12/分)", 1000, 3800, 12),
+            ("保守拟人档 (1.5-5.0s · 8/分)", 1500, 5000, 8),
+        ]
+        guard sender.tag >= 0 && sender.tag < presets.count else { return }
+        let p = presets[sender.tag]
+        config.humanDelayMinMs = p.minMs
+        config.humanDelayMaxMs = p.maxMs
+        config.policyConfig.max_clicks_per_minute = p.rpm
+        ConfigStore.save(config.toFileConfig(), to: config.effectiveConfigURL)
+        Logger.log("CONFIG", "已切换审批节奏预设: \(p.label)")
+        stats.lastEventSummary = "已切换为\(p.label)"
+        if isAuthorized && !isPaused {
+            monitor.updateConfig(config, restartIfRunning: true)
+        }
+        updateStatusIcon()
+    }
+
+    @objc private func openDashboardLogFile() {
+        let logPath = (swarmHomeDirPath() as NSString).appendingPathComponent("dashboard.log")
+        let url = URL(fileURLWithPath: logPath)
+        if !FileManager.default.fileExists(atPath: logPath) {
+            try? FileManager.default.createDirectory(atPath: swarmHomeDirPath(), withIntermediateDirectories: true)
+            try? "".write(to: url, atomically: true, encoding: .utf8)
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func resetMenuStats() {
+        stats.pressedCount = 0
+        stats.blockedCount = 0
+        stats.switchedCount = 0
+        stats.dryRunCount = 0
+        stats.swarmResumedCount = 0
+        stats.swarmWokenCount = 0
+        stats.swarmRespawnedCount = 0
+        stats.lastEventSummary = "已重置统计计数"
+        updateStatusIcon()
     }
 
     @objc private func openLogFile() {
