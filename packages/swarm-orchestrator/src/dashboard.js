@@ -1286,6 +1286,7 @@ function renderSupervisor(b) {
     manager_cap_reached: "终验达上限",
     manager_wakeup_cooldown: "终验冷却中(15m)",
     manager_recently_active: "终验验收中",
+    waiting_peer_board: "等前置看板",
     pending_launch_in_flight: "新窗启动中",
     sidebar_agent_streaming: "对话运行中",
     historical_stale_board: "历史已忽略",

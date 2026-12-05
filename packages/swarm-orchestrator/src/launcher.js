@@ -127,7 +127,7 @@ export function buildWorkerLaunchPrompt({ name, role = "worker", project, swarm 
         `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明；如果输出包含 \`[SWARM_IDLE]\`，说明当前暂无可领任务，直接回复结束本轮即可。`,
         `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> <文件路径...>\` 登记要修改的文件。`,
         `3. 严禁调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`（避免云端上传与大仓检索超时）：代码阅读/检索/改码/校验全部统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / patch / check），查看截图或图片使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
-        `4. 验证通过后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --summary "<改动说明与验证退出码>"\` 提交结单。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
+        `4. 验证通过后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --summary "<改动说明与验证退出码>"\` 提交结单，看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status blocked），禁止只写总结汇报而不结单，也不要把"运行 swarmctl status 核实结单"留作下一步。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
         `5. 若本机命令通道临时断连，暂停等待我回复继续即可，不必把已完成的工作标为 blocked；若遇真实代码或环境阻塞，用 \`swarmctl done${baseFlags} --task <id> --status blocked --summary "..."\` 汇报后结束。`,
       );
     }

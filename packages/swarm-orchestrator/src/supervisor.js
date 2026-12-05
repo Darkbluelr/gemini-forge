@@ -252,6 +252,7 @@ export function compactCaseFile(caseObj) {
     nudgeCount: Number(caseObj.nudgeCount || 0),
     inspectFailCount: Number(caseObj.inspectFailCount || 0),
     lastActionAt: Number(caseObj.lastActionAt || 0),
+    lastNudgeAt: Number(caseObj.lastNudgeAt || 0),
     lastChatSummary: String(caseObj.lastChatSummary || "").slice(0, 700),
     lastErrorBanner: String(caseObj.lastErrorBanner || "").slice(0, 160),
     poisonedConversations: Array.isArray(caseObj.poisonedConversations)
@@ -701,14 +702,7 @@ export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
     };
   }
 
-  if (
-    combined.includes("人工决策") ||
-    combined.includes("请确认") ||
-    combined.includes("方案 a") ||
-    combined.includes("方案 b") ||
-    combined.includes("实质冲突") ||
-    combined.includes("无法安全合并")
-  ) {
+  if (asksHumanDecision) {
     return {
       action: "escalate_human",
       card_title: `${task.assignee || "Worker"} · #${task.id} 等待决策`,
@@ -718,13 +712,37 @@ export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
     };
   }
 
+  // Worker wrote a final report (four-section format / verified exit codes / "next: swarmctl status/done")
+  // but the board still shows in_progress -> it forgot `swarmctl done`. Nudge it to submit (or mark blocked).
+  if (looksLikeFinalReport(combined)) {
+    return {
+      action: "mark_done_and_clear",
+      reason: "会话已输出收尾汇报但看板仍为 in_progress（漏提交 swarmctl done）",
+      source: "rules",
+    };
+  }
+
+  // Idle composer, no disconnect / decision signal: the worker's turn simply ended while the task is still open.
+  // Escalating to a human here silently stalls the board, so default to the safe, idempotent done-or-continue nudge.
   return {
-    action: "escalate_human",
-    card_title: `#${task.id} 会话已暂停（需确认）`,
-    card_summary: (reply || banner || "未捕获明确断流信号，安全起见交由人工确认。").slice(-260),
-    reason: "模糊暂停状态，fail-closed 上报人类",
+    action: "mark_done_and_clear",
+    reason: "会话空闲且无断流/决策信号，任务仍为 in_progress：催其补交 swarmctl done 或继续完成",
     source: "rules",
   };
+}
+
+export function looksLikeFinalReport(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t.trim()) return false;
+  return (
+    /【已验证通过的闭环功能】|【唯一\s*p0\s*下一步】|【核心改动文件】|【真实阻塞点】/.test(t) ||
+    /swarmctl\s+(status|done)[^\n]{0,160}(核实|核验|确认|落盘|结单)/.test(t) ||
+    /(已落盘|已结单|提交结单|闭环交付|全部(完成|通过)|验证通过)[^\n]{0,80}(exit|rc)\s*[=:]?\s*0/.test(t)
+  );
+}
+
+export function buildDoneOrContinueNudge(taskId) {
+  return `看板上 #${taskId} 仍处于 in_progress：若改动与校验已完成，请立即执行 swarmctl done --task ${taskId} 提交结单；若尚未完成请继续执行剩余步骤；若遇真实阻塞请用 swarmctl done --task ${taskId} --status blocked 写明原因。`;
 }
 
 export function parseSupervisorPrescription(rawText) {
@@ -1103,6 +1121,7 @@ export function evaluateCloseoutReadiness(
     maxManagerWakeupsPerBoard = 2,
     closeoutMaxBoardAgeHours = 6,
     ignoreTempProjects = true,
+    projectBoards = [],
   } = {},
 ) {
   const elig = isEligibleAutoBoard(state, { nowMs, maxBoardAgeHours: closeoutMaxBoardAgeHours, ignoreTempProjects });
@@ -1154,6 +1173,16 @@ export function evaluateCloseoutReadiness(
 
   if (!triggerKind) return { ready: false, reason: "not_in_closeout_zone" };
 
+  // Cross-board wait: every blocked task explicitly waits on another still-unfinished board of the same project.
+  // Waking a Manager now only burns its wakeup budget (it can do nothing but re-mark blocked), so wait instead;
+  // the wakeup budget is re-armed automatically once the peer board finishes (see closeoutContextFingerprint).
+  if (triggerKind === "manager_blocked_triage") {
+    const waitingOn = blockedWaitingOnPeerBoards(state, blocked, projectBoards);
+    if (waitingOn.length) {
+      return { ready: false, reason: "waiting_peer_board", waitingOn, triggerKind, triggerReason };
+    }
+  }
+
   const wakeups = Number(ops.managerWakeups || 0);
   if (wakeups >= maxManagerWakeupsPerBoard) {
     return { ready: false, reason: "manager_cap_reached", triggerKind, triggerReason, capReached: true };
@@ -1170,6 +1199,31 @@ export function evaluateCloseoutReadiness(
   }
 
   return { ready: true, triggerKind, triggerReason };
+}
+
+export function blockedWaitingOnPeerBoards(state, blocked, projectBoards = []) {
+  const self = String(state?.swarm || "default");
+  const peers = (projectBoards || []).filter((b) => b && b.swarm && b.swarm !== self && !b.finished).map((b) => String(b.swarm));
+  if (!peers.length || !blocked?.length) return [];
+  const hits = new Set();
+  for (const t of blocked) {
+    const text = [t.result, ...(t.notes || []).slice(-3).map((n) => n?.text)].filter(Boolean).join("\n");
+    const found = peers.filter((name) => text.includes(name));
+    if (!found.length) return [];
+    found.forEach((f) => hits.add(f));
+  }
+  return [...hits];
+}
+
+export function closeoutContextFingerprint(state, projectBoards = []) {
+  const self = String(state?.swarm || "default");
+  const tasks = (state?.tasks || []).map((t) => `${t.id}:${t.status}`).join(",");
+  const peersDone = (projectBoards || [])
+    .filter((b) => b && b.swarm !== self && b.finished)
+    .map((b) => String(b.swarm))
+    .sort()
+    .join("|");
+  return `${tasks}#${peersDone}`;
 }
 
 export function getKnownWorkers(state) {
@@ -1309,6 +1363,31 @@ export class SwarmSupervisor {
     this.lastSlots = { globalActive: 0, maxGlobal: this.config.maxGlobalWorkers, perBoard: {} };
     this.lastBoardStates = [];
     this.lastConflicts = [];
+    this.foregroundBlockedSince = 0;
+    this.foregroundBlockedNotifiedAt = 0;
+    this.skipStats = { lastReason: null, lastAt: null, counts: {} };
+  }
+
+  _noteSkip(reason) {
+    this.skipStats.lastReason = reason;
+    this.skipStats.lastAt = new Date().toISOString();
+    this.skipStats.counts[reason] = (this.skipStats.counts[reason] || 0) + 1;
+  }
+
+  _noteForegroundBlocked(idleSeconds) {
+    const nowMs = Date.now();
+    if (!this.foregroundBlockedSince) this.foregroundBlockedSince = nowMs;
+    this._noteSkip("foreground_launch_wait_user_idle");
+    // Surface (once per 10 min) when foreground launches have been blocked by continuous user activity for > 3 min,
+    // so "nothing is happening" is never silent.
+    if (nowMs - this.foregroundBlockedSince > 180_000 && nowMs - this.foregroundBlockedNotifiedAt > 600_000) {
+      this.foregroundBlockedNotifiedAt = nowMs;
+      this.store.appendTimeline({
+        kind: "wait_user_idle",
+        summary: `已连续 ${Math.round((nowMs - this.foregroundBlockedSince) / 60_000)} 分钟检测到用户在操作电脑，开新窗/唤醒 Manager 需要约 ${this.config.idleBeforeLaunchSec} 秒无键鼠空闲（后台续跑与催单不受影响）`,
+      });
+      this.notifyFn("Supervisor · 等待空闲开窗", `需要约 ${this.config.idleBeforeLaunchSec} 秒不动键鼠来拉起新窗口（当前空闲 ${Math.round(idleSeconds)} 秒）。`);
+    }
   }
 
   getBoardRuntimeStatus(project, swarm, state, nowMs = Date.now()) {
@@ -1518,6 +1597,12 @@ export class SwarmSupervisor {
       slots: this.lastSlots,
       conflicts: this.lastConflicts,
       boards: this.lastBoardStates,
+      diagnostics: {
+        lastSkipReason: this.skipStats.lastReason,
+        lastSkipAt: this.skipStats.lastAt,
+        skipCounts: this.skipStats.counts,
+        foregroundBlockedSince: this.foregroundBlockedSince ? new Date(this.foregroundBlockedSince).toISOString() : null,
+      },
       cards: this.store.readCards(),
       timeline: this.store.readTimeline().slice(0, 30),
     };
@@ -1655,7 +1740,8 @@ export class SwarmSupervisor {
       '2) {"action":"handover_new_window","handoff_brief":"给新窗口的<=260字中文交接摘要","reason":"原因"} — 适合原窗口已连续多次断流、上下文污染或卡死，需要干净新窗接力。',
       '3) {"action":"defer_wait","reason":"原因"} — 仅适合输入框未就绪/仍有草稿/明显还在等待外部前置依赖时暂缓一轮。',
       '4) {"action":"mark_done_and_clear","reason":"原因"} — 适合确认该窗口已答完/提交完成/空闲。',
-      '5) {"action":"escalate_human","card_title":"<=40字标题","card_summary":"<=180字事实摘要","recommendation":"1句建议","reason":"原因"} — 适合存在真实代码冲突、架构分歧、外部凭证缺失或把握不足时（宁可保守上报，绝不盲发指令）。',
+      '5) {"action":"escalate_human","card_title":"<=40字标题","card_summary":"<=180字事实摘要","recommendation":"1句建议","reason":"原因"} — 仅适合 Worker 明确请求人工决策（方案 A/B、实质冲突、外部凭证缺失）时。',
+      "补充判定：看板上该任务仍为 in_progress；若 last_assistant_reply 是收尾汇报（如【已验证通过的闭环功能】/【唯一 P0 下一步】或建议运行 swarmctl status 核实结单），说明 Worker 漏提交 swarmctl done，必须返回 mark_done_and_clear；会话空闲但信息不足时也返回 mark_done_and_clear（将发送「完成则结单、未完成则继续」的安全催单），禁止仅因把握不足就 escalate_human。",
     ].join("\n");
 
     const raw = await callRelayLlm(
@@ -1667,17 +1753,19 @@ export class SwarmSupervisor {
       { baseMaxTokens: 420, fetchFn: this.fetchFn },
     );
     const parsed = parseSupervisorPrescription(raw);
-    // Guardrail: if deterministic rules confirmed an explicit step-cap/disconnect continue with an idle ready composer
-    // and zero lock conflicts, never let an overly cautious LLM defer_wait stall recovery indefinitely.
+    // Guardrail: with an idle ready composer and zero lock conflicts, never let an overly cautious LLM
+    // defer_wait / escalate_human stall an open task when deterministic rules found an actionable recovery
+    // (explicit step-cap continue, or the done-or-continue nudge). Only explicit human-decision requests
+    // (which deterministic rules themselves map to escalate_human) may reach a human card.
     if (
-      parsed?.action === "defer_wait" &&
-      fallback?.action === "reply_current" &&
+      (parsed?.action === "defer_wait" || parsed?.action === "escalate_human") &&
+      (fallback?.action === "reply_current" || fallback?.action === "mark_done_and_clear") &&
       composerReady &&
       lockInfo.conflicts.length === 0
     ) {
       return {
         ...fallback,
-        reason: `${fallback.reason}（已覆盖保守 defer_wait）`,
+        reason: `${fallback.reason}（已覆盖保守 ${parsed.action}）`,
       };
     }
     return parsed || fallback;
@@ -1886,11 +1974,15 @@ export class SwarmSupervisor {
       if (health.launcher_lock_active || this.isLaunchBusyFn()) {
         return { ok: true, skipped: "launcher_busy" };
       }
-      if (!force && (userInteracting || idleSeconds < this.config.idleBeforeActSec)) {
+      if (!force && userInteracting) {
+        this._noteSkip("user_interacting_gemini");
         return { ok: true, skipped: "user_active" };
       }
-      // Foreground window launching (which briefly activates Gemini) requires longer user idle (default 20s) so reading/pausing never gets interrupted!
+      // Background AX inspect / reply never steals focus, so global keyboard activity in OTHER apps must not starve
+      // the supervisor. Only foreground window launching (which briefly activates Gemini) requires global idle time.
       const canLaunchForeground = force || (!userInteracting && idleSeconds >= this.config.idleBeforeLaunchSec);
+      if (!canLaunchForeground) this._noteForegroundBlocked(idleSeconds);
+      else this.foregroundBlockedSince = 0;
 
       // At most 1 UI mutation per 15s cycle to keep Gemini calm and deterministic
       let acted = false;
@@ -2259,8 +2351,28 @@ export class SwarmSupervisor {
             continue;
           }
 
-          // Check resume cap before calling AI
+          // Check resume cap before calling AI: instead of silently parking on a card, hand over to ONE fresh window
+          // (release task + locks); only fall back to a human card when that is impossible.
           if ((updatedCase.resumeCount || 0) >= this.config.maxResumesPerTask) {
+            if (canLaunchForeground && globalActive < this.config.maxGlobalWorkers && (updatedCase.handoverCount || 0) < 1) {
+              const ho = await this._launchHandoverWorker({
+                project: proj,
+                swarm: sw,
+                taskId: task.id,
+                handoffBrief: `原窗口 ${task.assignee} 已续跑 ${updatedCase.resumeCount} 次仍未结单。请认领 #${task.id}（${task.title}），先核验工作区现有改动与测试；已完成则跑最小验证后 swarmctl done，否则补齐剩余部分。`,
+                reason: `续跑达上限 ${updatedCase.resumeCount} 次，自动释放并换新窗接管`,
+                sidebarEntries,
+              });
+              if (ho.ok) {
+                this.store.appendTaskEvent(proj, sw, task, "handover", `续跑达上限自动换窗: ${ho.workerName}`, {
+                  handoverCount: (updatedCase.handoverCount || 0) + 1,
+                  lastActionAt: Date.now(),
+                });
+                this.stoppedFirstSeen.delete(trackKey);
+                acted = true;
+                continue;
+              }
+            }
             const { isNew } = this.store.upsertCard({
               dedupKey: `cap:${trackKey}`,
               severity: "warn",
@@ -2354,10 +2466,14 @@ export class SwarmSupervisor {
             acted = true;
           } else if (verdict.action === "mark_done_and_clear") {
             // Business closure for zombie in_progress tasks where worker claimed done/idle but forgot `swarmctl done`:
-            // 1st time: send a crisp closeout nudge to the existing chat; if already nudged or failed, escalate a card with 1-click handover!
-            const nudges = Number(updatedCase.nudgeCount || 0);
+            // stage 1: send the done-or-continue nudge (repeatable whenever the board moved since the last nudge);
+            // stage 2 (still zombie, zero board movement since nudge): release + fresh-window verification automatically;
+            // only when no window can be launched does it fall back to a human card.
+            const lastNudgeAt = Number(updatedCase.lastNudgeAt || 0);
+            const movedSinceNudge = lastNudgeAt > 0 && lastMovedMs > lastNudgeAt;
+            const nudges = movedSinceNudge ? 0 : Number(updatedCase.nudgeCount || 0);
             if (nudges < 1) {
-              const nudgeText = `看板上 #${task.id} 仍处于 in_progress：如果你已完成改动与校验，请补执行 swarmctl done --task ${task.id} 提交结单；如果尚未完成请继续执行。`;
+              const nudgeText = buildDoneOrContinueNudge(task.id);
               const nudged = await this.bridge.sendReply({
                 conversationId: entry.id,
                 title: entry.title,
@@ -2368,8 +2484,11 @@ export class SwarmSupervisor {
               if (nudged?.ok) {
                 this.store.appendTaskEvent(proj, sw, task, "nudge_done", `催单补提交 swarmctl done: ${verdict.reason}`, {
                   nudgeCount: nudges + 1,
+                  lastNudgeAt: Date.now(),
                   lastActionAt: Date.now(),
                 });
+                this.store.clearCardsFor({ project: proj, swarm: sw, taskId: task.id });
+                this.stoppedFirstSeen.delete(trackKey);
                 this.store.appendTimeline({
                   kind: "nudge",
                   swarm: sw,
@@ -2403,6 +2522,25 @@ export class SwarmSupervisor {
                 acted = true;
               }
             } else {
+              if (canLaunchForeground && globalActive < this.config.maxGlobalWorkers && (updatedCase.handoverCount || 0) < 1) {
+                const ho = await this._launchHandoverWorker({
+                  project: proj,
+                  swarm: sw,
+                  taskId: task.id,
+                  handoffBrief: `原窗口 ${task.assignee} 已停止且催单后仍未提交 swarmctl done。请认领 #${task.id}（${task.title}），核验工作区现有改动与测试；已完成则跑最小验证后直接 swarmctl done，否则补齐剩余部分。`,
+                  reason: "催单后仍未结单，自动释放并开新窗核验收口",
+                  sidebarEntries,
+                });
+                if (ho.ok) {
+                  this.store.appendTaskEvent(proj, sw, task, "handover", `催单无果自动换窗核验: ${ho.workerName}`, {
+                    handoverCount: (updatedCase.handoverCount || 0) + 1,
+                    lastActionAt: Date.now(),
+                  });
+                  this.stoppedFirstSeen.delete(trackKey);
+                  acted = true;
+                  continue;
+                }
+              }
               const { card, isNew } = this.store.upsertCard({
                 dedupKey: `zombie:${trackKey}`,
                 severity: "warn",
@@ -2610,11 +2748,37 @@ export class SwarmSupervisor {
           const sw = state.swarm || "default";
           if (!this.isBoardManaged(proj, sw)) continue;
           const ops = this.store.readBoardOps(proj, sw);
+          const projectBoards = loadedBoards
+            .map((b) => b.state)
+            .filter((s) => s && (s.project || null) === proj)
+            .map((s) => ({ swarm: s.swarm || "default", finished: Boolean(s.finishedAt) }));
+          const wakeFp = closeoutContextFingerprint(state, projectBoards);
+          // Re-arm the manager wakeup budget whenever the board's situation materially changed since the last wakeup
+          // (task statuses moved, or a peer board in the same project finished). A cap reached while waiting on another
+          // board must not leave this board stranded forever once that board completes.
+          if ((ops.managerWakeups || 0) >= this.config.maxManagerWakeupsPerBoard && ops.wakeFingerprint && ops.wakeFingerprint !== wakeFp) {
+            ops.managerWakeups = 0;
+            ops.managerCapEscalated = false;
+            ops.lastManagerWakeAt = 0;
+            ops.idleSince = null;
+            ops.wakeFingerprint = wakeFp;
+            this.store.writeBoardOps(proj, sw, ops);
+            this.store.clearCardsFor({ project: proj, swarm: sw });
+            this.store.appendTimeline({
+              kind: "rearm_manager",
+              swarm: sw,
+              summary: "看板局面已变化（任务状态变动或同项目前置看板已结项），已重置终验 Manager 唤醒额度",
+            });
+          } else if (!ops.wakeFingerprint && (ops.managerWakeups || 0) > 0) {
+            ops.wakeFingerprint = wakeFp;
+            this.store.writeBoardOps(proj, sw, ops);
+          }
 
           const check = evaluateCloseoutReadiness(state, {
             sidebarEntries,
             ops,
             nowMs,
+            projectBoards,
             managerIdleWaitSec: force ? 0 : this.config.managerIdleWaitSec,
             managerWakeupCooldownSec: this.config.managerWakeupCooldownSec,
             maxManagerWakeupsPerBoard: this.config.maxManagerWakeupsPerBoard,
@@ -2648,7 +2812,12 @@ export class SwarmSupervisor {
             this.notifyFn(`Supervisor · ${sw} 待终验确认`, "终验 Manager 唤醒达上限，请前往 Dashboard 核查。");
           } else if (check.ready && canLaunchForeground) {
             const wake = await this.wakeManagerForBoard(proj, sw, { force: false, customReason: check.triggerReason });
-            if (wake.ok) acted = true;
+            if (wake.ok) {
+              const opsAfter = this.store.readBoardOps(proj, sw);
+              opsAfter.wakeFingerprint = wakeFp;
+              this.store.writeBoardOps(proj, sw, opsAfter);
+              acted = true;
+            }
           }
         }
       }
@@ -2728,10 +2897,15 @@ export class SwarmSupervisor {
       const managed = this.isBoardManaged(proj, sw);
       const sidebarFresh = Array.isArray(sidebarEntries) && sidebarEntries.length > 0 && Boolean(this.lastBridgeHealth?.ok && this.lastBridgeHealth?.authorized);
       const runtime = classifyBoardInProgressTasks(state, { sidebarEntries, sidebarFresh, ops, nowMs });
+      const projectBoards = loadedBoards
+        .map((b) => b.state)
+        .filter((s) => s && (s.project || null) === proj)
+        .map((s) => ({ swarm: s.swarm || "default", finished: Boolean(s.finishedAt) }));
       const closeout = evaluateCloseoutReadiness(state, {
         sidebarEntries,
         ops,
         nowMs,
+        projectBoards,
         managerIdleWaitSec: this.config.managerIdleWaitSec,
         managerWakeupCooldownSec: this.config.managerWakeupCooldownSec,
         maxManagerWakeupsPerBoard: this.config.maxManagerWakeupsPerBoard,

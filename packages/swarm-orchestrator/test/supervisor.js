@@ -24,6 +24,9 @@ import {
   resolveChatCompletionsUrl,
   sanitizeReplyText,
   sidebarTitleMatchesBoard,
+  looksLikeFinalReport,
+  blockedWaitingOnPeerBoards,
+  closeoutContextFingerprint,
 } from "../src/supervisor.js";
 import { buildManagerCloseoutPrompt, buildWorkerLaunchPrompt } from "../src/launcher.js";
 import { createDashboardServer } from "../src/dashboard.js";
@@ -109,6 +112,16 @@ try {
       caseFile: { resumeCount: 0 },
     });
     assert.equal(humanDecisionPriority.action, "escalate_human", "explicit human decision prompt must never be auto-resumed");
+
+    // Real incident: final four-section report, board still in_progress -> must nudge swarmctl done, never park on a human card
+    const w2Report = "【已验证通过的闭环功能】vitest 14 suites exit=0\n【真实阻塞点】无代码或架构阻塞。\n【唯一 P0 下一步】运行 /opt/homebrew/bin/swarmctl status --swarm \"02_支付链路重构\" 核实 #2 已落盘 [done] 并解锁 #6";
+    assert.equal(looksLikeFinalReport(w2Report), true);
+    const zombieRule = deterministicTaskFallback({ task: { id: 2, title: "T2" }, chatSnap: { last_assistant_reply: w2Report }, caseFile: {} });
+    assert.equal(zombieRule.action, "mark_done_and_clear", "final report with open board task must trigger the done nudge");
+
+    const ambiguousIdle = deterministicTaskFallback({ task: { id: 3, title: "T3" }, chatSnap: { last_assistant_reply: "已更新组件样式。" }, caseFile: {} });
+    assert.equal(ambiguousIdle.action, "mark_done_and_clear", "idle chat without signals must get the safe done-or-continue nudge, not a silent human card");
+    assert.equal(looksLikeFinalReport("已更新组件样式。"), false);
   }
 
   // 3. Natural Chinese Manager Closeout Prompt (zero English prompt-injection triggers)
@@ -219,6 +232,33 @@ try {
       { sidebarEntries: [{ title: "订单接口重构-w4" }] },
     );
     assert.equal(nextName, "订单接口重构-w8");
+
+    // Cross-board wait: #4 blocked explicitly on peer board 02 -> do NOT burn a Manager wakeup while 02 is unfinished
+    const peerBlocked = {
+      swarm: "03_发布收官",
+      project: "/Users/demo/Projects/real-app",
+      createdAt: new Date(nowMs).toISOString(),
+      agents: { "03-w1": { name: "03-w1", role: "worker", lastSeen: new Date(nowMs).toISOString() } },
+      tasks: [
+        { id: 1, title: "A", status: "done", assignee: "03-w1", dependsOn: [] },
+        { id: 2, title: "B", status: "done", assignee: "03-w1", dependsOn: [] },
+        { id: 4, title: "Gate", status: "blocked", assignee: "03-w1", dependsOn: [1, 2], notes: [{ by: "03-mgr-1", text: "唯一外部阻塞：前置看板02_支付链路重构仅 4/6 done" }] },
+      ],
+    };
+    const peersOpen = [{ swarm: "03_发布收官", finished: false }, { swarm: "02_支付链路重构", finished: false }];
+    const peersDone = [{ swarm: "03_发布收官", finished: false }, { swarm: "02_支付链路重构", finished: true }];
+    assert.deepEqual(blockedWaitingOnPeerBoards(peerBlocked, [peerBlocked.tasks[2]], peersOpen), ["02_支付链路重构"]);
+    const cPeerWait = evaluateCloseoutReadiness(peerBlocked, { ops: { idleSince: nowMs - 65_000 }, nowMs, projectBoards: peersOpen });
+    assert.equal(cPeerWait.ready, false);
+    assert.equal(cPeerWait.reason, "waiting_peer_board");
+    const cPeerFreed = evaluateCloseoutReadiness(peerBlocked, { ops: { idleSince: nowMs - 65_000 }, nowMs, projectBoards: peersDone });
+    assert.equal(cPeerFreed.ready, true, "once the peer board finishes, the blocked board must be eligible for a Manager again");
+    assert.equal(cPeerFreed.triggerKind, "manager_blocked_triage");
+    assert.notEqual(
+      closeoutContextFingerprint(peerBlocked, peersOpen),
+      closeoutContextFingerprint(peerBlocked, peersDone),
+      "peer board completion must change the closeout fingerprint (re-arms exhausted wakeup budget)",
+    );
   }
 
   // 5. Full SwarmSupervisor E2E Cycle: Interrupted Task Auto-Reply + 96% Manager Wakeup
@@ -295,6 +335,90 @@ try {
     assert.equal(wokenManagers.length, 1);
     assert.equal(wokenManagers[0].name, "测试重构-mgr-1");
     assert.match(wokenManagers[0].briefing, /done=2\/2/);
+  }
+
+  // 5b. Zombie in_progress E2E: user typing in ANOTHER app (global idle 2s) must not starve background nudges;
+  //     final report without `swarmctl done` -> nudge; still zombie with no board movement -> auto fresh-window handover.
+  {
+    const zStore = await openBoard("催单测试", tmpProj);
+    const oldIso = new Date(Date.now() - 10 * 60_000).toISOString();
+    await zStore.update((st) => {
+      st.goal = "催单闭环";
+      st.project = tmpProj;
+      st.agents["催单测试-w1"] = { name: "催单测试-w1", role: "worker", status: "online", lastSeen: oldIso };
+      st.tasks.push(
+        { id: 1, title: "前置", status: "done", assignee: "催单测试-w1", dependsOn: [] },
+        { id: 2, title: "僵尸任务", status: "in_progress", assignee: "催单测试-w1", dependsOn: [1], progress: 30, claimedAt: oldIso, progressAt: oldIso, updatedAt: oldIso },
+      );
+    });
+    const sent = [];
+    const launched = [];
+    let globalIdle = 2;
+    const zBridge = {
+      baseUrl: "http://127.0.0.1:56433",
+      health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+      listSidebar: async () => ({
+        ok: true,
+        user_interacting: false,
+        idle_seconds: globalIdle,
+        entries: [{ id: "conv-z", title: "催单测试-w1", is_in_progress: false, is_ready: false, is_flagged: false }],
+      }),
+      inspectChat: async () => ({
+        ok: true,
+        is_streaming: false,
+        has_composer: true,
+        composer_draft_empty: true,
+        last_assistant_reply: "【已验证通过的闭环功能】vitest exit=0\n【唯一 P0 下一步】运行 swarmctl status 核实 #2 已落盘 [done]",
+        error_banner: "",
+        hard_filter: null,
+      }),
+      sendReply: async (req) => {
+        sent.push(req);
+        return { ok: true, sent: true };
+      },
+    };
+    const zb = new SwarmSupervisor({
+      homeDir: tmpHome,
+      axConfigPath: path.join(tmpHome, "nonexistent-ax.json"),
+      ignoreTempProjects: false,
+      bridgeClient: zBridge,
+      listBoardsFn: () => [{ swarm: "催单测试", project: tmpProj, label: "催单测试" }],
+      openStoreFn: async () => zStore,
+      launchFn: async (opts) => {
+        launched.push(opts);
+        return { ok: true, code: "OK", results: [{ name: opts.workers[0].name, status: "launched", submitted: true }] };
+      },
+      launchManagerFn: async () => ({ ok: false, code: "NOOP" }),
+    });
+    const ageGrace = () => {
+      for (const k of zb.stoppedFirstSeen.keys()) zb.stoppedFirstSeen.set(k, Date.now() - 120_000);
+    };
+
+    const z1 = await zb.runCycle({ force: false });
+    assert.notEqual(z1.skipped, "user_active", "global keyboard activity outside Gemini must not skip background supervision");
+    ageGrace();
+    const z2 = await zb.runCycle({ force: false });
+    assert.equal(z2.acted, true);
+    assert.equal(sent.length, 1, "zombie task must get exactly one done-or-continue nudge");
+    assert.match(sent[0].text, /swarmctl done --task 2/);
+    assert.match(sent[0].text, /--status blocked/);
+    assert.equal(zb.store.readCards().length, 0, "nudge path must not create a silent human card");
+    assert.equal(launched.length, 0, "no foreground launch while user is active (global idle 2s)");
+
+    // Still zombie, zero board movement since the nudge, user now idle -> auto release + fresh-window verification
+    const c = zb.store.readTaskCase(tmpProj, "催单测试", 2);
+    zb.store.writeTaskCase(tmpProj, "催单测试", 2, { ...c, lastActionAt: Date.now() - 10 * 60_000 });
+    globalIdle = 60;
+    await zb.runCycle({ force: false }); // re-seed stopped grace after the nudge cleared it
+    ageGrace();
+    const z3 = await zb.runCycle({ force: false });
+    assert.equal(z3.acted, true);
+    assert.equal(sent.length, 1, "must not spam a second identical nudge when nothing moved");
+    assert.equal(launched.length, 1, "still-zombie task must be auto-handed to a fresh verification window");
+    const zAfter = await zStore.view();
+    const t2 = zAfter.tasks.find((t) => t.id === 2);
+    assert.equal(t2.status, "todo", "handover must release the zombie task back to todo for the fresh window to claim");
+    assert.ok(zb.getState().diagnostics, "Supervisor state must expose skip diagnostics");
   }
 
   // 6. Dashboard Supervisor HTTP Routes & CSRF Guard
