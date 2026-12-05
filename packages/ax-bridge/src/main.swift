@@ -3553,7 +3553,9 @@ final class AppWatcher {
     private var pendingScanWorkItem: DispatchWorkItem?
     private var fallbackTimer: DispatchSourceTimer?
 
-    private var isScanning: Bool = false
+    private let scanStateLock = NSLock()
+    private var scanScheduledOrRunning: Bool = false
+    private var bridgeWaitersCount: Int = 0
     private var pendingRescanReason: String? = nil
     private var lastGlobalClickTime: Date = .distantPast
     private var lastSidebarSwitchTime: Date = .distantPast
@@ -3944,23 +3946,43 @@ final class AppWatcher {
         }
     }
 
-    private func triggerBackgroundScan(reason: String) {
-        scanQueue.async { [weak self] in
-            guard let self = self, !self.isStopped, !self.app.isTerminated else { return }
-            if self.isScanning {
-                self.pendingRescanReason = reason
-                return
-            }
-            self.isScanning = true
-            self.performScan(reason: reason)
-            self.isScanning = false
+    private func hasBridgeWaiter() -> Bool {
+        scanStateLock.lock()
+        defer { scanStateLock.unlock() }
+        return bridgeWaitersCount > 0
+    }
 
-            if let nextReason = self.pendingRescanReason {
-                self.pendingRescanReason = nil
-                DispatchQueue.main.async { [weak self] in
-                    self?.scheduleScan(reason: nextReason, delayMs: self?.config.eventCoalesceMs ?? 200)
+    private func triggerBackgroundScan(reason: String) {
+        // 真正的单飞合并：在进入串行 scanQueue 之前加锁去重，彻底消灭高频 AXObserver/fallbackTimer 导致的 FIFO 队列积压与 scan_queue_timeout
+        scanStateLock.lock()
+        if scanScheduledOrRunning || bridgeWaitersCount > 0 {
+            pendingRescanReason = reason
+            scanStateLock.unlock()
+            return
+        }
+        scanScheduledOrRunning = true
+        scanStateLock.unlock()
+
+        scanQueue.async { [weak self] in
+            guard let self = self else { return }
+            defer {
+                var nextReason: String? = nil
+                self.scanStateLock.lock()
+                self.scanScheduledOrRunning = false
+                if self.bridgeWaitersCount == 0, let r = self.pendingRescanReason {
+                    self.pendingRescanReason = nil
+                    nextReason = r
+                }
+                self.scanStateLock.unlock()
+
+                if let r = nextReason, !self.isStopped, !self.app.isTerminated {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.scheduleScan(reason: r, delayMs: self?.config.eventCoalesceMs ?? 200)
+                    }
                 }
             }
+            guard !self.isStopped, !self.app.isTerminated else { return }
+            self.performScan(reason: reason)
         }
     }
 
@@ -4028,12 +4050,17 @@ final class AppWatcher {
         var blockedInThisPass = false
         var hitChatBudget = false
         var hitSidebarBudget = false
+        var yieldedForBridge = false
 
         // 检查当前打开窗口对应的会话是否被用户在菜单栏取消勾选（排除免打扰；侧边栏扫到选中行后还会实时更新）
         var currentWindowExcluded = isAnyWindowTitleExcluded(windowTitles)
 
         func dfs(_ element: AXUIElement, depth: Int, insideSidebar: Bool, insideSelectedRow: Bool) {
-            guard !actedInThisPass, !isStopped, depth <= config.maxDepth, nodeCount < config.maxNodes else {
+            if self.hasBridgeWaiter() {
+                yieldedForBridge = true
+                return
+            }
+            guard !actedInThisPass, !isStopped, !yieldedForBridge, depth <= config.maxDepth, nodeCount < config.maxNodes else {
                 if nodeCount >= config.maxNodes {
                     if insideSidebar { hitSidebarBudget = true } else { hitChatBudget = true }
                 }
@@ -4316,7 +4343,7 @@ final class AppWatcher {
             let effectiveKids = (r == "AXOutline" && kids.count > 48) ? Array(kids.prefix(48)) : kids
             for child in effectiveKids {
                 dfs(child, depth: depth + 1, insideSidebar: nowInSidebar, insideSelectedRow: nowSelectedRow)
-                if actedInThisPass || isStopped { break }
+                if actedInThisPass || isStopped || yieldedForBridge { break }
                 if nowInSidebar && (hitSidebarBudget || waitingDelayInThisPass || coolingDownInThisPass) { break }
                 if !nowInSidebar && hitChatBudget { break }
             }
@@ -4324,7 +4351,7 @@ final class AppWatcher {
 
         for win in candidateWindows {
             dfs(win, depth: 0, insideSidebar: false, insideSelectedRow: false)
-            if actedInThisPass || hitChatBudget || isStopped { break }
+            if actedInThisPass || hitChatBudget || isStopped || yieldedForBridge { break }
         }
         let hitBudgetLimit = hitChatBudget || hitSidebarBudget
 
@@ -4338,7 +4365,7 @@ final class AppWatcher {
             elemMap[entry.info.id] = entry.element
             titleMap[entry.info.id] = entry.info.title
         }
-        let sidebarScanComplete = foundSidebarOutline && !hitSidebarBudget && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !isStopped
+        let sidebarScanComplete = foundSidebarOutline && !hitSidebarBudget && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !isStopped && !yieldedForBridge
         uiLock.lock()
         if sidebarScanComplete && !elemMap.isEmpty {
             lastSidebarElements = elemMap
@@ -4367,6 +4394,14 @@ final class AppWatcher {
         }
         if let tb = sidebarToggleBtn { lastSidebarToggleButton = tb }
         uiLock.unlock()
+
+        if yieldedForBridge {
+            // 立即让出 scanQueue 给等待中的 AX Bridge 请求，并将本次扫描记为待补扫
+            scanStateLock.lock()
+            if pendingRescanReason == nil { pendingRescanReason = "post_bridge_yield" }
+            scanStateLock.unlock()
+            return
+        }
 
         // 侧边栏收起检测 + 礼貌自动展开（不与人工手动收起打架）
         let isSidebarCollapsed = (!hitBudgetLimit && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !foundSidebarOutline)
@@ -5350,10 +5385,39 @@ final class AppWatcher {
         if isStopped || app.isTerminated {
             return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "target_app_unavailable"])
         }
+        scanStateLock.lock()
+        bridgeWaitersCount += 1
+        scanStateLock.unlock()
+
+        let callStateLock = NSLock()
+        var timedOut = false
         let sem = DispatchSemaphore(value: 0)
         var result: BridgeResponse? = nil
+
         scanQueue.async { [weak self] in
-            defer { sem.signal() }
+            defer {
+                if let self = self {
+                    var kickReason: String? = nil
+                    self.scanStateLock.lock()
+                    self.bridgeWaitersCount = max(0, self.bridgeWaitersCount - 1)
+                    if self.bridgeWaitersCount == 0 && !self.scanScheduledOrRunning, let r = self.pendingRescanReason {
+                        self.pendingRescanReason = nil
+                        kickReason = r
+                    }
+                    self.scanStateLock.unlock()
+                    if let r = kickReason, !self.isStopped, !self.app.isTerminated {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.scheduleScan(reason: r, delayMs: 200)
+                        }
+                    }
+                }
+                sem.signal()
+            }
+            callStateLock.lock()
+            let alreadyTimedOut = timedOut
+            callStateLock.unlock()
+            if alreadyTimedOut { return }
+
             guard let self = self, !self.isStopped, !self.app.isTerminated else {
                 result = BridgeResponse(statusCode: 503, body: ["ok": false, "error": "target_app_unavailable"])
                 return
@@ -5361,6 +5425,9 @@ final class AppWatcher {
             result = block()
         }
         if sem.wait(timeout: .now() + timeoutSec) == .timedOut {
+            callStateLock.lock()
+            timedOut = true
+            callStateLock.unlock()
             return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "scan_queue_timeout"])
         }
         return result ?? BridgeResponse(statusCode: 500, body: ["ok": false, "error": "empty_bridge_result"])

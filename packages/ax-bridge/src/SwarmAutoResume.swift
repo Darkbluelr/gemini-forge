@@ -743,7 +743,7 @@ enum SwarmChatInspector {
             var visited = 0
             while let (node, depth) = stack.popLast() {
                 visited += 1
-                if visited > 1100 || (visited % 32 == 0 && Date() >= deadline) { break }
+                if visited > 1100 || (visited % 8 == 0 && Date() >= deadline) { break }
                 let role = AXHelper.role(node)
                 let id = AXHelper.identifier(node)
 
@@ -838,7 +838,7 @@ enum SwarmChatInspector {
         var visited = 0
         while let (node, depth) = stack.popLast() {
             visited += 1
-            if visited > 140 || (visited % 24 == 0 && Date() >= deadline) { break }
+            if visited > 140 || (visited % 8 == 0 && Date() >= deadline) { break }
             let role = AXHelper.role(node)
             let id = AXHelper.identifier(node)
 

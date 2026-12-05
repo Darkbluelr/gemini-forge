@@ -12,6 +12,7 @@ import {
   collectProjectLocks,
   compactCaseFile,
   countWorkerRunnable,
+  deterministicTaskFallback,
   evaluateCloseoutReadiness,
   findRenamedBlueDotCandidates,
   hardPreFilterChat,
@@ -93,6 +94,14 @@ try {
     assert.equal(parseSupervisorPrescription('{"action":"delete_everything"}'), null, "unknown action rejected fail-closed");
     assert.equal(resolveChatCompletionsUrl("https://relay.example.com"), "https://relay.example.com/v1/chat/completions");
     assert.equal(resolveChatCompletionsUrl("https://relay.example.com/v1/"), "https://relay.example.com/v1/chat/completions");
+
+    const stepCapRule = deterministicTaskFallback({
+      task: { id: 2, title: "Wave2" },
+      chatSnap: { last_assistant_reply: "步数触顶前已触发校验。请回复「继续」，我将直接接续完成。" },
+      caseFile: { resumeCount: 0 },
+    });
+    assert.equal(stepCapRule.action, "reply_current");
+    assert.match(stepCapRule.reply, /继续/);
   }
 
   // 3. Natural Chinese Manager Closeout Prompt (zero English prompt-injection triggers)

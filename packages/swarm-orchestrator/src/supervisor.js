@@ -653,6 +653,10 @@ export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
     combined.includes("connection reset") ||
     combined.includes("stream closed") ||
     combined.includes("步数上限") ||
+    combined.includes("步数触顶") ||
+    combined.includes("请回复「继续」") ||
+    combined.includes("回复「继续」") ||
+    combined.includes("回复继续") ||
     combined.includes("max steps") ||
     combined.includes("step limit") ||
     combined.includes("网络错误") ||
