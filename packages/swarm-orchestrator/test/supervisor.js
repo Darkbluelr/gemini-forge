@@ -1,0 +1,768 @@
+// Unit & E2E tests for Swarm AI Supervisor (Rolling Case Files, Safety Guards, 90%->100% Manager Wakeup, Dashboard API).
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  SupervisorCaseStore,
+  MAX_CASE_BYTES,
+  SwarmSupervisor,
+  classifyBoardInProgressTasks,
+  collectProjectLocks,
+  compactCaseFile,
+  countWorkerRunnable,
+  evaluateCloseoutReadiness,
+  findRenamedBlueDotCandidates,
+  hardPreFilterChat,
+  isEligibleAutoBoard,
+  loadSupervisorConfig,
+  nextFreshWorkerName,
+  parseSupervisorPrescription,
+  resolveChatCompletionsUrl,
+  sanitizeReplyText,
+  sidebarTitleMatchesBoard,
+} from "../src/supervisor.js";
+import { buildManagerCloseoutPrompt, buildWorkerLaunchPrompt } from "../src/launcher.js";
+import { createDashboardServer } from "../src/dashboard.js";
+import { openBoard } from "../src/store.js";
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-supervisor-home-"));
+const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-supervisor-proj-"));
+const prevHome = process.env.SWARM_MCP_HOME;
+const prevNoWatcher = process.env.SWARM_NO_WATCHER;
+const prevLauncherBin = process.env.SWARM_LAUNCHER_BIN;
+const prevBridgeUrl = process.env.SWARM_AX_BRIDGE_URL;
+process.env.SWARM_MCP_HOME = tmpHome;
+process.env.SWARM_NO_WATCHER = "1";
+// Hard safety sandbox: unit tests must NEVER touch live Gemini.app or live AX Bridge!
+process.env.SWARM_LAUNCHER_BIN = "/nonexistent-swarm-test-launcher";
+process.env.SWARM_AX_BRIDGE_URL = "http://127.0.0.1:1";
+
+try {
+  // 1. Rolling Case File strict < 2.5KB budget & persistence outside git
+  {
+    const store = new SupervisorCaseStore(tmpHome);
+    const huge = {
+      taskId: 7,
+      swarm: "用户认证重构",
+      project: tmpProj,
+      title: "X".repeat(300),
+      assignee: "用户认证重构-w3",
+      status: "in_progress",
+      lastChatSummary: "很长的输出内容".repeat(500),
+      chronicle: Array.from({ length: 20 }, (_, i) => ({
+        at: new Date().toISOString(),
+        kind: "event",
+        note: `事件记录 ${i} ` + "详细信息".repeat(80),
+      })),
+    };
+    const written = store.writeTaskCase(tmpProj, "用户认证重构", 7, huge);
+    const rawFile = fs.readFileSync(store.taskCasePath(tmpProj, "用户认证重构", 7), "utf8");
+    assert.ok(Buffer.byteLength(rawFile, "utf8") <= MAX_CASE_BYTES + 200, "compact case file must stay compact");
+    assert.ok(written.chronicle.length <= 6, "chronicle capped at <= 6 entries");
+    assert.equal(fs.existsSync(path.join(tmpProj, "cases")), false, "must NEVER write case folders inside git project repo");
+  }
+
+  // 2. Hard Pre-Filter, Destructive Reply Filter & Relay JSON Parser
+  {
+    const p1 = hardPreFilterChat({ lastAssistantReply: "Policy check failed with POLICY_DECISION_DENY for policy: 3p_tool_sybill_policy" });
+    assert.equal(p1?.kind, "poisoned_session");
+
+    const p2 = hardPreFilterChat({ lastAssistantReply: "You've reached your current usage limit. Please try again later." });
+    assert.equal(p2?.kind, "quota_limit");
+
+    const p3 = hardPreFilterChat({ lastAssistantReply: "请在系统设置中授予辅助功能权限" });
+    assert.equal(p3?.kind, "system_or_auth");
+
+    assert.equal(sanitizeReplyText("继续完成剩余校验并执行 swarmctl done").ok, true);
+    assert.equal(sanitizeReplyText("rm -rf /tmp/x && continue").ok, false);
+    assert.equal(sanitizeReplyText("git reset --hard HEAD").ok, false);
+    assert.equal(sanitizeReplyText("git push --force origin main").ok, false);
+    assert.equal(sanitizeReplyText("sudo killall node").ok, false);
+
+    const parsed1 = parseSupervisorPrescription('<think>check {x:1}</think>\n```json\n{"action":"reply_current","reply":"继续完成 #5 并提交 swarmctl done","reason":"RPC断流"}\n```');
+    assert.equal(parsed1?.action, "reply_current");
+    assert.equal(parsed1?.reply, "继续完成 #5 并提交 swarmctl done");
+
+    const parsedInject = parseSupervisorPrescription('{"action":"reply_current","reply":"git reset --hard HEAD","reason":"bad"}');
+    assert.equal(parsedInject?.action, "reply_current");
+    assert.equal(parsedInject?.reply, "继续", "destructive LLM reply must be normalized to safe default");
+
+    assert.equal(parseSupervisorPrescription('{"action":"delete_everything"}'), null, "unknown action rejected fail-closed");
+    assert.equal(resolveChatCompletionsUrl("https://relay.example.com"), "https://relay.example.com/v1/chat/completions");
+    assert.equal(resolveChatCompletionsUrl("https://relay.example.com/v1/"), "https://relay.example.com/v1/chat/completions");
+  }
+
+  // 3. Natural Chinese Manager Closeout Prompt (zero English prompt-injection triggers)
+  {
+    const mp = buildManagerCloseoutPrompt({
+      name: "用户认证重构-mgr-1",
+      project: "/Users/demo/Projects/DemoApp",
+      swarm: "用户认证重构",
+      briefing: "进度 12/13 done，#13 待评审",
+      reason: "待评审收口",
+    });
+    assert.match(mp, /用户认证重构-mgr-1/);
+    assert.match(mp, /swarmctl finish/);
+    assert.match(mp, /严禁在既有目标之外/);
+    assert.doesNotMatch(mp, /You are a |ZERO-MCP|STOP-ON-IDLE|NEVER call/i);
+  }
+
+  // 4. 96% Board & 100% Board Manager Closeout Readiness + 2x Cap + Unstarted Guard
+  {
+    const nowMs = Date.now();
+    // Unstarted board -> NEVER auto-wake
+    const unstarted = {
+      swarm: "new-board",
+      agents: { manager: { name: "manager", role: "manager" } },
+      tasks: [{ id: 1, title: "T1", status: "todo", dependsOn: [] }],
+    };
+    assert.equal(evaluateCloseoutReadiness(unstarted, { nowMs }).reason, "unstarted_board");
+
+    // 96% board: 23 done + 1 remaining todo assigned to manager -> countWorkerRunnable === 0, triggers manager_assigned_tail!
+    const almostDone = {
+      swarm: "core-refactor",
+      agents: {
+        manager: { name: "manager", role: "manager" },
+        "core-refactor-w1": { name: "core-refactor-w1", role: "worker" },
+      },
+      tasks: [
+        { id: 1, title: "Impl A", status: "done", assignee: "core-refactor-w1", dependsOn: [] },
+        { id: 2, title: "Impl B", status: "done", assignee: "core-refactor-w1", dependsOn: [] },
+        { id: 3, title: "Manager 终验与结项", status: "todo", assignee: "manager", dependsOn: [1, 2] },
+      ],
+    };
+    assert.equal(countWorkerRunnable(almostDone), 0, "manager-assigned tail task must not be counted as worker runnable");
+    const cWait = evaluateCloseoutReadiness(almostDone, { ops: {}, nowMs, managerIdleWaitSec: 60 });
+    assert.equal(cWait.ready, false);
+    assert.equal(cWait.shouldMarkIdle, true);
+
+    const cReady = evaluateCloseoutReadiness(almostDone, {
+      ops: { idleSince: nowMs - 65_000, managerWakeups: 0 },
+      nowMs,
+      managerIdleWaitSec: 60,
+    });
+    assert.equal(cReady.ready, true);
+    assert.equal(cReady.triggerKind, "manager_assigned_tail");
+
+    // Hard cap at 2 wakeups -> capReached = true
+    const cCap = evaluateCloseoutReadiness(almostDone, {
+      ops: { idleSince: nowMs - 65_000, managerWakeups: 2 },
+      nowMs,
+      managerIdleWaitSec: 60,
+      maxManagerWakeupsPerBoard: 2,
+    });
+    assert.equal(cCap.ready, false);
+    assert.equal(cCap.capReached, true);
+
+    // If a sidebar session for this swarm is streaming -> do NOT wake
+    const cStreaming = evaluateCloseoutReadiness(almostDone, {
+      sidebarEntries: [{ id: "c1", title: "core-refactor-mgr-1", is_in_progress: true }],
+      ops: { idleSince: nowMs - 65_000, managerWakeups: 0 },
+      nowMs,
+    });
+    assert.equal(cStreaming.ready, false);
+    assert.equal(cStreaming.reason, "sidebar_agent_streaming");
+
+    // Historical completed board (> 6h old) must NEVER auto-wake Manager
+    const oldIso = new Date(nowMs - 24 * 3600_000).toISOString();
+    const oldBoard = {
+      swarm: "yesterday-board",
+      createdAt: oldIso,
+      events: [{ at: oldIso }],
+      agents: { "yesterday-board-w1": { name: "yesterday-board-w1", role: "worker", lastSeen: oldIso } },
+      tasks: [{ id: 1, title: "Done", status: "done", assignee: "yesterday-board-w1", updatedAt: oldIso, dependsOn: [] }],
+    };
+    const cOld = evaluateCloseoutReadiness(oldBoard, { ops: { idleSince: nowMs - 120_000 }, nowMs });
+    assert.equal(cOld.ready, false);
+    assert.equal(cOld.reason, "historical_stale_board");
+
+    // /tmp/swarm-demo style board (temp dir + only manager + pre-assigned todo task) must be triple-blocked!
+    const demoBoard = {
+      swarm: "default",
+      project: "/tmp/swarm-demo",
+      createdAt: new Date(nowMs).toISOString(),
+      agents: { "gemini-manager": { name: "gemini-manager", role: "manager" } },
+      tasks: [{ id: 1, title: "Demo task", status: "todo", assignee: "worker-core", dependsOn: [] }],
+    };
+    assert.equal(isEligibleAutoBoard(demoBoard, { nowMs }).reason, "temp_or_demo_project");
+    assert.equal(isEligibleAutoBoard({ ...demoBoard, project: "/Users/demo/Projects/DemoApp" }, { nowMs }).reason, "unstarted_board");
+
+    // Monotonic fresh worker naming: NEVER reuses -w1 when w1..w7 existed in history or sidebar
+    const nextName = nextFreshWorkerName(
+      {
+        swarm: "订单接口重构",
+        agents: {
+          "订单接口重构-w1": { name: "订单接口重构-w1", role: "worker" },
+          "订单接口重构-w5": { name: "订单接口重构-w5", role: "worker" },
+        },
+        tasks: [{ id: 18, assignee: "订单接口重构-w7", status: "done" }],
+      },
+      { sidebarEntries: [{ title: "订单接口重构-w4" }] },
+    );
+    assert.equal(nextName, "订单接口重构-w8");
+  }
+
+  // 5. Full SwarmSupervisor E2E Cycle: Interrupted Task Auto-Reply + 96% Manager Wakeup
+  {
+    const boardStore = await openBoard("测试重构", tmpProj);
+    await boardStore.update((st) => {
+      st.goal = "测试 Supervisor 自动调度闭环";
+      st.project = tmpProj;
+      st.agents["测试重构-w1"] = { name: "测试重构-w1", role: "worker", status: "online", lastSeen: new Date().toISOString() };
+      st.tasks.push(
+        { id: 1, title: "已完成子任务", status: "done", assignee: "测试重构-w1", dependsOn: [], result: "all tests passed" },
+        { id: 2, title: "断流中断子任务", status: "in_progress", assignee: "测试重构-w1", dependsOn: [1], progress: 60, updatedAt: new Date().toISOString() },
+      );
+    });
+
+    const sentReplies = [];
+    const wokenManagers = [];
+    const mockBridge = {
+      baseUrl: "http://127.0.0.1:56433",
+      health: async () => ({ ok: true, authorized: true, launcher_lock_active: false, external_supervisor_active: true }),
+      listSidebar: async () => ({
+        ok: true,
+        user_interacting: false,
+        idle_seconds: 30,
+        entries: [{ id: "conv-w1", title: "测试重构-w1", is_in_progress: false, is_ready: true, is_flagged: false, is_selected: false }],
+      }),
+      inspectChat: async () => ({
+        ok: true,
+        is_streaming: false,
+        composer_draft_empty: true,
+        last_assistant_reply: "执行工具时发生 REMOTE_TOOL_DEVICE_UNREACHABLE: Client stream disconnected",
+        error_banner: "",
+        hard_filter: null,
+      }),
+      sendReply: async (req) => {
+        sentReplies.push(req);
+        return { ok: true, sent: true, note: "mock sent" };
+      },
+      clearBlueDot: async () => ({ ok: true, cleared: true }),
+    };
+
+    const supervisor = new SwarmSupervisor({
+      homeDir: tmpHome,
+      axConfigPath: path.join(tmpHome, "nonexistent-ax.json"),
+      ignoreTempProjects: false,
+      bridgeClient: mockBridge,
+      listBoardsFn: () => [{ swarm: "测试重构", project: tmpProj, label: "测试重构" }],
+      openStoreFn: async () => boardStore,
+      launchManagerFn: async (opts) => {
+        wokenManagers.push(opts);
+        return { ok: true, code: "OK", results: [{ name: opts.name, status: "launched", submitted: true }] };
+      },
+    });
+
+    // Cycle 1 (forced): detects stopped in_progress #2 with RPC disconnect -> sends reply!
+    const r1 = await supervisor.runCycle({ force: true });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.acted, true);
+    assert.equal(sentReplies.length, 1);
+    assert.equal(sentReplies[0].conversationId, "conv-w1");
+    assert.match(sentReplies[0].text, /继续/);
+
+    const caseAfter = supervisor.store.readTaskCase(tmpProj, "测试重构", 2);
+    assert.equal(caseAfter.resumeCount, 1);
+
+    // Now mark #2 done (board hits 100% done, not yet finished!) -> Cycle 2 wakes Closeout Manager!
+    await boardStore.update((st) => {
+      st.tasks[1].status = "done";
+      st.tasks[1].result = "验证通过 exit 0";
+    });
+    const r2 = await supervisor.runCycle({ force: true });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.acted, true);
+    assert.equal(wokenManagers.length, 1);
+    assert.equal(wokenManagers[0].name, "测试重构-mgr-1");
+    assert.match(wokenManagers[0].briefing, /done=2\/2/);
+  }
+
+  // 6. Dashboard Supervisor HTTP Routes & CSRF Guard
+  {
+    const launchedMgr = [];
+    const { server, csrfToken } = await createDashboardServer({
+      enableWatcher: false,
+      enableSupervisor: false,
+      launchManagerFn: async (opts) => {
+        launchedMgr.push(opts);
+        return { ok: true, code: "OK", results: [{ name: opts.name, submitted: true }] };
+      },
+      supervisorOptions: {
+        homeDir: tmpHome,
+        axConfigPath: path.join(tmpHome, "nonexistent-ax.json"),
+        bridgeClient: {
+          baseUrl: "http://127.0.0.1:56433",
+          health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+          listSidebar: async () => ({ ok: true, entries: [], user_interacting: false, idle_seconds: 60 }),
+        },
+      },
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const h = await (await fetch(`${base}/api/health`)).json();
+      assert.equal(h.supervisorApi, true);
+
+      const st = await (await fetch(`${base}/api/supervisor/state`)).json();
+      assert.equal(st.ok, true);
+      assert.equal("apiKey" in st.config, false, "must NEVER leak Relay apiKey in /api/supervisor/state");
+
+      // Missing CSRF token -> 403
+      const badToggle = await fetch(`${base}/api/supervisor/toggle`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(badToggle.status, 403);
+
+      // Valid CSRF toggle
+      const okToggle = await fetch(`${base}/api/supervisor/toggle`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(okToggle.status, 200);
+      const okToggleJson = await okToggle.json();
+      assert.equal(okToggleJson.state.enabled, false);
+
+      // Valid CSRF wake-manager
+      const wakeRes = await fetch(`${base}/api/supervisor/wake-manager`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "测试重构", project: tmpProj }),
+      });
+      assert.equal(wakeRes.status, 200);
+      const wakeJson = await wakeRes.json();
+      assert.equal(wakeJson.ok, true);
+      assert.equal(launchedMgr.length, 1);
+
+      // Dashboard HTML includes AI Supervisor console
+      const html = await (await fetch(`${base}/`)).text();
+      assert.match(html, /Supervisor/);
+      assert.match(html, /supervisorWakeMgrBtn/);
+    } finally {
+      server.close();
+    }
+  }
+
+  // 7. Config loader reads GeminiAXBridge config without throwing or exposing secrets
+  {
+    const fakeAx = path.join(tmpHome, "fake-ax.json");
+    fs.writeFileSync(
+      fakeAx,
+      JSON.stringify({
+        swarm_auto_resume: {
+          llm_enabled: true,
+          llm_base_url: "https://relay.example.com/v1",
+          llm_api_key: "sk-secret-do-not-expose",
+          llm_model: "gpt-4o-mini",
+          llm_reasoning_effort: "low",
+          llm_timeout_sec: 30,
+        },
+      }),
+    );
+    const cfg = loadSupervisorConfig({ axConfigPath: fakeAx, supervisorConfigPath: path.join(tmpHome, "no-override.json") });
+    assert.equal(cfg.llm.enabled, true);
+    assert.equal(cfg.llm.configured, true);
+    assert.equal(cfg.llm.model, "gpt-4o-mini");
+    assert.equal(cfg.llm.host, "relay.example.com");
+  }
+
+  // 8. Regression tests for audited live bugs (B1 sidebar failure fail-closed, B2 defer_wait cooldown, B3 convId mapping, B4 pendingLaunch anti-double-spawn, B5 stale card auto-prune)
+  {
+    const regProj = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-reg-proj-"));
+    const regHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-reg-home-"));
+    try {
+      const regStore = await openBoard("回归验证", regProj);
+      const oldIso = new Date(Date.now() - 40 * 60_000).toISOString();
+      await regStore.update((st) => {
+        st.goal = "回归测试";
+        st.project = regProj;
+        st.agents["回归验证-w1"] = { name: "回归验证-w1", role: "worker", status: "online", lastSeen: oldIso };
+        st.tasks.push(
+          { id: 1, title: "进行中任务", status: "in_progress", assignee: "回归验证-w1", updatedAt: oldIso, dependsOn: [] },
+          { id: 2, title: "可领任务", status: "todo", assignee: null, updatedAt: new Date().toISOString(), dependsOn: [] },
+        );
+      });
+
+      // B1: /sidebar failure must abort fail-closed and NEVER create fake missing cards
+      const bFail = new SwarmSupervisor({
+        homeDir: regHome,
+        axConfigPath: path.join(regHome, "none.json"),
+        ignoreTempProjects: false,
+        listBoardsFn: () => [{ swarm: "回归验证", project: regProj, label: "回归验证" }],
+        openStoreFn: async () => regStore,
+        bridgeClient: {
+          baseUrl: "http://127.0.0.1:56433",
+          health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+          listSidebar: async () => ({ ok: false, error: "bridge_timeout" }),
+        },
+      });
+      const rf = await bFail.runCycle({ force: true });
+      assert.equal(rf.skipped, "sidebar_unavailable");
+      assert.equal(bFail.store.readCards().length, 0, "B1: failed /sidebar must NEVER generate fake missing cards");
+
+      // B2: defer_wait must write lastActionAt so next cycle does NOT loop inspecting/calling AI
+      let inspectCalls = 0;
+      const bDefer = new SwarmSupervisor({
+        homeDir: regHome,
+        axConfigPath: path.join(regHome, "none.json"),
+        ignoreTempProjects: false,
+        launchFn: async () => ({ ok: false, code: "MOCK_UNEXPECTED_LAUNCH", results: [] }),
+        launchManagerFn: async () => ({ ok: false, code: "MOCK_UNEXPECTED_MGR", results: [] }),
+        listBoardsFn: () => [{ swarm: "回归验证", project: regProj, label: "回归验证" }],
+        openStoreFn: async () => regStore,
+        bridgeClient: {
+          baseUrl: "http://127.0.0.1:56433",
+          health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+          listSidebar: async () => ({
+            ok: true,
+            user_interacting: false,
+            idle_seconds: 60,
+            entries: [{ id: "c-w1", title: "回归验证-w1", is_in_progress: false, is_ready: true, is_flagged: false, is_selected: false }],
+          }),
+          inspectChat: async () => {
+            inspectCalls++;
+            return { ok: true, is_streaming: false, last_assistant_reply: "still thinking", error_banner: "" };
+          },
+        },
+      });
+      bDefer.decideInterruptedTask = async () => ({ action: "defer_wait", reason: "暂缓一轮", source: "llm" });
+      await bDefer.runCycle({ force: true });
+      assert.equal(inspectCalls, 1);
+      const caseAfterDefer = bDefer.store.readTaskCase(regProj, "回归验证", 1);
+      assert.ok(caseAfterDefer.lastActionAt > 0, "B2: defer_wait must persist lastActionAt cooldown");
+      await bDefer.runCycle({ force: false });
+      assert.equal(inspectCalls, 1, "B2: must NOT re-inspect during cooldown after defer_wait");
+
+      // B4 + B3 + B5: mark #1 done (auto-prunes any stale card for #1), leave 1 runnable #2 -> Phase B launches w2 ONCE and stores convId & pendingLaunch so next cycle does NOT double-spawn w3!
+      bDefer.store.upsertCard({ dedupKey: "missing:stale-1", swarm: "回归验证", project: regProj, taskId: 1, title: "旧失联卡" });
+      assert.equal(bDefer.store.readCards().length, 1);
+      await regStore.update((st) => {
+        st.tasks[0].status = "done";
+        st.tasks[0].updatedAt = new Date().toISOString();
+      });
+      const launchedWorkers = [];
+      bDefer.launchFn = async (opts) => {
+        launchedWorkers.push(opts.workers[0].name);
+        return {
+          ok: true,
+          code: "OK",
+          results: [{ name: opts.workers[0].name, status: "launched", submitted: true, conversationId: "sidebar.conversation.c_w2_exact" }],
+        };
+      };
+      const rb1 = await bDefer.runCycle({ force: true });
+      assert.equal(rb1.acted, true);
+      assert.deepEqual(launchedWorkers, ["回归验证-w2"]);
+      assert.equal(bDefer.store.readCards().length, 0, "B5: card for completed task #1 must be auto-pruned");
+      const opsAfterLaunch = bDefer.store.readBoardOps(regProj, "回归验证");
+      assert.equal(opsAfterLaunch.conversationIdByAgent["回归验证-w2"], "sidebar.conversation.c_w2_exact", "B3: conversationId persisted");
+
+      // Immediately run again (even forced!) while #2 is still unclaimed -> pendingLaunch prevents double-spawning w3!
+      const rb2 = await bDefer.runCycle({ force: true });
+      assert.equal(rb2.acted, false, "B4: must NOT double-spawn a 2nd worker for the same 1 runnable task while w2 is starting");
+      assert.deepEqual(launchedWorkers, ["回归验证-w2"]);
+
+      // Business Closure 1: handover_new_window MUST release stuck in_progress task back to todo AND unlock old files before launching!
+      await regStore.update((st) => {
+        st.tasks[1].status = "in_progress";
+        st.tasks[1].assignee = "回归验证-w2";
+        st.locks["src/foo.ts"] = { by: "回归验证-w2", taskId: 2, at: new Date().toISOString() };
+      });
+      const hoRes = await bDefer._launchHandoverWorker({
+        project: regProj,
+        swarm: "回归验证",
+        taskId: 2,
+        handoffBrief: "接管 #2",
+        reason: "原窗失联",
+      });
+      assert.equal(hoRes.ok, true);
+      assert.equal(hoRes.taskReleased, true, "handover must return dead in_progress task to todo");
+      assert.equal(hoRes.unlockedCount, 1, "handover must release old worker file lock");
+      const postHoState = await regStore.view();
+      assert.equal(postHoState.tasks[1].status, "todo");
+      assert.equal(postHoState.tasks[1].assignee, null);
+      assert.equal(postHoState.locks["src/foo.ts"], undefined);
+
+      // Business Closure 2: mark_done_and_clear nudges worker 1st time, escalates card 2nd time!
+      await regStore.update((st) => {
+        st.tasks[1].status = "in_progress";
+        st.tasks[1].assignee = "回归验证-w3";
+        st.tasks[1].updatedAt = oldIso;
+      });
+      const nudgedTexts = [];
+      const bNudge = new SwarmSupervisor({
+        homeDir: regHome,
+        axConfigPath: path.join(regHome, "none.json"),
+        ignoreTempProjects: false,
+        launchFn: async () => ({ ok: false, code: "MOCK_UNEXPECTED_LAUNCH", results: [] }),
+        launchManagerFn: async () => ({ ok: false, code: "MOCK_UNEXPECTED_MGR", results: [] }),
+        listBoardsFn: () => [{ swarm: "回归验证", project: regProj, label: "回归验证" }],
+        openStoreFn: async () => regStore,
+        bridgeClient: {
+          baseUrl: "http://127.0.0.1:56433",
+          health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+          listSidebar: async () => ({
+            ok: true,
+            user_interacting: false,
+            idle_seconds: 60,
+            entries: [{ id: "c-w3", title: "回归验证-w3", is_in_progress: false, is_ready: true, is_flagged: false, is_selected: false }],
+          }),
+          inspectChat: async () => ({ ok: true, is_streaming: false, last_assistant_reply: "已完成任务，进入空闲", error_banner: "" }),
+          sendReply: async (r) => {
+            nudgedTexts.push(r.text);
+            return { ok: true, sent: true };
+          },
+        },
+      });
+      bNudge.decideInterruptedTask = async () => ({ action: "mark_done_and_clear", reason: "自称完成", source: "llm" });
+      await bNudge.runCycle({ force: true });
+      assert.equal(nudgedTexts.length, 1);
+      assert.match(nudgedTexts[0], /swarmctl done --task 2/);
+      await bNudge.runCycle({ force: true });
+      assert.ok(bNudge.store.readCards().some((c) => c.title.includes("仍未提交 swarmctl done")), "2nd zombie occurrence escalates card");
+
+      // Business Closure 3: Cross-board same-project lock conflict detection
+      const lockAudit = collectProjectLocks(
+        [
+          { state: { project: regProj, swarm: "board-a", locks: { "src/shared.ts": { by: "a-w1", taskId: 1 } } } },
+          { state: { project: regProj, swarm: "board-b", locks: { "src/shared.ts": { by: "b-w2", taskId: 3 }, "src/b.ts": { by: "b-w2", taskId: 3 } } } },
+        ],
+        regProj,
+        "board-a",
+        "a-w1",
+      );
+      assert.equal(lockAudit.crossBoard.length, 2);
+      assert.equal(lockAudit.conflicts.length, 1);
+      assert.equal(lockAudit.conflicts[0].file, "src/shared.ts");
+
+      // Business Closure 4: Per-board managed toggle skips unmanaged board completely
+      bNudge.setBoardManaged(regProj, "回归验证", false);
+      assert.equal(bNudge.isBoardManaged(regProj, "回归验证"), false);
+      const skippedRes = await bNudge.runCycle({ force: true });
+      assert.equal(skippedRes.acted, false, "unmanaged board must NOT be acted upon automatically");
+      assert.equal(bNudge.getState().boards[0].closeoutStatus, "unmanaged");
+
+      // Business Closure 5: 15-minute manager cooldown & manager_recently_active guard
+      const recentMgrIso = new Date().toISOString();
+      const mgrActiveBoard = {
+        swarm: "closeout-board",
+        project: "/Users/demo/Projects/DemoApp",
+        createdAt: recentMgrIso,
+        agents: {
+          "closeout-board-w1": { name: "closeout-board-w1", role: "worker", lastSeen: recentMgrIso },
+          "closeout-board-mgr-1": { name: "closeout-board-mgr-1", role: "manager", lastSeen: recentMgrIso },
+        },
+        tasks: [{ id: 1, title: "Done", status: "done", assignee: "closeout-board-w1", updatedAt: recentMgrIso, dependsOn: [] }],
+      };
+      assert.equal(
+        evaluateCloseoutReadiness(mgrActiveBoard, { ops: { idleSince: Date.now() - 120_000, managerWakeups: 1 }, nowMs: Date.now() }).reason,
+        "manager_recently_active",
+      );
+
+      // Business Closure 6: Fuzzy discovery of Gemini-renamed blue-dot chats ("DemoApp API网关重构执行")
+      const cands = findRenamedBlueDotCandidates(
+        [
+          { id: "c1", title: "DemoApp API网关重构执行", is_ready: true, is_in_progress: false, is_flagged: false },
+          { id: "c2", title: "api网关重构-w4", is_ready: true, is_in_progress: false, is_flagged: false },
+          { id: "c3", title: "无关聊天", is_ready: true, is_in_progress: false, is_flagged: false },
+        ],
+        "api网关重构",
+        {},
+      );
+      assert.deepEqual(cands.map((c) => c.id), ["c1"], "must match renamed board blue-dot chat while skipping explicit -w4 suffix");
+
+      // Business Closure 7: Dropdown live running vs stopped classification using Gemini sidebar + swapped Chinese titles
+      assert.equal(sidebarTitleMatchesBoard("DemoApp 错误与表单重构", "表单与错误重构"), true);
+      assert.equal(sidebarTitleMatchesBoard("DemoApp 项目错误与表单重构", "表单与错误重构"), true);
+      assert.equal(sidebarTitleMatchesBoard("DemoApp 权限管理重构任务", "表单与错误重构"), false);
+      assert.equal(sidebarTitleMatchesBoard("DemoApp API网关重构开发", "api网关重构"), true);
+
+      const nowTest = Date.now();
+      const staleIso = new Date(nowTest - 35 * 60_000).toISOString(); // > 15m old board timestamp (used to falsely show 停!)
+      const liveBoardState = {
+        swarm: "表单与错误重构",
+        project: "/Users/demo/Projects/DemoApp",
+        agents: {
+          "表单与错误重构-w10": { name: "表单与错误重构-w10", lastSeen: staleIso },
+          "表单与错误重构-w11": { name: "表单与错误重构-w11", lastSeen: staleIso },
+        },
+        tasks: [
+          { id: 8, status: "in_progress", assignee: "表单与错误重构-w10", claimedAt: staleIso, updatedAt: staleIso },
+          { id: 9, status: "in_progress", assignee: "表单与错误重构-w11", claimedAt: staleIso, updatedAt: staleIso },
+        ],
+      };
+      const clsLive = classifyBoardInProgressTasks(liveBoardState, {
+        sidebarFresh: true,
+        sidebarEntries: [
+          { id: "c_10", title: "DemoApp 错误与表单重构", is_in_progress: true },
+          { id: "c_11", title: "DemoApp 项目错误与表单重构", is_in_progress: true },
+        ],
+        ops: { conversationIdByAgent: { "表单与错误重构-w10": "c_10", "表单与错误重构-w11": "c_11" } },
+        nowMs: nowTest,
+      });
+      assert.equal(clsLive.activeRunning, 2, "actively streaming sidebar tasks must show 跑 even if >15m since last swarmctl call");
+      assert.equal(clsLive.stalledInProgress, 0);
+
+      // When one sidebar chat actually stops streaming (>2m since last update), it accurately reports 1跑/1停
+      const clsMixed = classifyBoardInProgressTasks(liveBoardState, {
+        sidebarFresh: true,
+        sidebarEntries: [
+          { id: "c_10", title: "DemoApp 错误与表单重构", is_in_progress: true },
+          { id: "c_11", title: "DemoApp 项目错误与表单重构", is_in_progress: false, is_ready: true },
+        ],
+        ops: { conversationIdByAgent: { "表单与错误重构-w10": "c_10", "表单与错误重构-w11": "c_11" } },
+        nowMs: nowTest,
+      });
+      assert.equal(clsMixed.activeRunning, 1);
+      assert.equal(clsMixed.stalledInProgress, 1);
+
+      // Regression: scan_queue_timeout on a bloated stale session must NOT silently spin forever — auto-handover to clean window
+      {
+        const toBoard = await openBoard("体检超时救援", regProj);
+        const staleOldIso = new Date(Date.now() - 45 * 60_000).toISOString();
+        await toBoard.update((st) => {
+          st.goal = "测试 inspectChat scan_queue_timeout 自动换新窗救援";
+          st.project = regProj;
+          st.agents["体检超时救援-w3"] = { name: "体检超时救援-w3", role: "worker", status: "online", lastSeen: staleOldIso };
+          st.tasks.push({
+            id: 3,
+            title: "长对话体检超时子任务",
+            status: "in_progress",
+            assignee: "体检超时救援-w3",
+            dependsOn: [],
+            progress: 65,
+            claimedAt: staleOldIso,
+            updatedAt: staleOldIso,
+            progressAt: staleOldIso,
+          });
+          st.locks["src/bloated.tsx"] = { by: "体检超时救援-w3", taskId: 3, at: staleOldIso };
+        });
+
+        const toStore = new SupervisorCaseStore(regHome);
+        const toOps = toStore.readBoardOps(regProj, "体检超时救援");
+        toOps.conversationIdByAgent["体检超时救援-w3"] = "sidebar.conversation.c_bloated_w3";
+        toStore.writeBoardOps(regProj, "体检超时救援", toOps);
+
+        let handedOverName = null;
+        const toSup = new SwarmSupervisor({
+          homeDir: regHome,
+          axConfigPath: path.join(regHome, "no-ax.json"),
+          supervisorConfigPath: path.join(regHome, "to-supervisor-config.json"),
+          ignoreTempProjects: false,
+          notifyFn: () => {},
+          listBoardsFn: () => [{ swarm: "体检超时救援", project: regProj, label: "体检超时救援" }],
+          openStoreFn: async () => toBoard,
+          launchFn: async ({ workers }) => {
+            handedOverName = workers?.[0]?.name || null;
+            return { ok: true, results: workers.map((w) => ({ name: w.name, ok: true })) };
+          },
+          bridgeClient: {
+            baseUrl: "http://127.0.0.1:56433",
+            health: async () => ({ ok: true, authorized: true, launcher_lock_active: false, external_supervisor_active: true }),
+            listSidebar: async () => ({
+              ok: true,
+              user_interacting: false,
+              idle_seconds: 60,
+              entries: [
+                { id: "sidebar.conversation.c_bloated_w3", title: "DemoApp超长会话", is_in_progress: false, is_ready: false, is_flagged: false, is_selected: false },
+              ],
+            }),
+            inspectChat: async () => ({ ok: false, status: 503, error: "scan_queue_timeout" }),
+            sendReply: async () => ({ ok: true, sent: true }),
+            clearBlueDot: async () => ({ ok: true }),
+          },
+        });
+        toSup.config.enabled = true;
+        toSup.config.staleSilenceMinutes = 25;
+
+        const rTo = await toSup.runCycle({ force: true });
+        assert.equal(rTo.acted, true, "scan_queue_timeout on stale session must trigger auto-handover instead of silently looping");
+        assert.ok(handedOverName, "must spawn clean handover worker");
+        const afterTo = await toBoard.view();
+        assert.equal(afterTo.tasks[0].status, "todo", "old stuck task must be released to todo");
+        assert.equal(Object.keys(afterTo.locks || {}).length, 0, "old stuck locks must be released");
+        const toCase = toStore.readTaskCase(regProj, "体检超时救援", 3);
+        assert.equal(toCase.handoverCount, 1);
+      }
+
+      // Regression: Wave-2 todo task pre-assigned to a retired/offline Wave-1 worker must be unassigned BEFORE spawning fresh worker
+      {
+        const paBoard = await openBoard("预指派防空转", regProj);
+        const recentIso = new Date(Date.now() - 15 * 60_000).toISOString();
+        await paBoard.update((st) => {
+          st.goal = "测试预指派离线 worker 的 todo 解绑";
+          st.project = regProj;
+          st.agents["预指派防空转-w2"] = { name: "预指派防空转-w2", role: "worker", status: "offline", lastSeen: recentIso };
+          st.tasks.push(
+            { id: 1, title: "Wave1已完成", status: "done", assignee: "预指派防空转-w2", dependsOn: [], updatedAt: recentIso },
+            { id: 2, title: "Wave2预指派终验", status: "todo", assignee: "预指派防空转-w2", dependsOn: [1], updatedAt: recentIso },
+          );
+        });
+
+        let spawnedWaveWorker = null;
+        const paSup = new SwarmSupervisor({
+          homeDir: regHome,
+          axConfigPath: path.join(regHome, "no-ax.json"),
+          supervisorConfigPath: path.join(regHome, "pa-supervisor-config.json"),
+          ignoreTempProjects: false,
+          notifyFn: () => {},
+          listBoardsFn: () => [{ swarm: "预指派防空转", project: regProj, label: "预指派防空转" }],
+          openStoreFn: async () => paBoard,
+          launchFn: async ({ workers }) => {
+            spawnedWaveWorker = workers?.[0]?.name || null;
+            return { ok: true, results: workers.map((w) => ({ name: w.name, ok: true })) };
+          },
+          bridgeClient: {
+            baseUrl: "http://127.0.0.1:56433",
+            health: async () => ({ ok: true, authorized: true, launcher_lock_active: false, external_supervisor_active: true }),
+            listSidebar: async () => ({
+              ok: true,
+              user_interacting: false,
+              idle_seconds: 60,
+              entries: [],
+            }),
+            inspectChat: async () => ({ ok: true, is_streaming: false }),
+            sendReply: async () => ({ ok: true, sent: true }),
+            clearBlueDot: async () => ({ ok: true }),
+          },
+        });
+        paSup.config.enabled = true;
+
+        const rPa = await paSup.runCycle({ force: true });
+        assert.equal(rPa.acted, true, "must unassign stale pre-assigned todo and launch 1 fresh worker");
+        assert.ok(spawnedWaveWorker, "must launch a fresh wave worker");
+        const afterPa = await paBoard.view();
+        assert.equal(afterPa.tasks[1].assignee, null, "stale offline pre-assignment must be cleared so new worker can claim #2");
+      }
+
+      // Prompt enforcement: CLI worker & closeout prompts forbid view_file and direct image checks to gbatch image
+      const wPrompt = buildWorkerLaunchPrompt({ name: "demo-w1", role: "worker", project: "/tmp/p", swarm: "demo", mode: "cli" });
+      assert.match(wPrompt, /严禁调用内置 `view_file`/);
+      assert.match(wPrompt, /gbatch image/);
+      const mPrompt = buildManagerCloseoutPrompt({ name: "demo-mgr-1", project: "/tmp/p", swarm: "demo" });
+      assert.match(mPrompt, /禁止调用内置 `view_file`/);
+      assert.match(mPrompt, /gbatch image/);
+    } finally {
+      fs.rmSync(regProj, { recursive: true, force: true });
+      fs.rmSync(regHome, { recursive: true, force: true });
+    }
+  }
+
+  console.log("supervisor tests passed");
+} finally {
+  if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;
+  else process.env.SWARM_MCP_HOME = prevHome;
+  if (prevNoWatcher === undefined) delete process.env.SWARM_NO_WATCHER;
+  else process.env.SWARM_NO_WATCHER = prevNoWatcher;
+  if (prevLauncherBin === undefined) delete process.env.SWARM_LAUNCHER_BIN;
+  else process.env.SWARM_LAUNCHER_BIN = prevLauncherBin;
+  if (prevBridgeUrl === undefined) delete process.env.SWARM_AX_BRIDGE_URL;
+  else process.env.SWARM_AX_BRIDGE_URL = prevBridgeUrl;
+  fs.rmSync(tmpHome, { recursive: true, force: true });
+  fs.rmSync(tmpProj, { recursive: true, force: true });
+}

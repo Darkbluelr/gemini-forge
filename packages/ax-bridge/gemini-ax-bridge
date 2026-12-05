@@ -1,0 +1,26 @@
+#!/bin/zsh
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="${PROJECT_DIR}/GeminiAXBridge.app/Contents/MacOS/GeminiAXBridge"
+
+# 如果未传入 --inspect / --list-apps / -h / --help / --gui，默认以 CLI 前台模式运行
+USE_CLI=1
+for arg in "$@"; do
+  case "$arg" in
+    --inspect|--list-apps|-h|--help|--gui|--cli)
+      USE_CLI=0
+      ;;
+  esac
+done
+
+if [[ "$USE_CLI" -eq 1 ]]; then
+  exec "${BIN}" --cli "$@"
+else
+  ARGS=()
+  for arg in "$@"; do
+    [[ "$arg" == "--gui" ]] && continue
+    ARGS+=("$arg")
+  done
+  exec "${BIN}" "${ARGS[@]}"
+fi

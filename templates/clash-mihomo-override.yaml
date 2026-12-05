@@ -1,0 +1,45 @@
+# Clash Verge Rev / Mihomo 通用覆写模板（用于稳定 Gemini Desktop App 的长连接与附件上传）
+# 使用方法：将以下关键片段合并到你的代理客户端全局覆写（Merge.yaml / 脚本）中，
+# 并在代理客户端里「仅开启 TUN 模式、关闭系统代理」（避免双重叠加）。
+# 也可直接复制 prompts/02-network-and-proxy-setup.md 让你的 AI 助手自动检测并安全套用！
+
+keep-alive-interval: 15
+unified-delay: true
+tcp-concurrent: true
+
+tun:
+  enable: true
+  stack: system          # 或 gvisor / mixed，视客户端与系统版本而定
+  auto-route: true
+  auto-detect-interface: true
+  dns-hijack:
+    - any:53
+
+rules:
+  # 1) 私有地址直连（放在最前面）
+  - GEOIP,PRIVATE,DIRECT,no-resolve
+  - GEOSITE,private,DIRECT
+
+  # 2) 针对 Google / Gemini 拦截 QUIC (UDP 443)，强制走稳定的 TCP/HTTP2 长连接
+  #    可显著降低代理节点 UDP 丢包导致的 iRPC code=14 断流
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,google.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googleapis.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,gstatic.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googleusercontent.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,deepmind.google)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,antigravity.google)),REJECT
+
+  # 3) 【防分流脑裂关键规则】所有 Google 与 GoogleAPIs 域名必须统一指向同一个健康、手动固定（select）的低延迟节点组！
+  #    常见故障：*.googleapis.com 走了正常节点（对话正常），但 google.com / accounts.google.com 被旧规则指去了失效节点或 GLOBAL，
+  #    会导致 Gemini 图片上传 100% 失败（NSURLErrorDomain -1200 @ push.clients6.google.com）及每 50 分钟 Cookie 刷新失败（curl 35）。
+  #    切忌挂在短周期 url-test 自动切换或 load-balance 分组里（后台静默切节点会一毫秒掐死全部长流）！
+  # - DOMAIN-SUFFIX,push.clients6.google.com,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,clients6.google.com,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,accounts.google.com,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,gemini.google.com,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,google.com,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,googleapis.com,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,googleusercontent.com,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,gstatic.com,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,deepmind.google,YOUR_STABLE_SELECT_GROUP
+  # - DOMAIN-SUFFIX,antigravity.google,YOUR_STABLE_SELECT_GROUP

@@ -1,0 +1,755 @@
+#!/usr/bin/env node
+// Zero-MCP, Stop-on-Idle CLI for local Swarm Board coordination.
+// Runs via Gemini Desktop App's built-in run_command (0 MCP Schema tax, 0 zombie processes,
+// 0 busy-wait polling). Shares the exact .swarm/<board>.json file and lock format with Dashboard.
+
+import fs from "node:fs";
+import path from "node:path";
+import {
+  baseCommit,
+  changedFiles,
+  projectPath,
+  returnStalledTasks,
+  startRound,
+} from "./board.js";
+import { snapshot } from "./server.js";
+import {
+  detectProject,
+  openBoard,
+  pushEvent,
+  unreadMessages,
+} from "./store.js";
+
+const PRIORITY_ORDER = { high: 0, normal: 1, low: 2 };
+const now = () => new Date().toISOString();
+
+function depsDone(state, task) {
+  return (task.dependsOn || []).every(
+    (id) => state.tasks.find((t) => t.id === id)?.status === "done",
+  );
+}
+
+export function runnableTasks(state, agent = null) {
+  return state.tasks
+    .filter(
+      (t) =>
+        t.status === "todo" &&
+        (!t.assignee || (agent && t.assignee === agent)) &&
+        depsDone(state, t),
+    )
+    .sort((a, b) => {
+      const mine = agent ? Number(b.assignee === agent) - Number(a.assignee === agent) : 0;
+      return (
+        mine ||
+        (PRIORITY_ORDER[a.priority || "normal"] ?? 1) - (PRIORITY_ORDER[b.priority || "normal"] ?? 1) ||
+        a.id - b.id
+      );
+    });
+}
+
+export function countWaveRunnable(state) {
+  return state.tasks.filter((t) => t.status === "todo" && depsDone(state, t)).length;
+}
+
+function ensureAgent(state, name, role = "worker") {
+  if (!name) throw new Error("--agent <name> is required");
+  let a = state.agents[name];
+  if (!a) {
+    a = {
+      name,
+      role,
+      client: "swarmctl",
+      about: null,
+      status: "online",
+      joinedAt: now(),
+      lastSeen: now(),
+      msgCursor: 0,
+      eventCursor: state.seq.event || 0,
+    };
+    state.agents[name] = a;
+    pushEvent(state, name, "join", `${name} joined as ${role} (swarmctl)`);
+  } else {
+    a.status = "online";
+    a.lastSeen = now();
+    if (role && !a.role) a.role = role;
+  }
+  return a;
+}
+
+function takeUnread(state, name) {
+  const a = state.agents[name];
+  if (!a) return [];
+  const msgs = unreadMessages(state, name);
+  if (msgs.length) a.msgCursor = msgs.at(-1).id;
+  return msgs;
+}
+
+function normalizePathKey(p, project) {
+  const clean = String(p || "").trim();
+  if (!clean) return "";
+  if (project && path.isAbsolute(clean)) {
+    const rel = path.relative(path.resolve(project), path.resolve(clean));
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return rel.replace(/\\/g, "/");
+  }
+  return clean.replace(/^\.\//, "").replace(/\\/g, "/");
+}
+
+const CROSS_BOARD_LOCK_MAX_AGE_MS = 90 * 60_000;
+
+export function findCrossBoardActiveLocks(
+  projectRoot,
+  currentSwarm,
+  keys,
+  { nowMs = Date.now(), maxLockAgeMs = CROSS_BOARD_LOCK_MAX_AGE_MS } = {},
+) {
+  if (!projectRoot || !Array.isArray(keys) || !keys.length) return [];
+  const wanted = new Set(keys);
+  const boardDir = path.join(path.resolve(projectRoot), ".swarm");
+  let files = [];
+  try {
+    files = fs.readdirSync(boardDir);
+  } catch {
+    return [];
+  }
+  const curName = String(currentSwarm || "default").trim().toLowerCase();
+  const hits = [];
+  for (const f of files) {
+    if (!f.endsWith(".json") || f.startsWith(".")) continue;
+    const base = f.slice(0, -5);
+    if (base.toLowerCase() === curName) continue;
+    let data = null;
+    try {
+      data = JSON.parse(fs.readFileSync(path.join(boardDir, f), "utf8"));
+    } catch {
+      continue;
+    }
+    if (!data || data.finishedAt || !data.locks || typeof data.locks !== "object") continue;
+    const otherSwarm = String(data.swarm || base);
+    if (otherSwarm.toLowerCase() === curName) continue;
+    const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    const agents = data.agents && typeof data.agents === "object" ? data.agents : {};
+
+    for (const [rawLockPath, info] of Object.entries(data.locks)) {
+      if (!info?.by) continue;
+      const normKey = normalizePathKey(rawLockPath, projectRoot);
+      if (!wanted.has(normKey)) continue;
+
+      const task = info.taskId != null ? tasks.find((t) => t.id === info.taskId) : null;
+      // Ignore leftover lock if its owning task already left in_progress
+      if (task && task.status !== "in_progress") continue;
+
+      const holderAgent = agents[info.by] || null;
+      const timestamps = [info.at, holderAgent?.lastSeen, task?.progressAt, task?.updatedAt]
+        .map((v) => Date.parse(v || ""))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const latestMs = timestamps.length ? Math.max(...timestamps) : 0;
+      // Ignore stale zombie locks (> 90m completely silent) so dead historical boards never deadlock live work
+      if (latestMs > 0 && nowMs - latestMs > maxLockAgeMs) continue;
+
+      hits.push({
+        file: normKey,
+        swarm: otherSwarm,
+        by: info.by,
+        taskId: info.taskId ?? null,
+        ageMin: latestMs > 0 ? Math.max(0, Math.round((nowMs - latestMs) / 60_000)) : 0,
+      });
+    }
+  }
+  return hits;
+}
+
+function parseArgs(argv) {
+  const flags = {};
+  const positionals = [];
+  const VALUE_FLAGS = new Set([
+    "project", "swarm", "agent", "role", "goal", "file", "title", "desc", "description",
+    "assignee", "priority", "depends", "task", "id", "pct", "progress", "eta", "note",
+    "summary", "result", "status", "key", "value", "to", "text", "reply-to",
+  ]);
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq > 0) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const key = a.slice(2);
+        if (VALUE_FLAGS.has(key) && i + 1 < argv.length) {
+          flags[key] = argv[++i];
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (a === "-h") {
+      flags.help = true;
+    } else {
+      positionals.push(a);
+    }
+  }
+  return { cmd: positionals[0] || "help", rest: positionals.slice(1), flags };
+}
+
+function readStdin() {
+  if (process.stdin.isTTY) return "";
+  return fs.readFileSync(0, "utf8");
+}
+
+function fmtTaskBlock(t, notes = {}, locks = {}) {
+  const out = [
+    `TASK #${t.id} [${t.status}] (${t.priority || "normal"}): ${t.title}`,
+  ];
+  if (t.assignee) out.push(`Assignee: ${t.assignee}`);
+  if (t.dependsOn?.length) out.push(`DependsOn: ${t.dependsOn.map((d) => `#${d}`).join(", ")}`);
+  if (t.description) out.push(`Brief:\n${t.description}`);
+  if (t.notes?.length) {
+    out.push("Task Notes:");
+    for (const n of t.notes.slice(-5)) out.push(`  - [${n.by}] ${n.text}`);
+  }
+  const noteKeys = Object.keys(notes || {});
+  if (noteKeys.length) {
+    out.push("Shared Board Notes:");
+    for (const k of noteKeys) {
+      const v = String(notes[k].value || "");
+      out.push(`  - ${k}: ${v.length > 600 ? v.slice(0, 600) + "... (use swarmctl note-get --key " + k + ")" : v}`);
+    }
+  }
+  const lockEntries = Object.entries(locks || {});
+  if (lockEntries.length) {
+    out.push(`Active Locks (${lockEntries.length}): ` + lockEntries.map(([p, l]) => `${p}@${l.by}`).join(", "));
+  }
+  return out.join("\n");
+}
+
+const USAGE = `swarmctl — Zero-MCP, Stop-on-Idle CLI for local Swarm Board
+
+Global flags: --project <dir>  --swarm <本次任务中文名>  --agent <name>  --json
+Naming rule : Always name new swarms with a concise task name (e.g. --swarm "用户认证重构"); avoid "default".
+
+Commands:
+  join      --agent <name> [--role worker|manager|reviewer] [--goal "..."] [--new-round]
+  status    Show board totals, runnable count, agents, tasks, locks, and notes
+  create    --agent <name> (--file <json> | stdin JSON | --title "..." [--desc "..."] [--depends 1,2])
+  claim     --agent <name> [--task <id>]   (Non-blocking! Prints [SWARM_IDLE] if nothing runnable -> STOP TURN)
+  lock      --agent <name> <file1> [file2 ...] [--task <id>]
+  unlock    --agent <name> [file1 ...]
+  progress  --agent <name> --task <id> --pct <0-100> [--eta "..."] [--note "..."]
+  done      --agent <name> --task <id> --summary "..." [--status done|review|blocked|todo]
+  note-set  --agent <name> --key <k> (--value <v> | --file <p> | stdin)
+  note-get  [--key <k>]
+  msg       --agent <name> --to <agent|*> --text "..." [--needs-reply] [--reply-to <id>]
+  inbox     --agent <name>
+  finish    --agent <name> [--summary "..."]`;
+
+export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: process.stdout, stderr: process.stderr, stdinText: null }) {
+  const { cmd, rest, flags } = parseArgs(argv);
+  if (flags.help || cmd === "help" || cmd === "--help") {
+    io.stdout.write(USAGE + "\n");
+    return 0;
+  }
+
+  const swarm = String(flags.swarm || process.env.SWARM_NAME || "default").trim() || "default";
+  const project = projectPath(flags.project || process.env.SWARM_PROJECT || detectProject(process.cwd()) || process.cwd());
+  const agent = String(flags.agent || process.env.SWARM_AGENT || "").trim();
+  const asJson = Boolean(flags.json);
+  const emit = (obj, text) => {
+    io.stdout.write((asJson ? JSON.stringify(obj, null, 2) : text) + "\n");
+  };
+
+  const store = await openBoard(swarm, project);
+
+  if (cmd === "join") {
+    const role = String(flags.role || "worker").trim().toLowerCase();
+    const goal = flags.goal ? String(flags.goal) : null;
+    const res = await store.update((state) => {
+      if (project && !state.project) state.project = project;
+      if (goal && (flags["new-round"] || (!state.goal && role === "manager"))) {
+        if (state.goal && flags["new-round"]) startRound(state, agent, goal, project);
+        else {
+          state.goal = goal;
+          if (!state.round) state.round = 1;
+          pushEvent(state, agent, "round", `${agent} set goal: ${goal}`);
+        }
+      }
+      ensureAgent(state, agent, role);
+      return {
+        swarm: state.swarm,
+        project: state.project,
+        agent,
+        role,
+        goal: state.goal,
+        runnable: countWaveRunnable(state),
+        totals: snapshot(state).totals,
+      };
+    });
+    const nameHint =
+      role === "manager" && res.swarm === "default"
+        ? `\n[NAMING_TIP] Avoid "default" for new swarms; prefer a short task name (e.g. --swarm "用户认证重构").`
+        : "";
+    emit(
+      res,
+      `[SWARM_JOINED] agent=${res.agent} role=${res.role} swarm=${res.swarm} project=${res.project || "-"}\nGoal: ${res.goal || "(none)"}\nTasks: ${res.totals.done}/${res.totals.tasks} done, ${res.totals.inProgress} in_progress, ${res.runnable} runnable_todo${nameHint}`,
+    );
+    return 0;
+  }
+
+  if (cmd === "status" || cmd === "report") {
+    const state = await store.view();
+    const snap = snapshot(state);
+    const runnable = countWaveRunnable(state);
+    const lines = [
+      `Swarm "${snap.swarm}" (${snap.project || "global"}) — ${snap.totals.percent}% (${snap.totals.done}/${snap.totals.tasks} done, ${snap.totals.inProgress} moving, ${snap.totals.review} review, ${runnable} runnable, ${snap.totals.blocked} blocked)`,
+      `Goal: ${snap.goal || "(none)"}`,
+    ];
+    if (snap.tasks.length) {
+      lines.push("Tasks:");
+      for (const t of snap.tasks) {
+        if (t.status === "cancelled") continue;
+        const depStr = t.dependsOn.length ? ` deps:${t.dependsOn.map((d) => `#${d}`).join(",")}` : "";
+        const own = t.assignee ? ` @${t.assignee}` : "";
+        const wait = t.waitingOnDeps ? " (waiting deps)" : "";
+        lines.push(`  #${t.id} [${t.status}${t.status === "in_progress" ? ` ${t.progress}%` : ""}] ${t.title}${own}${depStr}${wait}`);
+      }
+    }
+    if (snap.locks.length) {
+      lines.push("Locks: " + snap.locks.map((l) => `${l.path}@${l.by}`).join(", "));
+    }
+    if (snap.notes.length) {
+      lines.push("Notes: " + snap.notes.map((n) => n.key).join(", "));
+    }
+    emit({ ...snap, runnable }, lines.join("\n"));
+    return 0;
+  }
+
+  if (cmd === "create") {
+    let items;
+    if (flags.title) {
+      const deps = flags.depends
+        ? String(flags.depends)
+            .split(",")
+            .map((x) => x.trim())
+            .filter(Boolean)
+            .map((x) => (/^\d+$/.test(x) ? Number(x) : x))
+        : [];
+      items = [
+        {
+          title: String(flags.title),
+          description: String(flags.desc || flags.description || ""),
+          assignee: flags.assignee ? String(flags.assignee) : null,
+          priority: String(flags.priority || "normal"),
+          depends_on: deps,
+        },
+      ];
+    } else {
+      const raw = flags.file
+        ? fs.readFileSync(String(flags.file), "utf8")
+        : io.stdinText !== null
+          ? io.stdinText
+          : readStdin();
+      const parsed = JSON.parse(raw);
+      items = Array.isArray(parsed) ? parsed : parsed?.tasks;
+      if (!Array.isArray(items) || !items.length) {
+        throw new Error("create requires --title or non-empty JSON array / {tasks:[...]}");
+      }
+    }
+
+    const res = await store.update((state) => {
+      ensureAgent(state, agent || "manager", "manager");
+      if (project && !state.project) state.project = project;
+      const created = [];
+      const batchIds = [];
+      for (const spec of items) {
+        if (!spec?.title) throw new Error("Each task must include a non-empty 'title'");
+        const id = ++state.seq.task;
+        batchIds.push(id);
+        const rawDeps = spec.depends_on || spec.dependsOn || [];
+        const dependsOn = rawDeps.map((d) => {
+          if (typeof d === "string" && /^\$\d+$/.test(d)) {
+            const idx = Number(d.slice(1)) - 1;
+            if (!batchIds[idx]) throw new Error(`Invalid relative dependency ${d}`);
+            return batchIds[idx];
+          }
+          return Number(d);
+        });
+        const task = {
+          id,
+          title: String(spec.title),
+          description: String(spec.description || ""),
+          priority: ["high", "normal", "low"].includes(spec.priority) ? spec.priority : "normal",
+          status: "todo",
+          assignee: spec.assignee ? String(spec.assignee) : null,
+          dependsOn,
+          createdBy: agent || "manager",
+          createdAt: now(),
+          updatedAt: now(),
+          progress: 0,
+          eta: null,
+          notes: [],
+          result: null,
+          files: [],
+        };
+        state.tasks.push(task);
+        pushEvent(state, agent || "manager", "task_created", `${agent || "manager"} created #${id} "${task.title}"`);
+        created.push({ id, title: task.title, dependsOn, assignee: task.assignee });
+      }
+      return { created, runnable: countWaveRunnable(state) };
+    });
+    emit(
+      res,
+      `[SWARM_CREATED] ${res.created.length} task(s): ${res.created.map((t) => `#${t.id}`).join(", ")} | runnable_now=${res.runnable}\nManager Stop-on-Idle: If wave dispatch is complete, STOP THIS TURN NOW (0 quota burn).`,
+    );
+    return 0;
+  }
+
+  if (cmd === "claim") {
+    const wantedId = flags.task || flags.id ? Number(flags.task || flags.id) : null;
+    const res = await store.update((state) => {
+      ensureAgent(state, agent, "worker");
+      returnStalledTasks(state);
+      const msgs = takeUnread(state, agent);
+
+      const busy = state.tasks.find((t) => t.assignee === agent && t.status === "in_progress");
+      if (busy) {
+        return {
+          status: "ALREADY_IN_PROGRESS",
+          task: busy,
+          notes: state.notes,
+          locks: state.locks,
+          messages: msgs,
+        };
+      }
+
+      let task = null;
+      if (wantedId) {
+        task = state.tasks.find((t) => t.id === wantedId);
+        if (!task) throw new Error(`No task #${wantedId}`);
+        if (task.status !== "todo" && !(task.assignee === agent && task.status === "blocked")) {
+          throw new Error(`Task #${wantedId} is ${task.status}, not claimable`);
+        }
+        if (task.assignee && task.assignee !== agent) {
+          throw new Error(`Task #${wantedId} is assigned to ${task.assignee}`);
+        }
+        if (!depsDone(state, task)) {
+          throw new Error(`Task #${wantedId} is waiting on dependencies`);
+        }
+      } else {
+        task = runnableTasks(state, agent)[0] || null;
+      }
+
+      if (!task) {
+        // Park agent cleanly as offline/idle so dashboard doesn't treat it as stalled
+        state.agents[agent].status = "offline";
+        state.agents[agent].waitingUntil = null;
+        const totals = snapshot(state).totals;
+        const waitingDeps = state.tasks.filter((t) => t.status === "todo" && !depsDone(state, t)).length;
+        return { status: "IDLE", totals, waitingDeps, messages: msgs };
+      }
+
+      task.status = "in_progress";
+      task.assignee = agent;
+      task.updatedAt = task.claimedAt = task.progressAt = now();
+      task.progress = 0;
+      task.eta = null;
+      task.baseCommit = baseCommit(state.project);
+      pushEvent(state, agent, "task_claimed", `${agent} claimed #${task.id} "${task.title}"`);
+      return {
+        status: "CLAIMED",
+        task,
+        notes: state.notes,
+        locks: state.locks,
+        messages: msgs,
+      };
+    });
+
+    if (res.status === "IDLE") {
+      const msgBlock = res.messages.length
+        ? "\nUnread messages:\n" + res.messages.map((m) => `  #${m.id} [${m.from}]: ${m.content}`).join("\n")
+        : "";
+      emit(
+        { ...res, instruction: "STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT loop or poll." },
+        `[SWARM_IDLE] No runnable tasks available on "${swarm}" (${res.totals.done}/${res.totals.tasks} done, ${res.totals.inProgress} in_progress, ${res.waitingDeps} waiting_deps).${msgBlock}\nACTION REQUIRED: STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT loop, sleep, or poll.`,
+      );
+      return 0;
+    }
+
+    const msgBlock = res.messages.length
+      ? "\nUnread messages:\n" + res.messages.map((m) => `  #${m.id} [${m.from}]: ${m.content}`).join("\n")
+      : "";
+    emit(
+      res,
+      `[SWARM_${res.status}]\n${fmtTaskBlock(res.task, res.notes, res.locks)}${msgBlock}`,
+    );
+    return 0;
+  }
+
+  if (cmd === "lock") {
+    if (!rest.length) throw new Error("lock requires at least one file path");
+    const taskId = flags.task || flags.id ? Number(flags.task || flags.id) : null;
+    const allowShared = Boolean(flags["allow-shared"] || flags.shared);
+    const res = await store.update((state) => {
+      ensureAgent(state, agent, "worker");
+      const projRoot = state.project || project || null;
+      const conflicts = [];
+      const keys = rest.map((p) => normalizePathKey(p, projRoot)).filter(Boolean);
+      for (const k of keys) {
+        const cur = state.locks[k];
+        if (cur && cur.by !== agent) conflicts.push(`${k} (held by ${cur.by})`);
+      }
+      if (conflicts.length) return { ok: false, conflicts, crossBoardConflicts: [] };
+
+      const crossBoardConflicts = findCrossBoardActiveLocks(projRoot, state.swarm || swarm, keys);
+      if (crossBoardConflicts.length && !allowShared) {
+        return { ok: false, conflicts: [], crossBoardConflicts };
+      }
+
+      const sharedMap = new Map();
+      for (const c of crossBoardConflicts) {
+        if (!sharedMap.has(c.file)) sharedMap.set(c.file, []);
+        sharedMap.get(c.file).push(`${c.swarm}/${c.by}${c.taskId != null ? `#${c.taskId}` : ""}`);
+      }
+      for (const k of keys) {
+        const sharedWith = sharedMap.get(k);
+        state.locks[k] = sharedWith
+          ? { by: agent, taskId, at: now(), sharedWith }
+          : { by: agent, taskId, at: now() };
+        pushEvent(
+          state,
+          agent,
+          "lock",
+          sharedWith
+            ? `${agent} locked ${k} (shared with ${sharedWith.join(", ")})`
+            : `${agent} locked ${k}`,
+        );
+      }
+      return { ok: true, locked: keys, sharedWith: crossBoardConflicts };
+    });
+    if (!res.ok) {
+      if (res.crossBoardConflicts?.length) {
+        const lines = res.crossBoardConflicts.map(
+          (c) => `  - ${c.file} (locked by ${c.swarm}/${c.by}${c.taskId != null ? `#${c.taskId}` : ""}, ${c.ageMin}m ago)`,
+        );
+        emit(
+          res,
+          [
+            `[SWARM_LOCK_CONFLICT] Cross-board active lock conflict:`,
+            ...lines,
+            `Safe actions:`,
+            `  1) Finish your other unlocked files first and retry \`swarmctl lock\` later; OR`,
+            `  2) If both boards genuinely need disjoint edits to this shared file (e.g. shared test/index/config), re-read the latest file via \`gbatch read\`, apply minimal \`gbatch patch\` edits, and re-run \`swarmctl lock --allow-shared ...\`.`,
+          ].join("\n"),
+        );
+      } else {
+        emit(res, `[SWARM_LOCK_CONFLICT] Refused: ${res.conflicts.join(", ")}`);
+      }
+      return 1;
+    }
+    const sharedNote = res.sharedWith?.length
+      ? ` (shared-override with ${res.sharedWith.map((c) => `${c.swarm}/${c.by}`).join(", ")})`
+      : "";
+    emit(res, `[SWARM_LOCKED] ${res.locked.join(", ")}${sharedNote}`);
+    return 0;
+  }
+
+  if (cmd === "unlock") {
+    const res = await store.update((state) => {
+      ensureAgent(state, agent, "worker");
+      const wanted = rest.length
+        ? new Set(rest.map((p) => normalizePathKey(p, state.project || project)))
+        : null;
+      const released = [];
+      for (const [k, l] of Object.entries(state.locks)) {
+        if (l.by === agent && (!wanted || wanted.has(k))) {
+          delete state.locks[k];
+          released.push(k);
+          pushEvent(state, agent, "unlock", `${agent} unlocked ${k}`);
+        }
+      }
+      return { released };
+    });
+    emit(res, `[SWARM_UNLOCKED] ${res.released.length ? res.released.join(", ") : "(none)"}`);
+    return 0;
+  }
+
+  if (cmd === "progress") {
+    const taskId = Number(flags.task || flags.id);
+    if (!taskId) throw new Error("progress requires --task <id>");
+    const pct = flags.pct != null ? Number(flags.pct) : flags.progress != null ? Number(flags.progress) : null;
+    const res = await store.update((state) => {
+      ensureAgent(state, agent, "worker");
+      const t = state.tasks.find((x) => x.id === taskId);
+      if (!t) throw new Error(`No task #${taskId}`);
+      if (pct != null && !Number.isNaN(pct)) t.progress = Math.max(0, Math.min(100, Math.round(pct)));
+      if (flags.eta) t.eta = String(flags.eta);
+      if (flags.note) t.notes.push({ by: agent, at: now(), text: String(flags.note) });
+      t.updatedAt = t.progressAt = now();
+      pushEvent(state, agent, "task_updated", `${agent} updated #${t.id} (${t.progress}%)`);
+      return { id: t.id, progress: t.progress, eta: t.eta };
+    });
+    emit(res, `[SWARM_PROGRESS] #${res.id} ${res.progress}%${res.eta ? ` eta=${res.eta}` : ""}`);
+    return 0;
+  }
+
+  if (cmd === "done" || cmd === "update") {
+    const taskId = Number(flags.task || flags.id);
+    if (!taskId) throw new Error(`${cmd} requires --task <id>`);
+    const nextStatus = String(flags.status || "done").trim();
+    if (!["done", "review", "blocked", "todo", "cancelled"].includes(nextStatus)) {
+      throw new Error(`Invalid status: ${nextStatus}`);
+    }
+    const summary = String(flags.summary || flags.result || flags.note || "").trim();
+    const res = await store.update((state) => {
+      ensureAgent(state, agent, "worker");
+      const t = state.tasks.find((x) => x.id === taskId);
+      if (!t) throw new Error(`No task #${taskId}`);
+      t.status = nextStatus;
+      t.updatedAt = t.progressAt = now();
+      if (nextStatus === "done") t.progress = 100;
+      if (summary) {
+        if (nextStatus === "done" || nextStatus === "review") t.result = summary;
+        else t.notes.push({ by: agent, at: now(), text: summary });
+      }
+      if (nextStatus === "done" || nextStatus === "review") {
+        t.files = changedFiles(state, t);
+      }
+      // Auto-release agent's locks on completion / block / return
+      const released = [];
+      for (const [k, l] of Object.entries(state.locks)) {
+        if (l.by === agent && (!l.taskId || l.taskId === taskId)) {
+          delete state.locks[k];
+          released.push(k);
+        }
+      }
+      const evType = nextStatus === "done" ? "task_done" : nextStatus === "review" ? "task_review" : nextStatus === "blocked" ? "task_blocked" : "task_todo";
+      pushEvent(state, agent, evType, `${agent} marked #${t.id} ${nextStatus}${summary ? `: ${summary.slice(0, 120)}` : ""}`);
+      const nextRunnable = runnableTasks(state, agent).length;
+      if (nextRunnable === 0) {
+        state.agents[agent].status = "offline";
+      }
+      return {
+        id: t.id,
+        status: nextStatus,
+        releasedLocks: released,
+        nextRunnable,
+        totals: snapshot(state).totals,
+      };
+    });
+    const nextHint =
+      res.nextRunnable > 0
+        ? `NEXT_RUNNABLE=${res.nextRunnable} (you may call 'swarmctl claim --agent ${agent}' for the next task)`
+        : `NEXT_RUNNABLE=0 -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll.`;
+    emit(
+      res,
+      `[SWARM_${res.status.toUpperCase()}] #${res.id} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}\n${nextHint}`,
+    );
+    return 0;
+  }
+
+  if (cmd === "note-set") {
+    const key = String(flags.key || "").trim();
+    if (!key) throw new Error("note-set requires --key <k>");
+    const value = flags.value != null
+      ? String(flags.value)
+      : flags.file
+        ? fs.readFileSync(String(flags.file), "utf8")
+        : io.stdinText !== null
+          ? io.stdinText
+          : readStdin();
+    await store.update((state) => {
+      ensureAgent(state, agent || "manager", "manager");
+      state.notes[key] = { value, by: agent || "manager", at: now() };
+      pushEvent(state, agent || "manager", "note", `${agent || "manager"} updated note "${key}"`);
+    });
+    emit({ ok: true, key, bytes: Buffer.byteLength(value, "utf8") }, `[SWARM_NOTE_SET] key=${key} (${Buffer.byteLength(value, "utf8")}B)`);
+    return 0;
+  }
+
+  if (cmd === "note-get") {
+    const state = await store.view();
+    if (flags.key) {
+      const n = state.notes[String(flags.key)];
+      if (!n) {
+        emit({ key: flags.key, found: false }, `[SWARM_NOTE_MISSING] ${flags.key}`);
+        return 1;
+      }
+      emit({ key: flags.key, ...n }, `=== note: ${flags.key} (by ${n.by}) ===\n${n.value}`);
+      return 0;
+    }
+    const keys = Object.keys(state.notes || {});
+    const txt = keys.length
+      ? keys.map((k) => `=== note: ${k} (by ${state.notes[k].by}) ===\n${state.notes[k].value}`).join("\n\n")
+      : "(no shared notes)";
+    emit({ notes: state.notes }, txt);
+    return 0;
+  }
+
+  if (cmd === "msg") {
+    const toRaw = String(flags.to || "*").trim();
+    const content = String(flags.text || "").trim();
+    if (!content) throw new Error("msg requires --text '...'");
+    const to = toRaw === "*" || toRaw === "all" ? "*" : toRaw.split(",").map((x) => x.trim()).filter(Boolean);
+    const res = await store.update((state) => {
+      ensureAgent(state, agent, "worker");
+      const id = ++state.seq.message;
+      const m = {
+        id,
+        from: agent,
+        to,
+        content,
+        at: now(),
+        needsReply: Boolean(flags["needs-reply"]),
+        replyTo: flags["reply-to"] ? Number(flags["reply-to"]) : null,
+        repliedBy: [],
+      };
+      if (m.replyTo) {
+        const orig = state.messages.find((x) => x.id === m.replyTo);
+        if (orig && !orig.repliedBy.includes(agent)) orig.repliedBy.push(agent);
+      }
+      state.messages.push(m);
+      pushEvent(state, agent, "message", `${agent} -> ${Array.isArray(to) ? to.join(",") : "all"}: ${content.slice(0, 100)}`);
+      return m;
+    });
+    emit(res, `[SWARM_MSG_SENT] #${res.id} -> ${Array.isArray(res.to) ? res.to.join(",") : "all"}`);
+    return 0;
+  }
+
+  if (cmd === "inbox") {
+    const res = await store.update((state) => {
+      ensureAgent(state, agent, "worker");
+      const msgs = takeUnread(state, agent);
+      return { messages: msgs, runnable: runnableTasks(state, agent).length };
+    });
+    const txt = res.messages.length
+      ? res.messages.map((m) => `#${m.id} [${m.from} -> ${Array.isArray(m.to) ? m.to.join(",") : "all"}]: ${m.content}`).join("\n")
+      : "(no unread messages)";
+    emit(res, `[SWARM_INBOX] unread=${res.messages.length} runnable=${res.runnable}\n${txt}`);
+    return 0;
+  }
+
+  if (cmd === "finish") {
+    const summary = String(flags.summary || "").trim();
+    const res = await store.update((state) => {
+      ensureAgent(state, agent || "manager", "manager");
+      state.finishedAt = now();
+      state.agents[agent || "manager"].status = "offline";
+      pushEvent(state, agent || "manager", "finish", `${agent || "manager"} finished swarm${summary ? `: ${summary}` : ""}`);
+      return { finishedAt: state.finishedAt, totals: snapshot(state).totals };
+    });
+    emit(res, `[SWARM_FINISHED] ${res.totals.done}/${res.totals.tasks} done at ${res.finishedAt}`);
+    return 0;
+  }
+
+  throw new Error(`Unknown command "${cmd}". Run 'swarmctl --help'.`);
+}
+
+if (import.meta.url === `file://${process.argv[1]}` || (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname))) {
+  runSwarmCtl().then(
+    (code) => process.exit(code),
+    (err) => {
+      process.stderr.write(`[SWARMCTL_ERROR] ${err.message}\n`);
+      process.exit(1);
+    },
+  );
+}

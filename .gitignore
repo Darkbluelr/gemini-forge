@@ -1,0 +1,30 @@
+# macOS
+.DS_Store
+._*
+__MACOSX/
+
+# Build artifacts & compiled binaries
+*.app/
+.build/
+dist/
+build/
+bin/gbatch-vision
+bin/swarm-window-launcher
+
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+
+# Local private configs, tokens, logs & runtime boards (NEVER commit!)
+config.json
+packages/ax-bridge/config.json
+packages/ax-bridge/logs/
+*.token
+*.log
+.env
+.env.*
+.swarm/
+*.bak
+*.bak.*

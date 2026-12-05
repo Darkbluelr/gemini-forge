@@ -1,0 +1,536 @@
+// Scenario A one-shot macOS desktop launcher bridge for Swarm Board.
+// Hard guardrails:
+//   - Max 5 workers per host CLI call (HARD_MAX_WORKERS = 5), paced in waves of 2.
+//   - Strictly one-shot: no loops, no auto-"continue", no approval/permission dialog clicking.
+//   - Always returns copy-ready fallback prompts and actionable diagnostics on permission/sandbox errors.
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const HARD_MAX_WORKERS = 5;
+function resolveDefaultLauncherBin() {
+  const candidates = [
+    "/opt/homebrew/lib/gemini-mcp/bin/swarm-window-launcher",
+    "/usr/local/lib/gemini-mcp/bin/swarm-window-launcher",
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
+export const DEFAULT_LAUNCHER_BIN = resolveDefaultLauncherBin();
+export const DEFAULT_AX_BRIDGE_URL = "http://127.0.0.1:56433";
+
+async function tryLaunchViaAxBridge(payload, timeoutMs = 55_000) {
+  const home = process.env.SWARM_MCP_HOME || path.join(os.homedir(), ".swarm-mcp");
+  const tokenPath = path.join(home, "ax-bridge.token");
+  let token = "";
+  try {
+    token = fs.readFileSync(tokenPath, "utf8").trim();
+  } catch {
+    return null;
+  }
+  if (!token) return null;
+  const bridgeUrl = String(process.env.SWARM_AX_BRIDGE_URL || DEFAULT_AX_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${bridgeUrl}/launch-workers`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const json = await res.json().catch(() => null);
+    if (json && typeof json === "object" && ("ok" in json || "results" in json)) {
+      return json;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeWorkerName(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "-");
+}
+
+export function buildManagerPrompt({ project, swarm = "", goal = "" } = {}) {
+  const cleanSwarm = String(swarm || "").trim();
+  const useNamed = cleanSwarm && cleanSwarm !== "default";
+  const swarmValue = useNamed ? cleanSwarm : "<本次任务中文名>";
+  const projFlag = project ? ` --project "${project}"` : "";
+  const swarmFlag = ` --swarm "${swarmValue}"`;
+  return [
+    `You are the MANAGER on a local Swarm Board${useNamed ? ` "${cleanSwarm}"` : ""}${project ? ` in "${project}"` : ""}.`,
+    `SWARM NAMING RULE (STRICT): NEVER use "--swarm default". ${useNamed ? `Keep using the board name "${cleanSwarm}" on every swarmctl command.` : `Derive a concise task name (4–12 chars, e.g. "用户认证重构" / "支付模块迁移" / "搜索性能优化") from the user's goal and replace "${swarmValue}" with that exact name across ALL swarmctl commands.`}`,
+    `ZERO-MCP + STOP-ON-IDLE PROTOCOL (use run_command with /opt/homebrew/bin/swarmctl & /opt/homebrew/bin/gbatch; NEVER call list_mcp, view_file, grep_search, find_by_name, replace_file_content, write_to_file, or poll in a loop; inspect screenshots with \`gbatch image <paths...>\`):`,
+    `1. Inspect codebase with gbatch (read/refs/tree/image) and join the board: \`/opt/homebrew/bin/swarmctl join${projFlag}${swarmFlag} --agent manager --role manager --goal "${goal || "<填写本次任务目标>"}"\`.`,
+    `2. Save shared architecture contracts via \`swarmctl note-set${projFlag}${swarmFlag} --agent manager --key contract --value "..."\`.`,
+    `3. Batch-create disjoint file-ownership tasks (with \`depends_on\` for waves) in ONE call via \`swarmctl create${projFlag}${swarmFlag} --agent manager <<'JSON' ... JSON\`.`,
+    `4. IMMEDIATELY STOP THIS TURN after creating tasks (0 quota burn). Tell the user the exact Chinese board name and how many Wave 1 tasks are ready so they can select that board and click "启动本波" on http://127.0.0.1:56432. NEVER loop or wait on inbox.`,
+  ].join("\n");
+}
+
+export function buildManagerCloseoutPrompt({ name = "manager-closeout", project, swarm = "default", briefing = "", reason = "全部前置波次已完成，进入终验核查与结项" } = {}) {
+  const cleanName = normalizeWorkerName(name) || "manager-closeout";
+  const cleanSwarm = String(swarm || "default").trim() || "default";
+  const baseFlags = `${project ? ` --project "${project}"` : ""} --swarm "${cleanSwarm}" --agent "${cleanName}"`;
+  const cleanBrief = String(briefing || "").trim().slice(0, 1500);
+  const lines = [
+    cleanName,
+    `请帮我作为${project ? `项目 ${project} ` : ""}本地任务看板「${cleanSwarm}」的终验协调负责人，完成最后阶段的核查、阻塞处置与结项收尾（本次协同署名使用 ${cleanName}）。`,
+    `触发原因：${String(reason || "终验核查").trim()}`,
+  ];
+  if (cleanBrief) {
+    lines.push(`阶段简报（由 Swarm Supervisor 汇总）：\n${cleanBrief}`);
+  }
+  lines.push(
+    `请按以下步骤处理：`,
+    `1. 先运行 \`/opt/homebrew/bin/swarmctl join${baseFlags} --role manager && /opt/homebrew/bin/swarmctl status${baseFlags}\` 核对看板实时进度、剩余任务（review / blocked / todo）与共享说明。`,
+    `2. 严格聚焦既有目标收尾（全程禁止调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`，全部统一走 \`run_command\` + \`/opt/homebrew/bin/gbatch\`；查看截图/图片用 \`/opt/homebrew/bin/gbatch image <路径...>\` 本地离线 OCR 与视觉诊断）：`,
+    `   - 若有 review 任务，用 \`/opt/homebrew/bin/gbatch\`（read / refs / check / image）检查改动与校验结果，通过则执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，不通过则退回 \`--status todo\` 并写清修改点。`,
+    `   - 若有 blocked 任务或遗留收尾项，确认真实根因并就地收口、拆出最小修复项，或明确汇报需我拍板的阻塞点。`,
+    `   - 若全部任务均已 done 且末项任务结果已包含完整 Gate 验证通过证据，直接做定向核查/抽验即可，无需盲目重跑耗时全仓大套件；发现缺口再补最小范围校验。`,
+    `   - 严禁在既有目标之外临时发散新需求或 P2/P3 扩展项。`,
+    `3. 所有有效任务验收通过且无未解阻塞后，通过 \`/opt/homebrew/bin/swarmctl finish${baseFlags} --summary "<终验结论与验证退出码>"\` 正式结项，然后直接总结回复结束本轮。`,
+  );
+  return lines.join("\n");
+}
+
+export function buildWorkerLaunchPrompt({ name, role = "worker", project, swarm = "default", focus, mode = "mcp" }) {
+  const cleanName = normalizeWorkerName(name);
+  const cleanRole = String(role || "worker").trim().toLowerCase() || "worker";
+  const cleanSwarm = String(swarm || "default").trim() || "default";
+
+  if (mode === "cli") {
+    const baseFlags = `${project ? ` --project "${project}"` : ""} --swarm "${cleanSwarm}" --agent "${cleanName}"`;
+    const lines = [
+      `${cleanName}`,
+      `请帮我继续处理${project ? `项目 ${project} ` : ""}本地任务看板「${cleanSwarm}」中的开发任务，本次协同署名使用 ${cleanName}。`,
+    ];
+    if (cleanRole === "reviewer") {
+      lines.push(
+        `1. 先运行 \`/opt/homebrew/bin/swarmctl join${baseFlags} --role reviewer && /opt/homebrew/bin/swarmctl status${baseFlags}\` 查看待评审任务与共享说明；如果没有待评审项，直接回复并结束本轮。`,
+        `2. 全程禁止调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`，统一经 \`run_command\` 使用 \`/opt/homebrew/bin/gbatch\`（read / refs / check；查截图用 \`gbatch image <路径...>\`）检查改动与校验结果，确认通过后执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，如需退回则使用 \`--status todo\`。`,
+        `3. 若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
+      );
+    } else {
+      lines.push(
+        `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明；如果输出包含 \`[SWARM_IDLE]\`，说明当前暂无可领任务，直接回复结束本轮即可。`,
+        `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> <文件路径...>\` 登记要修改的文件。`,
+        `3. 严禁调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`（避免云端上传与大仓检索超时）：代码阅读/检索/改码/校验全部统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / patch / check），查看截图或图片使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
+        `4. 验证通过后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --summary "<改动说明与验证退出码>"\` 提交结单。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
+        `5. 若本机命令通道临时断连，暂停等待我回复继续即可，不必把已完成的工作标为 blocked；若遇真实代码或环境阻塞，用 \`swarmctl done${baseFlags} --task <id> --status blocked --summary "..."\` 汇报后结束。`,
+      );
+    }
+    if (focus && String(focus).trim()) {
+      lines.push(`补充说明：${String(focus).trim()}`);
+    }
+    return lines.join("\n");
+  }
+
+  const swarmPart = `, swarm="${cleanSwarm}"`;
+  const projectPart = project ? `, project="${project}"` : "";
+  const lines = [
+    `You are a ${cleanRole.toUpperCase()} ("${cleanName}") on local Swarm Board "${cleanSwarm}".`,
+    `1. Immediately call swarm_join(name="${cleanName}", role="${cleanRole}"${swarmPart}${projectPart}) and follow the playbook it returns.`,
+    `2. Pass agent="${cleanName}"${swarmPart}${projectPart} on EVERY subsequent swarm tool call so concurrent swarms and local chats never mix identities.`,
+  ];
+  if (cleanRole === "reviewer") {
+    lines.push(
+      `3. Call note_get() to read shared contracts, then loop on task_list(status="review") / swarm_inbox to inspect finished work (diffs & verification results) and approve or return tasks.`,
+    );
+  } else {
+    lines.push(
+      `3. Call note_get() to read shared plans/contracts, then call task_claim() to claim your task, lock owned files with file_lock, implement and verify locally inside ${project || "the swarm project folder"}, update progress with task_update, and keep claiming tasks until the manager calls swarm_finish.`,
+    );
+  }
+  if (focus && String(focus).trim()) {
+    lines.push(`Focus / assignment hint: ${String(focus).trim()}`);
+  }
+  lines.push(`Work autonomously without pausing for plan approval; send any questions to the manager via message_send.`);
+  return lines.join("\n");
+}
+
+export function remediationForCode(code) {
+  switch (code) {
+    case "SANDBOX_BLOCKED":
+    case "SANDBOX_OR_IPC_BLOCKED":
+      return "This process is inside a macOS Seatbelt sandbox that blocks Accessibility/WindowServer/Pasteboard IPC. Run `swarm-launch` directly from your Mac Terminal (outside the app sandbox).";
+    case "ACCESSIBILITY_NOT_GRANTED":
+      return "Enable macOS Accessibility permission for your Terminal app (e.g. Terminal / iTerm / Warp) in System Settings -> Privacy & Security -> Accessibility, then re-run `swarm-launch`.";
+    case "GEMINI_NOT_RUNNING":
+      return "Launch Gemini.app first, then retry or paste the fallback prompts below.";
+    case "LAUNCHER_BINARY_MISSING":
+      return "Compile macos_launcher.swift to /opt/homebrew/lib/gemini-mcp/bin/swarm-window-launcher or set SWARM_LAUNCHER_BIN.";
+    case "UNSUPPORTED_PLATFORM":
+      return "Desktop window auto-launching is only supported on macOS (darwin). Paste the fallback prompts below manually.";
+    case "FRONTMOST_CHECK_FAILED":
+    case "FRONTMOST_LOST":
+      return "Do not switch apps while launching (takes ~1–2s); aborted safely so nothing was pasted into another app.";
+    default:
+      return null;
+  }
+}
+
+function defaultRunBinary(binPath, args, stdinText, timeoutMs = 30_000) {
+  return new Promise((resolve) => {
+    const child = spawn(binPath, args, { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      finish({ exitCode: 124, stdout, stderr: `${stderr}\nLauncher timed out after ${timeoutMs}ms`.trim() });
+    }, timeoutMs);
+
+    child.stdout.on("data", (d) => {
+      stdout += String(d);
+    });
+    child.stderr.on("data", (d) => {
+      stderr += String(d);
+    });
+    child.on("error", (err) => {
+      finish({ exitCode: 127, stdout, stderr: err.message });
+    });
+    child.on("close", (code) => {
+      finish({ exitCode: code ?? 1, stdout, stderr });
+    });
+    if (stdinText !== undefined && stdinText !== null) {
+      child.stdin.write(stdinText);
+    }
+    child.stdin.end();
+  });
+}
+
+function parseJsonSafe(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split("\n").map((l) => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(lines[i]);
+      } catch {}
+    }
+    return null;
+  }
+}
+
+export async function probeDesktopLauncher(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const binPath = options.binPath || process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN;
+  const runBinary = options.runBinary || defaultRunBinary;
+
+  if (platform !== "darwin") {
+    return {
+      ok: false,
+      code: "UNSUPPORTED_PLATFORM",
+      remediation: remediationForCode("UNSUPPORTED_PLATFORM"),
+    };
+  }
+  if (!options.runBinary && !fs.existsSync(binPath)) {
+    return {
+      ok: false,
+      code: "LAUNCHER_BINARY_MISSING",
+      binPath,
+      remediation: remediationForCode("LAUNCHER_BINARY_MISSING"),
+    };
+  }
+  const r = await runBinary(binPath, ["--probe"], null, 10_000);
+  const parsed = parseJsonSafe(r.stdout);
+  if (!parsed) {
+    return {
+      ok: false,
+      code: "PROBE_FAILED",
+      message: r.stderr || r.stdout || `Launcher exited with code ${r.exitCode}`,
+      remediation: remediationForCode("SANDBOX_OR_IPC_BLOCKED"),
+    };
+  }
+  return {
+    ...parsed,
+    remediation: parsed.ok ? null : remediationForCode(parsed.code),
+  };
+}
+
+export async function launchDesktopWorkers({
+  workers,
+  project = null,
+  swarm = "default",
+  mode = "mcp",
+  autoSend = true,
+  autoRename = false,
+  requireTaskMode = true,
+  returnToPreviousChat = true,
+  dryRun = false,
+  binPath = process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN,
+  runBinary = null,
+  platform = process.platform,
+}) {
+  if (!Array.isArray(workers) || workers.length === 0) {
+    throw new Error(`Provide 1 to ${HARD_MAX_WORKERS} workers to launch.`);
+  }
+  if (workers.length > HARD_MAX_WORKERS) {
+    throw new Error(`Scenario A launcher allows at most ${HARD_MAX_WORKERS} workers per call (got ${workers.length}).`);
+  }
+
+  const seen = new Set();
+  const prepared = workers.map((w) => {
+    const name = normalizeWorkerName(w?.name);
+    if (!name) throw new Error("Each worker must have a non-empty name.");
+    if (seen.has(name)) throw new Error(`Duplicate worker name "${name}" in launch batch.`);
+    seen.add(name);
+    const role = String(w?.role || "worker").trim().toLowerCase();
+    if (!["worker", "reviewer"].includes(role)) {
+      throw new Error(`Invalid role "${role}" for "${name}". Only "worker" or "reviewer" is allowed.`);
+    }
+    const prompt = buildWorkerLaunchPrompt({
+      name,
+      role,
+      project,
+      swarm,
+      focus: w?.focus,
+      mode: w?.mode || mode,
+    });
+    return { name, role, prompt };
+  });
+
+  if (dryRun && !runBinary) {
+    return {
+      ok: true,
+      code: "DRY_RUN_OK",
+      message: `Dry run validated ${prepared.length} worker(s). No desktop UI actions were executed.`,
+      remediation: null,
+      returnedToPreviousChat: false,
+      results: prepared.map((w) => ({
+        name: w.name,
+        status: "dry_run",
+        taskModeConfirmed: requireTaskMode,
+        connectedFolderDetected: false,
+        pasted: false,
+        submitted: false,
+        note: "Dry run only.",
+      })),
+      prompts: prepared,
+    };
+  }
+
+  if (platform !== "darwin") {
+    return {
+      ok: false,
+      code: "UNSUPPORTED_PLATFORM",
+      message: `Auto-launching Gemini windows is only supported on macOS (current: ${platform}).`,
+      remediation: remediationForCode("UNSUPPORTED_PLATFORM"),
+      returnedToPreviousChat: false,
+      results: [],
+      prompts: prepared,
+    };
+  }
+
+  if (!runBinary && !fs.existsSync(binPath)) {
+    return {
+      ok: false,
+      code: "LAUNCHER_BINARY_MISSING",
+      message: `Launcher binary not found at ${binPath}.`,
+      remediation: remediationForCode("LAUNCHER_BINARY_MISSING"),
+      returnedToPreviousChat: false,
+      results: [],
+      prompts: prepared,
+    };
+  }
+
+  const payload = {
+    workers: prepared.map((w) => ({ name: w.name, prompt: w.prompt })),
+    autoSend: Boolean(autoSend),
+    autoRename: Boolean(autoRename),
+    requireTaskMode: Boolean(requireTaskMode),
+    returnToPreviousChat: Boolean(returnToPreviousChat),
+    projectBasename: project ? path.basename(project) : null,
+    projectPath: project ? path.resolve(project) : null,
+    dryRun: Boolean(dryRun),
+  };
+
+  const runner = runBinary || defaultRunBinary;
+  const timeoutMs = Math.max(45_000, prepared.length * 16_000);
+  const r = await runner(binPath, ["--launch"], JSON.stringify(payload), timeoutMs);
+  let parsed = parseJsonSafe(r.stdout);
+  // When running under launchd (/usr/local/bin/node lacks macOS TCC Accessibility), proxy through GeminiAXBridge's authorized local AX Bridge.
+  if (!runBinary && (!parsed || parsed.code === "ACCESSIBILITY_NOT_GRANTED" || parsed.code === "SANDBOX_BLOCKED")) {
+    const bridged = await tryLaunchViaAxBridge(payload, timeoutMs + 10_000);
+    if (bridged) parsed = bridged;
+  }
+  if (!parsed) {
+    const code = /not permitted|operation not permitted|sandbox/i.test(r.stderr)
+      ? "SANDBOX_OR_IPC_BLOCKED"
+      : "LAUNCHER_EXEC_FAILED";
+    return {
+      ok: false,
+      code,
+      message: r.stderr || r.stdout || `Launcher exited with code ${r.exitCode} without JSON output.`,
+      remediation: remediationForCode(code),
+      returnedToPreviousChat: false,
+      results: [],
+      prompts: prepared,
+    };
+  }
+
+  return {
+    ok: Boolean(parsed.ok),
+    code: parsed.code || (parsed.ok ? "OK" : "FAILED"),
+    message: parsed.message || "",
+    remediation: parsed.ok ? null : remediationForCode(parsed.code),
+    returnedToPreviousChat: Boolean(parsed.returnedToPreviousChat),
+    results: Array.isArray(parsed.results) ? parsed.results : [],
+    prompts: prepared,
+  };
+}
+
+export async function launchManagerCloseoutWindow({
+  name,
+  project = null,
+  swarm = "default",
+  briefing = "",
+  reason = "",
+  autoSend = true,
+  autoRename = false,
+  requireTaskMode = true,
+  returnToPreviousChat = true,
+  dryRun = false,
+  binPath = process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN,
+  runBinary = null,
+  platform = process.platform,
+}) {
+  const cleanName = normalizeWorkerName(name || `${swarm}-mgr-1`);
+  const prompt = buildManagerCloseoutPrompt({ name: cleanName, project, swarm, briefing, reason });
+  const prepared = [{ name: cleanName, role: "manager", prompt }];
+
+  if (dryRun && !runBinary) {
+    return {
+      ok: true,
+      code: "DRY_RUN_OK",
+      message: `Dry run validated manager closeout "${cleanName}".`,
+      remediation: null,
+      returnedToPreviousChat: false,
+      results: [{ name: cleanName, status: "dry_run", taskModeConfirmed: requireTaskMode, connectedFolderDetected: false, pasted: false, submitted: false, note: "Dry run only." }],
+      prompts: prepared,
+    };
+  }
+  if (platform !== "darwin") {
+    return {
+      ok: false,
+      code: "UNSUPPORTED_PLATFORM",
+      message: `Auto-launching Gemini windows is only supported on macOS (current: ${platform}).`,
+      remediation: remediationForCode("UNSUPPORTED_PLATFORM"),
+      returnedToPreviousChat: false,
+      results: [],
+      prompts: prepared,
+    };
+  }
+  if (!runBinary && !fs.existsSync(binPath)) {
+    return {
+      ok: false,
+      code: "LAUNCHER_BINARY_MISSING",
+      message: `Launcher binary not found at ${binPath}.`,
+      remediation: remediationForCode("LAUNCHER_BINARY_MISSING"),
+      returnedToPreviousChat: false,
+      results: [],
+      prompts: prepared,
+    };
+  }
+
+  const payload = {
+    workers: [{ name: cleanName, prompt }],
+    autoSend: Boolean(autoSend),
+    autoRename: Boolean(autoRename),
+    requireTaskMode: Boolean(requireTaskMode),
+    returnToPreviousChat: Boolean(returnToPreviousChat),
+    projectBasename: project ? path.basename(project) : null,
+    projectPath: project ? path.resolve(project) : null,
+    dryRun: Boolean(dryRun),
+  };
+
+  const runner = runBinary || defaultRunBinary;
+  const r = await runner(binPath, ["--launch"], JSON.stringify(payload), 45_000);
+  let parsed = parseJsonSafe(r.stdout);
+  if (!runBinary && (!parsed || parsed.code === "ACCESSIBILITY_NOT_GRANTED" || parsed.code === "SANDBOX_BLOCKED")) {
+    const bridged = await tryLaunchViaAxBridge(payload, 55_000);
+    if (bridged) parsed = bridged;
+  }
+  if (!parsed) {
+    const code = /not permitted|operation not permitted|sandbox/i.test(r.stderr)
+      ? "SANDBOX_OR_IPC_BLOCKED"
+      : "LAUNCHER_EXEC_FAILED";
+    return {
+      ok: false,
+      code,
+      message: r.stderr || r.stdout || `Launcher exited with code ${r.exitCode} without JSON output.`,
+      remediation: remediationForCode(code),
+      returnedToPreviousChat: false,
+      results: [],
+      prompts: prepared,
+    };
+  }
+
+  return {
+    ok: Boolean(parsed.ok),
+    code: parsed.code || (parsed.ok ? "OK" : "FAILED"),
+    message: parsed.message || "",
+    remediation: parsed.ok ? null : remediationForCode(parsed.code),
+    returnedToPreviousChat: Boolean(parsed.returnedToPreviousChat),
+    results: Array.isArray(parsed.results) ? parsed.results : [],
+    prompts: prepared,
+  };
+}
+
+export function formatLaunchOutcome(res) {
+  const lines = [
+    `Desktop worker launch: ${res.ok ? "OK" : `FAILED (${res.code})`}`,
+    res.message,
+  ];
+  if (res.remediation) {
+    lines.push("", `Action required: ${res.remediation}`);
+  }
+  if (res.results?.length) {
+    lines.push("", "Per-worker status:");
+    for (const item of res.results) {
+      const flags = [
+        `status=${item.status}`,
+        `taskMode=${item.taskModeConfirmed ? "yes" : "no"}`,
+        `folderPill=${item.connectedFolderDetected ? "yes" : "no"}`,
+        `pasted=${item.pasted ? "yes" : "no"}`,
+        `submitted=${item.submitted ? "yes" : "no"}`,
+        ...(item.renamed ? ["renamed=yes"] : []),
+      ].join(", ");
+      lines.push(`- ${item.name}: ${flags}${item.note ? ` — ${item.note}` : ""}`);
+    }
+  }
+  if (res.returnedToPreviousChat) {
+    lines.push("", "Returned Gemini focus back to your previous manager conversation.");
+  }
+  const needManual = !res.ok || res.results.some((x) => !x.submitted);
+  if (needManual && res.prompts?.length) {
+    lines.push("", "Fallback copy-ready prompts (if any worker did not start automatically):");
+    for (const p of res.prompts) {
+      lines.push("", `--- ${p.name} (${p.role}) ---`, p.prompt);
+    }
+  }
+  return lines.filter((l) => l !== undefined && l !== null).join("\n");
+}

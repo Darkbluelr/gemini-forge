@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Unit tests for gbatch."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+_REPO_GBATCH = Path(__file__).resolve().parent.parent / "bin" / "gbatch"
+GBATCH = os.environ.get("GBATCH_BIN") or (
+    str(_REPO_GBATCH) if _REPO_GBATCH.is_file() else "/opt/homebrew/bin/gbatch"
+)
+
+
+def run_gb(args, *, cwd=None, stdin_text=None):
+    return subprocess.run(
+        [GBATCH, *args],
+        cwd=cwd,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+class TestGBatch(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.ts").write_text("line1\nexport const alpha = 1;\nline3\nline4\n", encoding="utf-8")
+        (self.root / "b.ts").write_text("import { alpha } from './a';\nconsole.log(alpha);\n", encoding="utf-8")
+        (self.root / "node_modules").mkdir()
+        (self.root / "node_modules" / "ignored.ts").write_text("export const alpha = 999;\n", encoding="utf-8")
+        (self.root / "bin.dat").write_bytes(b"\x00\x01\x02binary")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_batch_read_ranges_and_binary_skip(self):
+        r = run_gb(["read", "a.ts:2-3", "b.ts:1-2", "bin.dat", "missing.ts"], cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("=== a.ts (L2-3 / 4) ===", r.stdout)
+        self.assertIn("2| export const alpha = 1;", r.stdout)
+        self.assertIn("=== b.ts (L1-2 / 2) ===", r.stdout)
+        self.assertIn("BINARY_SKIPPED", r.stdout)
+        self.assertIn("MISSING", r.stdout)
+
+    def test_refs_excludes_node_modules(self):
+        r = run_gb(["refs", "alpha", "--scope", "."], cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("a.ts:2:", r.stdout)
+        self.assertIn("b.ts:1:", r.stdout)
+        self.assertNotIn("node_modules", r.stdout)
+
+    def test_tree_excludes_node_modules(self):
+        r = run_gb(["tree", "--scope", "."], cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("a.ts", r.stdout)
+        self.assertNotIn("node_modules", r.stdout)
+
+    def test_patch_atomic_multi_file_and_create(self):
+        spec = {
+            "edits": [
+                {"path": "a.ts", "target": "alpha = 1", "replacement": "alpha = 42"},
+                {
+                    "path": "b.ts",
+                    "edits": [
+                        {"target": "import { alpha }", "replacement": "import { alpha as a }"},
+                        {"target": "console.log(alpha)", "replacement": "console.log(a)"},
+                    ],
+                },
+                {"path": "sub/new.ts", "create": True, "content": "export const ok = true;\n"},
+            ]
+        }
+        r = run_gb(["patch"], cwd=self.root, stdin_text=json.dumps(spec))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("[PATCH_OK]", r.stdout)
+        self.assertIn("alpha = 42", (self.root / "a.ts").read_text(encoding="utf-8"))
+        self.assertIn("console.log(a)", (self.root / "b.ts").read_text(encoding="utf-8"))
+        self.assertEqual((self.root / "sub/new.ts").read_text(encoding="utf-8"), "export const ok = true;\n")
+
+    def test_patch_aborts_atomically_on_any_mismatch(self):
+        orig_a = (self.root / "a.ts").read_text(encoding="utf-8")
+        spec = [
+            {"path": "a.ts", "target": "alpha = 1", "replacement": "alpha = 999"},
+            {"path": "b.ts", "target": "DOES_NOT_EXIST", "replacement": "x"},
+        ]
+        r = run_gb(["patch"], cwd=self.root, stdin_text=json.dumps(spec))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("[PATCH_ABORTED]", r.stderr)
+        # a.ts MUST remain completely untouched
+        self.assertEqual((self.root / "a.ts").read_text(encoding="utf-8"), orig_a)
+
+    def test_patch_refuses_outside_cwd_by_default(self):
+        spec = [{"path": "/tmp/gbatch_should_not_exist.txt", "create": True, "content": "x"}]
+        r = run_gb(["patch"], cwd=self.root, stdin_text=json.dumps(spec))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Refused path outside cwd", r.stderr)
+        self.assertFalse(Path("/tmp/gbatch_should_not_exist.txt").exists())
+
+    def test_check_pass_and_compact_fail(self):
+        r_ok = run_gb(["check", "-c", "echo '12 passed'", "-c", "true"], cwd=self.root)
+        self.assertEqual(r_ok.returncode, 0)
+        self.assertIn("[PASS", r_ok.stdout)
+        self.assertIn("12 passed", r_ok.stdout)
+
+        r_fail = run_gb(["check", "-c", "python3 -c 'print(\"noise\\n\"*150 + \"FAIL tests/x.test.ts\\nAssertionError: boom\")'; exit 1"], cwd=self.root)
+        self.assertEqual(r_fail.returncode, 1)
+        self.assertIn("[FAIL rc=1", r_fail.stdout)
+        self.assertIn("AssertionError: boom", r_fail.stdout)
+        self.assertIn("lines omitted", r_fail.stdout)
+
+    def test_check_parallel_default_vs_serial(self):
+        import time
+        t0 = time.monotonic()
+        r_par = run_gb(["check", "-c", "sleep 0.55 && echo p1", "-c", "sleep 0.55 && echo p2"], cwd=self.root)
+        dt_par = time.monotonic() - t0
+        self.assertEqual(r_par.returncode, 0, r_par.stderr)
+        self.assertIn("parallel (2 cmds)", r_par.stdout)
+        self.assertLess(dt_par, 1.0, f"Expected parallel <1.0s, got {dt_par:.2f}s")
+
+        t1 = time.monotonic()
+        r_ser = run_gb(["check", "--serial", "-c", "sleep 0.55", "-c", "sleep 0.55"], cwd=self.root)
+        dt_ser = time.monotonic() - t1
+        self.assertEqual(r_ser.returncode, 0, r_ser.stderr)
+        self.assertGreaterEqual(dt_ser, 1.05, f"Expected serial >=1.05s, got {dt_ser:.2f}s")
+
+        r_stop = run_gb(["check", "--serial", "-c", "exit 7", "-c", "echo SHOULD_NOT_RUN"], cwd=self.root)
+        self.assertEqual(r_stop.returncode, 7)
+        self.assertNotIn("SHOULD_NOT_RUN", r_stop.stdout)
+
+    def test_image_diagnostics_blank_detection_and_missing_file(self):
+        import json
+        import struct
+        import zlib
+
+        # Generate a minimal valid 32x32 solid-black PNG with pure stdlib
+        def make_solid_png(path, w=32, h=32, rgb=(0, 0, 0)):
+            def chunk(tag, data):
+                return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+            ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+            with open(path, "wb") as f:
+                f.write(png)
+
+        img_path = os.path.join(self.root, "black.png")
+        make_solid_png(img_path, 64, 48, (0, 0, 0))
+
+        r_json = run_gb(["image", img_path, "--json", "--no-ocr"], cwd=self.root)
+        self.assertEqual(r_json.returncode, 0, r_json.stderr)
+        data = json.loads(r_json.stdout)
+        self.assertEqual(len(data), 1)
+        self.assertTrue(data[0]["ok"])
+        self.assertEqual(data[0]["width"], 64)
+        self.assertEqual(data[0]["height"], 48)
+        self.assertEqual(data[0]["theme"], "dark")
+        self.assertTrue(data[0]["blank_screen"])
+        self.assertEqual(data[0]["blank_reason"], "solid_black")
+
+        r_txt = run_gb(["image", img_path], cwd=self.root)
+        self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
+        self.assertIn("64x48", r_txt.stdout)
+        self.assertIn("BLANK(solid_black)", r_txt.stdout)
+
+        r_miss = run_gb(["image", os.path.join(self.root, "nope.png")], cwd=self.root)
+        self.assertEqual(r_miss.returncode, 1)
+        self.assertIn("ERROR: file not found", r_miss.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

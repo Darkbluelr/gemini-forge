@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.gemini-forge.dashboard</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__NODE_BIN__</string>
+        <string>__SWARM_ENTRY__</string>
+        <string>dashboard</string>
+        <string>--no-open</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>SWARM_AX_CONFIG</key>
+        <string>__AX_CONFIG__</string>
+        <key>SWARM_LAUNCHER_BIN</key>
+        <string>__LAUNCHER_BIN__</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>__HOME__/.swarm-mcp/dashboard.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.swarm-mcp/dashboard.log</string>
+</dict>
+</plist>

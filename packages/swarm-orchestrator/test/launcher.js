@@ -1,0 +1,361 @@
+// Unit & CLI E2E tests for Scenario A host-side desktop worker launcher (zero live UI clicks).
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  DEFAULT_LAUNCHER_BIN,
+  HARD_MAX_WORKERS,
+  buildWorkerLaunchPrompt,
+  formatLaunchOutcome,
+  launchDesktopWorkers,
+  probeDesktopLauncher,
+} from "../src/launcher.js";
+import {
+  RESERVATION_TTL_MS,
+  parseLaunchCliArgs,
+  pickNextWorkerNames,
+  readRecentReservations,
+  recordRecentReservations,
+  resolveTargetSwarm,
+  runLaunchCli,
+} from "../src/launch_cli.js";
+import { openBoard } from "../src/store.js";
+
+const entry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js");
+
+// 1. Prompt generation invariants
+{
+  const p = buildWorkerLaunchPrompt({
+    name: "Worker 1",
+    role: "worker",
+    project: "/tmp/demo-repo",
+    swarm: "feature-x",
+    focus: "Implement parser module",
+  });
+  assert.match(p, /name="worker-1"/);
+  assert.match(p, /role="worker"/);
+  assert.match(p, /project="\/tmp\/demo-repo"/);
+  assert.match(p, /swarm="feature-x"/);
+  assert.match(p, /agent="worker-1"/);
+  assert.match(p, /Implement parser module/);
+
+  const rp = buildWorkerLaunchPrompt({ name: "rev-1", role: "reviewer", project: "/tmp/demo-repo" });
+  assert.match(rp, /role="reviewer"/);
+  assert.match(rp, /task_list\(status="review"\)/);
+  assert.match(rp, /swarm="default"/);
+  assert.match(rp, /Pass agent="rev-1", swarm="default", project="\/tmp\/demo-repo"/);
+}
+
+// 2. Hard worker cap (1..5), duplicate name, and invalid role checks
+{
+  assert.equal(HARD_MAX_WORKERS, 5);
+  await assert.rejects(() => launchDesktopWorkers({ workers: [] }), /Provide 1 to 5 workers/);
+  await assert.rejects(
+    () =>
+      launchDesktopWorkers({
+        workers: [{ name: "w1" }, { name: "w2" }, { name: "w3" }, { name: "w4" }, { name: "w5" }, { name: "w6" }],
+      }),
+    /at most 5 workers/,
+  );
+  await assert.rejects(
+    () => launchDesktopWorkers({ workers: [{ name: "Worker 1" }, { name: "worker-1" }] }),
+    /Duplicate worker name "worker-1"/,
+  );
+  await assert.rejects(
+    () => launchDesktopWorkers({ workers: [{ name: "boss", role: "manager" }] }),
+    /Only "worker" or "reviewer"/,
+  );
+}
+
+// 3. Unsupported platform & mocked SANDBOX_BLOCKED / ACCESSIBILITY_NOT_GRANTED / OK outcomes
+{
+  const linux = await launchDesktopWorkers({ workers: [{ name: "worker-1" }], project: "/tmp/demo", platform: "linux" });
+  assert.equal(linux.ok, false);
+  assert.equal(linux.code, "UNSUPPORTED_PLATFORM");
+  assert.match(formatLaunchOutcome(linux), /Fallback copy-ready prompts/);
+
+  const sandboxed = await launchDesktopWorkers({
+    workers: [{ name: "worker-1" }],
+    project: "/tmp/demo",
+    platform: "darwin",
+    runBinary: async () => ({
+      exitCode: 1,
+      stdout: JSON.stringify({
+        ok: false,
+        code: "SANDBOX_BLOCKED",
+        message: "Inside Seatbelt sandbox",
+        accessibilityTrusted: false,
+        geminiRunning: true,
+        returnedToPreviousChat: false,
+        results: [],
+      }),
+      stderr: "",
+    }),
+  });
+  assert.equal(sandboxed.ok, false);
+  assert.equal(sandboxed.code, "SANDBOX_BLOCKED");
+  assert.match(sandboxed.remediation, /Seatbelt sandbox/);
+  assert.match(sandboxed.remediation, /swarm-launch/);
+
+  let capturedPayload = null;
+  const ok = await launchDesktopWorkers({
+    workers: [{ name: "worker-1" }, { name: "worker-2" }, { name: "worker-3" }],
+    project: "/tmp/demo-app",
+    swarm: "s1",
+    autoSend: true,
+    platform: "darwin",
+    runBinary: async (_bin, args, stdin) => {
+      assert.deepEqual(args, ["--launch"]);
+      capturedPayload = JSON.parse(stdin);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          code: "OK",
+          message: "Launched 3 local Gemini worker chat(s) in Task Mode.",
+          accessibilityTrusted: true,
+          geminiRunning: true,
+          returnedToPreviousChat: true,
+          results: [
+            { name: "worker-1", status: "launched", taskModeConfirmed: true, connectedFolderDetected: true, pasted: true, submitted: true, note: null },
+            { name: "worker-2", status: "launched", taskModeConfirmed: true, connectedFolderDetected: true, pasted: true, submitted: true, note: null },
+            { name: "worker-3", status: "launched", taskModeConfirmed: true, connectedFolderDetected: true, pasted: true, submitted: true, note: null },
+          ],
+        }),
+        stderr: "",
+      };
+    },
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(capturedPayload.workers.length, 3);
+  assert.equal(capturedPayload.projectBasename, "demo-app");
+  assert.doesNotMatch(formatLaunchOutcome(ok), /Fallback copy-ready prompts/);
+}
+
+// 4. Compiled native macOS binary contract tests (read-only --probe, sandbox detection, 5-worker dryRun, >5 hard cap)
+if (process.platform === "darwin" && fs.existsSync(DEFAULT_LAUNCHER_BIN)) {
+  const probe = await probeDesktopLauncher();
+  assert.equal(typeof probe.accessibilityTrusted, "boolean");
+  assert.equal(typeof probe.geminiRunning, "boolean");
+  assert.equal((probe.connectedFolders || []).includes("文件夹"), false, "placeholder folder button must not be reported as connected folder");
+
+  const sb = spawnSync(
+    "/usr/bin/sandbox-exec",
+    [
+      "-p",
+      "(version 1)(deny default)(allow sysctl-read)(allow process-fork)(allow process-exec*)(allow file-read*)(allow file-map-executable)",
+      DEFAULT_LAUNCHER_BIN,
+      "--probe",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(sb.status, 0);
+  const sbJson = JSON.parse(sb.stdout.trim());
+  assert.equal(sbJson.ok, false);
+  assert.equal(sbJson.code, "SANDBOX_BLOCKED");
+
+  const dry5 = spawnSync(DEFAULT_LAUNCHER_BIN, ["--launch"], {
+    input: JSON.stringify({
+      workers: [
+        { name: "w1", prompt: "a" },
+        { name: "w2", prompt: "b" },
+        { name: "w3", prompt: "c" },
+        { name: "w4", prompt: "d" },
+        { name: "w5", prompt: "e" },
+      ],
+      dryRun: true,
+    }),
+    encoding: "utf8",
+  });
+  assert.equal(dry5.status, 0, `dryRun 5 failed: ${dry5.stderr || dry5.stdout}`);
+  const dry5Json = JSON.parse(dry5.stdout.trim());
+  assert.equal(dry5Json.ok, true);
+  assert.equal(dry5Json.code, "DRY_RUN_OK");
+  assert.equal(dry5Json.results.length, 5);
+
+  const tooMany = spawnSync(DEFAULT_LAUNCHER_BIN, ["--launch"], {
+    input: JSON.stringify({
+      workers: [
+        { name: "w1", prompt: "a" },
+        { name: "w2", prompt: "b" },
+        { name: "w3", prompt: "c" },
+        { name: "w4", prompt: "d" },
+        { name: "w5", prompt: "e" },
+        { name: "w6", prompt: "f" },
+      ],
+      dryRun: true,
+    }),
+    encoding: "utf8",
+  });
+  assert.notEqual(tooMany.status, 0);
+  const tooManyJson = JSON.parse(tooMany.stdout.trim());
+  assert.equal(tooManyJson.ok, false);
+  assert.equal(tooManyJson.code, "INVALID_WORKER_COUNT");
+}
+
+// 5. Host CLI: 1..5 args, auto latest active board, 60s launch reservation anti-collision, TTL expiry
+{
+  assert.equal(parseLaunchCliArgs([]).count, 1);
+  assert.equal(parseLaunchCliArgs(["3"]).count, 3);
+  assert.equal(parseLaunchCliArgs(["5", "/tmp/x", "--paste-only"]).autoSend, false);
+  assert.deepEqual(parseLaunchCliArgs(["--names", "Worker A,worker-b,worker-c"]).names, ["worker-a", "worker-b", "worker-c"]);
+  assert.throws(() => parseLaunchCliArgs(["6"]), /between 1 and 5/);
+  assert.throws(() => parseLaunchCliArgs(["0"]), /between 1 and 5/);
+  assert.throws(() => parseLaunchCliArgs(["--names", "w1,w2,w3,w4,w5,w6"]), /At most 5/);
+
+  const nowIso = new Date().toISOString();
+  const picked = pickNextWorkerNames(
+    {
+      agents: {
+        manager: { name: "manager", role: "manager", status: "online", lastSeen: nowIso },
+        "worker-1": { name: "worker-1", role: "worker", status: "online", lastSeen: nowIso },
+      },
+      tasks: [],
+    },
+    3,
+    "worker",
+    ["worker-2"],
+  );
+  assert.deepEqual(picked, ["worker-3", "worker-4", "worker-5"]);
+
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-cli-proj-"));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-cli-home-"));
+  const prevHome = process.env.SWARM_MCP_HOME;
+  process.env.SWARM_MCP_HOME = tmpHome;
+  try {
+    // Create two boards; make "feature-y" strictly newer than "default"
+    const sDef = await openBoard("default", tmpProj);
+    await sDef.update((st) => {
+      st.goal = "Old default board";
+      st.project = tmpProj;
+    });
+    const oldTime = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(tmpProj, ".swarm", "default.json"), oldTime, oldTime);
+
+    const sFeat = await openBoard("feature-y", tmpProj);
+    await sFeat.update((st) => {
+      st.goal = "Active feature-y board";
+      st.project = tmpProj;
+      st.agents["worker-1"] = { name: "worker-1", role: "worker", status: "online", lastSeen: nowIso };
+      st.tasks.push({ id: 1, title: "Ship feature", status: "todo" });
+    });
+
+    // Without --swarm, resolveTargetSwarm must pick newest board ("feature-y")
+    const autoSwarm = resolveTargetSwarm(null, tmpProj);
+    assert.equal(autoSwarm.swarm, "feature-y");
+    assert.equal(autoSwarm.source, "latest_active_board");
+
+    // Reservation cache: record 2 names, verify both are preserved & skipped on immediate second launch
+    const t0 = Date.now();
+    const mockRunner = async (_bin, _args, stdin) => {
+      const req = JSON.parse(stdin);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          code: "OK",
+          message: `Launched ${req.workers.length}`,
+          accessibilityTrusted: true,
+          geminiRunning: true,
+          returnedToPreviousChat: true,
+          results: req.workers.map((w) => ({
+            name: w.name,
+            status: "launched",
+            taskModeConfirmed: true,
+            connectedFolderDetected: true,
+            pasted: true,
+            submitted: true,
+            note: null,
+          })),
+        }),
+        stderr: "",
+      };
+    };
+
+    const out1 = [];
+    const rc1 = await runLaunchCli(["2", tmpProj], {
+      nowMs: t0,
+      log: (s) => out1.push(s),
+      errLog: () => {},
+      launcherOptions: { platform: "darwin", runBinary: mockRunner },
+    });
+    assert.equal(rc1, 0);
+    assert.match(out1.join("\n"), /Swarm board : feature-y \(latest_active_board\)/);
+    // Named swarm "feature-y" uses isolated swarm-prefixed worker names so it never collides with "default"!
+    assert.match(out1.join("\n"), /Launching\s*: feature-y-w1 \(worker\), feature-y-w2 \(worker\)/);
+    assert.deepEqual(readRecentReservations(tmpProj, "feature-y", t0 + 5_000).sort(), ["feature-y-w1", "feature-y-w2"]);
+
+    // Second launch 5s later (before feature-y-w1/w2 join board!) must automatically pick feature-y-w3, feature-y-w4
+    const out2 = [];
+    const rc2 = await runLaunchCli(["2", tmpProj], {
+      nowMs: t0 + 5_000,
+      log: (s) => out2.push(s),
+      errLog: () => {},
+      launcherOptions: { platform: "darwin", runBinary: mockRunner },
+    });
+    assert.equal(rc2, 0);
+    assert.match(out2.join("\n"), /Recently launched \(<60s, skipped\): feature-y-w1, feature-y-w2/);
+    assert.match(out2.join("\n"), /Launching\s*: feature-y-w3 \(worker\), feature-y-w4 \(worker\)/);
+
+    // After 60s TTL, reservations expire cleanly
+    assert.deepEqual(readRecentReservations(tmpProj, "feature-y", t0 + RESERVATION_TTL_MS + 10_000), []);
+    recordRecentReservations(tmpProj, "feature-y", ["worker-9"], t0 + RESERVATION_TTL_MS + 10_000);
+    assert.deepEqual(readRecentReservations(tmpProj, "feature-y", t0 + RESERVATION_TTL_MS + 11_000), ["worker-9"]);
+  } finally {
+    if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;
+    else process.env.SWARM_MCP_HOME = prevHome;
+    fs.rmSync(tmpProj, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+}
+
+// 6. Verify swarm_join (manager) emits exact HOST LAUNCH COMMAND with --swarm & project, while worker does not
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-mcp-clean-"));
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-mcp-proj-"));
+  const client = new Client({ name: "verify-clean", version: "1.0.0" });
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [entry],
+        env: { ...process.env, SWARM_MCP_HOME: home, SWARM_NO_UPDATE_CHECK: "1", SWARM_NO_DASHBOARD: "1" },
+      }),
+    );
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    assert.equal(names.includes("swarm_launch_workers"), false);
+    assert.equal(names.length, 18);
+    assert.match(client.getInstructions() || "", /HOST LAUNCH COMMAND/);
+
+    const mgrRes = await client.callTool({
+      name: "swarm_join",
+      arguments: { name: "mgr", role: "manager", swarm: "custom-ux", project: proj, goal: "Test launch cmd" },
+    });
+    const mgrText = mgrRes.content.map((c) => c.text).join("\n");
+    assert.match(mgrText, /HOST LAUNCH COMMAND/);
+    assert.ok(
+      mgrText.includes(`swarm-launch 2 --swarm "custom-ux" "${fs.realpathSync(proj)}"`) ||
+        mgrText.includes(`swarm-launch 2 --swarm "custom-ux" "${proj}"`),
+      `Missing exact launch command in manager swarm_join output:\n${mgrText}`,
+    );
+
+    const wrkRes = await client.callTool({
+      name: "swarm_join",
+      arguments: { name: "worker-1", role: "worker", swarm: "custom-ux", project: proj },
+    });
+    const wrkText = wrkRes.content.map((c) => c.text).join("\n");
+    assert.doesNotMatch(wrkText, /HOST LAUNCH COMMAND/);
+
+    console.log("launcher & host CLI tests passed");
+  } finally {
+    await client.close();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(proj, { recursive: true, force: true });
+  }
+}

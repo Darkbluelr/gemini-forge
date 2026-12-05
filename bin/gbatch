@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+"""gbatch — High-signal batch file/search/atomic-patch/verify CLI for Gemini Desktop App.
+
+Designed to bypass Gemini App's 1/1 serial tool dispatch and Scotty view_file upload bottleneck
+via a single built-in run_command call with zero external dependencies and zero MCP bloat.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+DEFAULT_IGNORES = (
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".git",
+    ".next",
+    ".nuxt",
+    "coverage",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "Cargo.lock",
+)
+
+RG_BIN = "/opt/homebrew/bin/rg" if Path("/opt/homebrew/bin/rg").is_file() else shutil.which("rg")
+
+
+def _parse_read_spec(spec: str, default_max: int) -> tuple[str, int | None, int | None]:
+    """Parse 'path', 'path:10-120', 'path:50-', or 'path:50' (window around 50)."""
+    # Split on last ':' only if suffix looks like a line spec (preserves paths safely).
+    m = re.match(r"^(.*):(\d+)-(\d*)$", spec)
+    if m:
+        path_str, start_s, end_s = m.group(1), m.group(2), m.group(3)
+        start = max(1, int(start_s))
+        end = int(end_s) if end_s else start + default_max - 1
+        return path_str, start, max(start, end)
+    m_single = re.match(r"^(.*):(\d+)$", spec)
+    if m_single:
+        path_str, line_s = m_single.group(1), m_single.group(2)
+        center = max(1, int(line_s))
+        return path_str, max(1, center - 15), center + 35
+    return spec, None, None
+
+
+def _read_one(spec: str, max_lines: int) -> tuple[str, list[str]]:
+    path_str, start, end = _parse_read_spec(spec, max_lines)
+    p = Path(path_str)
+    if not p.exists():
+        return spec, [f"=== {path_str} [MISSING] ==="]
+    if p.is_dir():
+        return spec, [f"=== {path_str} [IS_DIRECTORY] ==="]
+    try:
+        raw = p.read_bytes()
+    except OSError as exc:
+        return spec, [f"=== {path_str} [READ_ERROR: {exc}] ==="]
+    if b"\x00" in raw[:8192]:
+        return spec, [f"=== {path_str} [BINARY_SKIPPED size={len(raw)}B] ==="]
+
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    total = len(lines)
+    s = start if start is not None else 1
+    e = end if end is not None else min(total, s + max_lines - 1)
+    truncated = False
+    if e - s + 1 > max_lines:
+        e = s + max_lines - 1
+        truncated = True
+    e = min(e, total)
+    if s > total and total > 0:
+        return spec, [f"=== {path_str} (total={total}, requested L{s} out of range) ==="]
+
+    width = max(3, len(str(max(e, 1))))
+    out = [f"=== {path_str} (L{s}-{e} / {total}) ==="]
+    for idx in range(s, e + 1):
+        out.append(f"{idx:>{width}}| {lines[idx - 1]}")
+    if truncated or (end is None and e < total):
+        out.append(f"... [truncated at L{e}/{total}; specify {path_str}:{e + 1}-{min(total, e + max_lines)} for more]")
+    return spec, out
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    specs = list(args.specs)
+    if not specs:
+        print("gbatch read: at least one file spec is required", file=sys.stderr)
+        return 2
+    results: dict[int, list[str]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(specs))) as pool:
+        futs = {pool.submit(_read_one, spec, args.max_lines): i for i, spec in enumerate(specs)}
+        for fut in concurrent.futures.as_completed(futs):
+            i = futs[fut]
+            _, block = fut.result()
+            results[i] = block
+
+    emitted = 0
+    for i in range(len(specs)):
+        block = results[i]
+        for line in block:
+            if emitted >= args.max_total_lines:
+                print(f"... [total output capped at {args.max_total_lines} lines; raise --max-total-lines or narrow ranges]")
+                return 0
+            print(line)
+            emitted += 1
+    return 0
+
+
+def cmd_refs(args: argparse.Namespace) -> int:
+    scopes = [s.strip() for s in args.scope.split(",") if s.strip()] if args.scope else ["."]
+    if RG_BIN:
+        cmd = [RG_BIN, "--no-heading", "--line-number", "--color=never"]
+        if args.fixed:
+            cmd.append("--fixed-strings")
+        if args.ignore_case:
+            cmd.append("--ignore-case")
+        if args.files:
+            cmd.append("--files-with-matches")
+        elif args.context > 0:
+            cmd.extend(["-C", str(args.context)])
+        for ig in DEFAULT_IGNORES:
+            cmd.extend(["--glob", f"!{ig}", "--glob", f"!**/{ig}/**", "--glob", f"!**/{ig}"])
+        if args.glob:
+            for g in args.glob:
+                cmd.extend(["--glob", g])
+        cmd.append(args.pattern)
+        cmd.extend(scopes)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+        if proc.returncode not in (0, 1):
+            print(proc.stderr.strip(), file=sys.stderr)
+            return proc.returncode
+        lines = proc.stdout.splitlines()
+        if not lines:
+            print(f"[NO_MATCH] pattern={args.pattern!r} scope={scopes}")
+            return 0
+        if len(lines) > args.max_matches:
+            for ln in lines[: args.max_matches]:
+                print(ln)
+            print(f"... [{len(lines) - args.max_matches} more lines omitted; narrow --scope or raise --max-matches]")
+        else:
+            print("\n".join(lines))
+        return 0
+
+    # Pure-Python fallback if rg is missing
+    flags = re.IGNORECASE if args.ignore_case else 0
+    rx = re.compile(re.escape(args.pattern) if args.fixed else args.pattern, flags)
+    ignore_set = set(DEFAULT_IGNORES)
+    hits: list[str] = []
+    for scope in scopes:
+        root = Path(scope)
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in ignore_set]
+            for fn in filenames:
+                if fn in ignore_set:
+                    continue
+                fp = Path(dirpath) / fn
+                try:
+                    raw = fp.read_bytes()
+                except OSError:
+                    continue
+                if b"\x00" in raw[:4096]:
+                    continue
+                for idx, ln in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+                    if rx.search(ln):
+                        hits.append(f"{fp}" if args.files else f"{fp}:{idx}:{ln}")
+                        if args.files:
+                            break
+                        if len(hits) >= args.max_matches:
+                            break
+            if len(hits) >= args.max_matches:
+                break
+    print("\n".join(hits) if hits else f"[NO_MATCH] pattern={args.pattern!r} scope={scopes}")
+    return 0
+
+
+def cmd_tree(args: argparse.Namespace) -> int:
+    root = Path(args.scope)
+    if not root.exists():
+        print(f"gbatch tree: path not found: {root}", file=sys.stderr)
+        return 2
+    ignore_set = set(DEFAULT_IGNORES)
+    base_depth = len(root.resolve().parts)
+    matches: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        depth = len(cur.resolve().parts) - base_depth
+        dirnames[:] = sorted(d for d in dirnames if d not in ignore_set)
+        if depth >= args.depth:
+            dirnames[:] = []
+        for fn in sorted(filenames):
+            if fn in ignore_set:
+                continue
+            fp = cur / fn
+            if args.glob and not fp.match(args.glob):
+                continue
+            matches.append(str(fp))
+            if len(matches) >= args.max_files:
+                break
+        if len(matches) >= args.max_files:
+            break
+    print("\n".join(matches))
+    if len(matches) >= args.max_files:
+        print(f"... [capped at {args.max_files} files; narrow --scope/--glob or raise --max-files]")
+    return 0
+
+
+def _ensure_within_cwd(target_path: Path, cwd: Path, allow_outside: bool) -> str | None:
+    if allow_outside:
+        return None
+    try:
+        target_path.resolve().relative_to(cwd.resolve())
+        return None
+    except ValueError:
+        return f"Refused path outside cwd ({cwd}): {target_path} (pass --allow-outside-cwd to override)"
+
+
+def _closest_line_hint(content: str, target: str) -> str:
+    first_line = next((ln.strip() for ln in target.splitlines() if ln.strip()), "")
+    if not first_line:
+        return ""
+    lines = content.splitlines()
+    best_idx = -1
+    best_ratio = 0.0
+    for i, ln in enumerate(lines, 1):
+        if first_line in ln:
+            return f" (closest substring at L{i})"
+        r = difflib.SequenceMatcher(None, first_line, ln.strip()).ratio()
+        if r > best_ratio:
+            best_ratio = r
+            best_idx = i
+    if best_ratio >= 0.6 and best_idx > 0:
+        return f" (closest match ~{int(best_ratio * 100)}% at L{best_idx}: {lines[best_idx - 1].strip()[:80]!r})"
+    return ""
+
+
+def _apply_hunk(path_str: str, content: str, hunk: dict[str, Any], hunk_idx: int) -> tuple[str | None, str | None]:
+    if "target" not in hunk or "replacement" not in hunk:
+        return None, f"{path_str} edit#{hunk_idx}: missing 'target' or 'replacement'"
+    target = hunk["target"]
+    replacement = hunk["replacement"]
+    if not isinstance(target, str) or not isinstance(replacement, str):
+        return None, f"{path_str} edit#{hunk_idx}: 'target' and 'replacement' must be strings"
+    if target == "":
+        return None, f"{path_str} edit#{hunk_idx}: empty 'target' is not allowed"
+
+    count = content.count(target)
+    replace_all = bool(hunk.get("all", False))
+    expected = hunk.get("expected_count")
+
+    if expected is not None:
+        if count != int(expected):
+            hint = _closest_line_hint(content, target) if count == 0 else ""
+            return None, f"{path_str} edit#{hunk_idx}: expected {expected} match(es), found {count}{hint}"
+        return content.replace(target, replacement), None
+
+    if count == 0:
+        hint = _closest_line_hint(content, target)
+        return None, f"{path_str} edit#{hunk_idx}: target not found{hint}"
+    if count > 1 and not replace_all:
+        return None, f"{path_str} edit#{hunk_idx}: ambiguous target ({count} matches); provide more context or set \"all\": true"
+    return content.replace(target, replacement), None
+
+
+def cmd_patch(args: argparse.Namespace) -> int:
+    raw_json = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        print(f"[PATCH_JSON_ERROR] {exc}", file=sys.stderr)
+        return 2
+
+    items = payload.get("edits") if isinstance(payload, dict) else payload
+    if not isinstance(items, list) or not items:
+        print("[PATCH_SCHEMA_ERROR] expected non-empty JSON array or {\"edits\": [...]}", file=sys.stderr)
+        return 2
+
+    cwd = Path.cwd()
+    # Preserve order while grouping edits touching the same file
+    originals: dict[Path, str | None] = {}
+    staged: dict[Path, str] = {}
+    order: list[Path] = []
+    errors: list[str] = []
+
+    for idx, item in enumerate(items, 1):
+        if not isinstance(item, dict) or not item.get("path"):
+            errors.append(f"item#{idx}: missing 'path'")
+            continue
+        p = Path(item["path"])
+        resolved = p.resolve()
+        err = _ensure_within_cwd(p, cwd, args.allow_outside_cwd)
+        if err:
+            errors.append(f"item#{idx}: {err}")
+            continue
+
+        if item.get("create"):
+            content = item.get("content")
+            if not isinstance(content, str):
+                errors.append(f"item#{idx} ({p}): create requires string 'content'")
+                continue
+            if resolved.exists() and not item.get("overwrite", False):
+                errors.append(f"item#{idx} ({p}): file already exists (set \"overwrite\": true to replace)")
+                continue
+            if resolved not in originals:
+                originals[resolved] = resolved.read_text(encoding="utf-8") if resolved.exists() else None
+                order.append(resolved)
+            staged[resolved] = content
+            continue
+
+        if resolved not in staged:
+            if not resolved.exists():
+                errors.append(f"item#{idx} ({p}): file not found")
+                continue
+            try:
+                text = resolved.read_text(encoding="utf-8")
+            except OSError as exc:
+                errors.append(f"item#{idx} ({p}): read failed ({exc})")
+                continue
+            originals[resolved] = text
+            staged[resolved] = text
+            order.append(resolved)
+
+        cur_text = staged[resolved]
+        sub_edits = item.get("edits")
+        if isinstance(sub_edits, list):
+            for s_idx, h in enumerate(sub_edits, 1):
+                new_text, err = _apply_hunk(str(p), cur_text, h, s_idx)
+                if err:
+                    errors.append(f"item#{idx}.{err}")
+                    break
+                assert new_text is not None
+                cur_text = new_text
+        else:
+            new_text, err = _apply_hunk(str(p), cur_text, item, idx)
+            if err:
+                errors.append(err)
+            else:
+                assert new_text is not None
+                cur_text = new_text
+        staged[resolved] = cur_text
+
+    if errors:
+        print(f"[PATCH_ABORTED] {len(errors)} validation error(s); 0 files modified:", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        print(f"[PATCH_DRY_RUN_OK] {len(order)} file(s) validated:")
+        for rp in order:
+            old_lines = (originals[rp] or "").splitlines()
+            new_lines = staged[rp].splitlines()
+            print(f"  - {rp}: {len(old_lines)} -> {len(new_lines)} lines")
+        return 0
+
+    # Phase 2: Atomic write with full rollback on any OS failure
+    written: list[Path] = []
+    try:
+        for rp in order:
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".gbatch.", dir=str(rp.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(staged[rp])
+                if rp.exists():
+                    shutil.copymode(rp, tmp_name)
+                os.replace(tmp_name, rp)
+                written.append(rp)
+            except BaseException:
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
+    except BaseException as exc:
+        # Roll back every written file
+        for rp in reversed(written):
+            orig = originals[rp]
+            try:
+                if orig is None:
+                    rp.unlink(missing_ok=True)
+                else:
+                    rp.write_text(orig, encoding="utf-8")
+            except OSError:
+                pass
+        print(f"[PATCH_ROLLED_BACK] write error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"[PATCH_OK] atomically updated {len(order)} file(s):")
+    for rp in order:
+        old_l = (originals[rp] or "").splitlines()
+        new_l = staged[rp].splitlines()
+        diff = list(difflib.unified_diff(old_l, new_l, lineterm="", n=0))
+        added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
+        removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
+        tag = "NEW" if originals[rp] is None else f"+{added}/-{removed}"
+        try:
+            disp = str(rp.relative_to(cwd.resolve()))
+        except ValueError:
+            disp = str(rp)
+        print(f"  - {disp} ({tag})")
+    return 0
+
+
+ERROR_LINE_RE = re.compile(
+    r"(^FAIL\b|error TS\d+|SyntaxError|TypeError|ReferenceError|AssertionError|FAILED\b|^E\s+|error\[E\d+\]|panicked at|✗|×\s+|ELIFECYCLE|Traceback)",
+    re.I,
+)
+
+
+def _compact_failure(output: str, tail_lines: int, max_lines: int) -> str:
+    lines = output.splitlines()
+    if len(lines) <= max_lines:
+        return output.strip()
+    important_idx: set[int] = set()
+    for i, ln in enumerate(lines):
+        if ERROR_LINE_RE.search(ln):
+            for j in range(max(0, i - 1), min(len(lines), i + 3)):
+                important_idx.add(j)
+    for j in range(max(0, len(lines) - tail_lines), len(lines)):
+        important_idx.add(j)
+    selected = sorted(important_idx)[:max_lines]
+    out: list[str] = []
+    if selected and selected[0] > 0:
+        out.append(f"... [{selected[0]} lines omitted] ...")
+    prev = selected[0] - 1 if selected else -1
+    for idx in selected:
+        if prev >= 0 and idx > prev + 1:
+            out.append(f"... [{idx - prev - 1} lines omitted] ...")
+        out.append(lines[idx])
+        prev = idx
+    return "\n".join(out)
+
+
+def _run_one_check(
+    cmd: str, cwd: str | None, timeout: int, tail: int, max_output: int
+) -> tuple[int, list[str]]:
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        dt = time.monotonic() - t0
+    except subprocess.TimeoutExpired as exc:
+        dt = time.monotonic() - t0
+        lines = [f"[TIMEOUT {dt:.1f}s] {cmd}"]
+        out = (
+            exc.stdout.decode("utf-8", errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        err = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        digest = _compact_failure((out + "\n" + err).strip(), tail, max_output)
+        if digest:
+            lines.append(digest)
+        return 124, lines
+
+    combined = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
+    if proc.returncode == 0:
+        summary_tail = ""
+        for ln in reversed(combined.splitlines()):
+            if re.search(r"(passed|PASS|test result:|0 errors|0 warnings|ok\b)", ln, re.I):
+                summary_tail = f" | {ln.strip()[:120]}"
+                break
+        return 0, [f"[PASS {dt:.2f}s] {cmd}{summary_tail}"]
+
+    lines = [f"[FAIL rc={proc.returncode} {dt:.2f}s] {cmd}"]
+    if combined:
+        lines.append(_compact_failure(combined, tail, max_output))
+    return proc.returncode, lines
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    cmds = list(args.cmd or [])
+    if not cmds:
+        print("gbatch check: provide at least one --cmd '...'", file=sys.stderr)
+        return 2
+
+    wall_t0 = time.monotonic()
+    overall_rc = 0
+    if args.serial or len(cmds) == 1:
+        for c in cmds:
+            rc, lines = _run_one_check(c, args.cwd, args.timeout, args.tail, args.max_output)
+            for ln in lines:
+                print(ln)
+            if rc != 0:
+                overall_rc = rc
+                if not args.keep_going:
+                    return overall_rc
+        return overall_rc
+
+    # Default parallel mode for independent read-only checks (keeps total latency below Gemini App's ~10-13s background cutoff)
+    results: dict[int, tuple[int, list[str]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(cmds))) as pool:
+        futs = {
+            pool.submit(_run_one_check, c, args.cwd, args.timeout, args.tail, args.max_output): i
+            for i, c in enumerate(cmds)
+        }
+        for fut in concurrent.futures.as_completed(futs):
+            results[futs[fut]] = fut.result()
+
+    for i in range(len(cmds)):
+        rc, lines = results[i]
+        for ln in lines:
+            print(ln)
+        if rc != 0 and overall_rc == 0:
+            overall_rc = rc
+    wall_dt = time.monotonic() - wall_t0
+    print(f"[CHECK_DONE {wall_dt:.2f}s parallel ({len(cmds)} cmds)]")
+    return overall_rc
+
+
+def _resolve_vision_bin() -> Path:
+    env_bin = os.environ.get("GBATCH_VISION_BIN")
+    if env_bin:
+        return Path(env_bin)
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "gbatch-vision",
+        Path("/opt/homebrew/lib/gemini-mcp/bin/gbatch-vision"),
+        Path("/usr/local/lib/gemini-mcp/bin/gbatch-vision"),
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    return candidates[1]
+
+
+VISION_BIN = _resolve_vision_bin()
+
+
+def _inspect_one_image(img_path: str, no_ocr: bool, fast: bool, max_lines: int, timeout: int) -> dict[str, Any]:
+    resolved = os.path.abspath(img_path)
+    if not os.path.exists(resolved):
+        return {"path": img_path, "ok": False, "error": "file not found"}
+    if VISION_BIN.is_file() and os.access(VISION_BIN, os.X_OK):
+        cmd = [str(VISION_BIN), "--max-lines", str(max_lines)]
+        if no_ocr:
+            cmd.append("--no-ocr")
+        if fast:
+            cmd.append("--fast")
+        cmd.append(resolved)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            raw = (proc.stdout or "").strip()
+            if raw:
+                arr = json.loads(raw)
+                if isinstance(arr, list) and arr:
+                    item = arr[0]
+                    item["path"] = img_path
+                    return item
+            return {"path": img_path, "ok": False, "error": (proc.stderr or f"exit {proc.returncode}").strip()}
+        except subprocess.TimeoutExpired:
+            return {"path": img_path, "ok": False, "error": f"timeout after {timeout}s"}
+        except Exception as exc:
+            return {"path": img_path, "ok": False, "error": str(exc)}
+    # Fallback when native vision binary is unavailable: basic sips metadata
+    try:
+        proc = subprocess.run(
+            ["sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "format", resolved],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        w = h = 0
+        for ln in proc.stdout.splitlines():
+            if "pixelWidth:" in ln:
+                w = int(ln.split(":", 1)[1].strip())
+            elif "pixelHeight:" in ln:
+                h = int(ln.split(":", 1)[1].strip())
+        return {
+            "path": img_path,
+            "ok": w > 0 and h > 0,
+            "width": w,
+            "height": h,
+            "file_bytes": os.path.getsize(resolved),
+            "theme": "unknown",
+            "blank_screen": False,
+            "ocr_count": 0,
+            "ocr_lines": [],
+            "error": None if (w > 0 and h > 0) else "gbatch-vision binary missing and sips failed",
+        }
+    except Exception as exc:
+        return {"path": img_path, "ok": False, "error": str(exc)}
+
+
+def cmd_image(args: argparse.Namespace) -> int:
+    wall_t0 = time.monotonic()
+    paths: list[str] = args.paths
+    reports: dict[int, dict[str, Any]] = {}
+    if len(paths) == 1:
+        reports[0] = _inspect_one_image(paths[0], args.no_ocr, args.fast, args.max_lines, args.timeout)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(paths))) as pool:
+            futs = {
+                pool.submit(_inspect_one_image, p, args.no_ocr, args.fast, args.max_lines, args.timeout): idx
+                for idx, p in enumerate(paths)
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                reports[futs[fut]] = fut.result()
+
+    ordered = [reports[i] for i in range(len(paths))]
+    overall_rc = 0 if all(r.get("ok") for r in ordered) else 1
+
+    if args.json:
+        print(json.dumps(ordered, ensure_ascii=False, indent=2))
+        return overall_rc
+
+    for r in ordered:
+        p = r.get("path", "?")
+        if not r.get("ok"):
+            print(f"=== IMAGE {p} [ERROR: {r.get('error', 'unknown')}] ===")
+            continue
+        w, h = r.get("width", 0), r.get("height", 0)
+        kb = round(int(r.get("file_bytes", 0)) / 1024.0, 1)
+        theme = r.get("theme", "unknown")
+        avg_luma = r.get("avg_luma", 0)
+        luma_std = r.get("luma_std", 0)
+        edge_pct = round(float(r.get("edge_ratio", 0)) * 100.0, 1)
+        blank = r.get("blank_screen", False)
+        blank_tag = f" BLANK({r.get('blank_reason')})" if blank else ""
+        ms = r.get("elapsed_ms", 0)
+        print(
+            f"=== IMAGE {p} ({w}x{h}, {kb}KB, theme={theme}, luma={avg_luma}±{luma_std}, edges={edge_pct}%{blank_tag}, {ms}ms) ==="
+        )
+        colors = r.get("dominant_colors") or []
+        if colors:
+            c_str = ", ".join(f"{c['hex']}({c['pct']}%)" for c in colors)
+            print(f"  colors: {c_str}")
+        ql = r.get("quadrant_luma") or {}
+        if ql:
+            print(
+                f"  quadrants(luma): TL={ql.get('top_left')} TR={ql.get('top_right')} BL={ql.get('bottom_left')} BR={ql.get('bottom_right')}"
+            )
+        if not args.no_ocr:
+            lines = r.get("ocr_lines") or []
+            trunc = " [truncated]" if r.get("ocr_truncated") else ""
+            print(f"  ocr({len(lines)}/{r.get('ocr_count', len(lines))} lines{trunc}):")
+            for item in lines:
+                print(f"    [@{item['x']}%,{item['y']}% {item['w']}x{item['h']}] {item['text']}")
+    wall_dt = time.monotonic() - wall_t0
+    print(f"[IMAGE_DONE {wall_dt:.2f}s ({len(ordered)} image(s))]")
+    return overall_rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="gbatch", description="Batch read/refs/tree/atomic-patch/check/image CLI")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    p_read = sub.add_parser("read", help="Batch read multiple files/line ranges concurrently")
+    p_read.add_argument("specs", nargs="+", help="File specs: path, path:10-120, path:50-, path:50")
+    p_read.add_argument("--max-lines", type=int, default=250)
+    p_read.add_argument("--max-total-lines", type=int, default=1200)
+    p_read.set_defaults(func=cmd_read)
+
+    p_refs = sub.add_parser("refs", help="Fast ripgrep search with heavy-dir excludes")
+    p_refs.add_argument("pattern", help="Regex or fixed pattern")
+    p_refs.add_argument("--scope", default=".", help="Comma-separated paths/dirs")
+    p_refs.add_argument("--fixed", "-F", action="store_true")
+    p_refs.add_argument("--ignore-case", "-i", action="store_true")
+    p_refs.add_argument("--files", "-l", action="store_true")
+    p_refs.add_argument("--context", "-C", type=int, default=0)
+    p_refs.add_argument("--glob", "-g", action="append")
+    p_refs.add_argument("--max-matches", type=int, default=80)
+    p_refs.add_argument("--timeout", type=int, default=15)
+    p_refs.set_defaults(func=cmd_refs)
+
+    p_tree = sub.add_parser("tree", help="Fast file listing excluding heavy dirs")
+    p_tree.add_argument("--scope", default=".")
+    p_tree.add_argument("--depth", type=int, default=4)
+    p_tree.add_argument("--glob", default=None)
+    p_tree.add_argument("--max-files", type=int, default=120)
+    p_tree.set_defaults(func=cmd_tree)
+
+    p_patch = sub.add_parser("patch", help="Atomic multi-file exact-match patch from JSON stdin/--file")
+    p_patch.add_argument("--file", "-f", help="Path to JSON patch spec (default: stdin)")
+    p_patch.add_argument("--dry-run", action="store_true")
+    p_patch.add_argument("--allow-outside-cwd", action="store_true")
+    p_patch.set_defaults(func=cmd_patch)
+
+    p_check = sub.add_parser("check", help="Run verification commands in parallel (default) with compact digest")
+    p_check.add_argument("--cmd", "-c", action="append", required=True, help="Command to run (repeatable)")
+    p_check.add_argument("--cwd", default=None)
+    p_check.add_argument("--timeout", type=int, default=180)
+    p_check.add_argument("--tail", type=int, default=35)
+    p_check.add_argument("--max-output", type=int, default=120)
+    p_check.add_argument("--serial", action="store_true", help="Run commands sequentially instead of in parallel")
+    p_check.add_argument("--keep-going", action="store_true")
+    p_check.set_defaults(func=cmd_check)
+
+    p_image = sub.add_parser("image", help="Offline local image diagnostics + Apple Vision OCR (bypasses Scotty view_file)")
+    p_image.add_argument("paths", nargs="+", help="Image file paths (.png/.jpg/.webp/.heic)")
+    p_image.add_argument("--max-lines", type=int, default=120, help="Max OCR lines per image")
+    p_image.add_argument("--no-ocr", action="store_true", help="Only compute dimensions, colors, blank/edge diagnostics")
+    p_image.add_argument("--fast", action="store_true", help="Use fast Vision OCR mode")
+    p_image.add_argument("--timeout", type=int, default=20)
+    p_image.add_argument("--json", action="store_true", help="Emit raw JSON array")
+    p_image.set_defaults(func=cmd_image)
+
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

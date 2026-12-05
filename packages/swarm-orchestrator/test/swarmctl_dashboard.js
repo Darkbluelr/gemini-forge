@@ -1,0 +1,357 @@
+// Unit & HTTP integration tests for zero-MCP swarmctl, Stop-on-Idle cli prompts,
+// CSRF-protected Dashboard POST /api/launch, and wave-completion notifications.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { runSwarmCtl } from "../src/swarmctl.js";
+import { buildManagerPrompt, buildWorkerLaunchPrompt } from "../src/launcher.js";
+import { createDashboardServer, evaluateWaveNotification, sortBoardsAsc } from "../src/dashboard.js";
+import { sanitizeSwarmName } from "../src/store.js";
+import { swarmNamePrefix } from "../src/launch_cli.js";
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "swarmctl-test-"));
+const prevHome = process.env.SWARM_MCP_HOME;
+process.env.SWARM_MCP_HOME = path.join(tmp, ".swarm-mcp");
+process.env.SWARM_NO_DASHBOARD = "1";
+process.env.SWARM_NO_NOTIFY = "1";
+
+async function ctl(args, stdinText = null) {
+  let out = "";
+  let err = "";
+  const code = await runSwarmCtl(args, {
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: (s) => { err += s; } },
+    stdinText,
+  });
+  return { code, out, err };
+}
+
+try {
+  const proj = path.join(tmp, "repo");
+  fs.mkdirSync(proj, { recursive: true });
+  const base = ["--project", proj, "--swarm", "wave-demo"];
+
+  // 1. Manager joins, sets note, batch-creates Wave 1 (#1, #2) + Wave 2 (#3 depends on $1,$2)
+  {
+    const j = await ctl(["join", ...base, "--agent", "manager", "--role", "manager", "--goal", "Zero-MCP Swarm"]);
+    assert.equal(j.code, 0);
+    assert.match(j.out, /\[SWARM_JOINED\]/);
+
+    const ns = await ctl(["note-set", ...base, "--agent", "manager", "--key", "contract", "--value", "Use gbatch only"]);
+    assert.equal(ns.code, 0);
+
+    const tasksJson = JSON.stringify([
+      { title: "Wave1 A", description: "Edit a.ts", priority: "high" },
+      { title: "Wave1 B", description: "Edit b.ts", priority: "normal" },
+      { title: "Wave2 Verify", description: "Run tests", depends_on: ["$1", "$2"] },
+    ]);
+    const cr = await ctl(["create", ...base, "--agent", "manager"], tasksJson);
+    assert.equal(cr.code, 0);
+    assert.match(cr.out, /runnable_now=2/);
+    assert.match(cr.out, /STOP THIS TURN NOW/);
+  }
+
+  // 2. Worker 1 & Worker 2 claim Wave 1 tasks; Worker 3 gets [SWARM_IDLE] immediately (0 polling)
+  {
+    const c1 = await ctl(["claim", ...base, "--agent", "w1"]);
+    assert.equal(c1.code, 0);
+    assert.match(c1.out, /TASK #1 .*Wave1 A/);
+    assert.match(c1.out, /Use gbatch only/);
+
+    const c2 = await ctl(["claim", ...base, "--agent", "w2"]);
+    assert.equal(c2.code, 0);
+    assert.match(c2.out, /TASK #2 .*Wave1 B/);
+
+    const c3 = await ctl(["claim", ...base, "--agent", "w3"]);
+    assert.equal(c3.code, 0);
+    assert.match(c3.out, /\[SWARM_IDLE\]/);
+    assert.match(c3.out, /STOP THIS TURN IMMEDIATELY/);
+  }
+
+  // 3. File lock conflict enforcement + auto-unlock on done + Wave 2 unlock
+  {
+    const l1 = await ctl(["lock", ...base, "--agent", "w1", "--task", "1", "src/a.ts"]);
+    assert.equal(l1.code, 0);
+    const l2 = await ctl(["lock", ...base, "--agent", "w2", "--task", "2", "src/a.ts"]);
+    assert.equal(l2.code, 1);
+    assert.match(l2.out, /SWARM_LOCK_CONFLICT/);
+
+    const d1 = await ctl(["done", ...base, "--agent", "w1", "--task", "1", "--summary", "a.ts done"]);
+    assert.equal(d1.code, 0);
+    assert.match(d1.out, /unlocked=1/);
+    assert.match(d1.out, /NEXT_RUNNABLE=0/);
+
+    const d2 = await ctl(["done", ...base, "--agent", "w2", "--task", "2", "--summary", "b.ts done"]);
+    assert.equal(d2.code, 0);
+    // Task #3 is now unlocked!
+    assert.match(d2.out, /NEXT_RUNNABLE=1/);
+  }
+
+  // 4. Zero-MCP cli launch prompts contain swarmctl + gbatch + Stop-on-Idle and NO MCP polling
+  {
+    const wp = buildWorkerLaunchPrompt({ name: "w1", role: "worker", project: proj, swarm: "wave-demo", mode: "cli" });
+    assert.match(wp, /swarmctl claim/);
+    assert.match(wp, /\[SWARM_IDLE\]/);
+    assert.match(wp, /gbatch/);
+    assert.doesNotMatch(wp, /swarm_join\(/);
+    assert.doesNotMatch(wp, /swarm_inbox/);
+
+    const mp = buildManagerPrompt({ project: proj, swarm: "wave-demo", goal: "Refactor" });
+    assert.match(mp, /swarmctl create/);
+    assert.match(mp, /IMMEDIATELY STOP THIS TURN/);
+  }
+
+  // 5. Pure wave-notification transition checks
+  {
+    const s0 = { total: 3, done: 0, inProgress: 2, review: 0, blocked: 0, runnable: 0, waitingDeps: 1 };
+    const s1 = { total: 3, done: 2, inProgress: 0, review: 0, blocked: 0, runnable: 1, waitingDeps: 0 };
+    const s2 = { total: 3, done: 3, inProgress: 0, review: 0, blocked: 0, runnable: 0, waitingDeps: 0 };
+    const sBlk = { total: 3, done: 0, inProgress: 1, review: 0, blocked: 1, runnable: 0, waitingDeps: 1 };
+
+    assert.equal(evaluateWaveNotification("demo", null, s0), null); // no startup spam
+    assert.match(evaluateWaveNotification("demo", s0, s1).key, /^wave_ready:/);
+    assert.match(evaluateWaveNotification("demo", s1, s2).key, /^all_done:/);
+    assert.match(evaluateWaveNotification("demo", s0, sBlk).key, /^blocked:/);
+  }
+
+  // 6. Dashboard HTTP server: CSRF protection, Host/Origin check, auto-count wave launch
+  {
+    let capturedLaunch = null;
+    const { server, csrfToken } = await createDashboardServer({
+      enableWatcher: false,
+      launchFn: async (opts) => {
+        capturedLaunch = opts;
+        return {
+          ok: true,
+          code: "OK",
+          message: "Mock launched",
+          results: opts.workers.map((w) => ({ name: w.name, pasted: true, submitted: true, status: "launched" })),
+          prompts: opts.workers.map((w) => ({ name: w.name, prompt: "mock" })),
+        };
+      },
+      probeFn: async () => ({ ok: true, accessibilityTrusted: true, geminiRunning: true }),
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // HTML injects CSRF token and Dispatch Bar (without redundant copyMgrBtn)
+      const html = await (await fetch(`${baseUrl}/`)).text();
+      assert.ok(html.includes(csrfToken), "CSRF token should be embedded in HTML");
+      assert.match(html, /启动本波/);
+      assert.doesNotMatch(html, /copyMgrBtn/);
+
+      // GET /api returns wave.runnable=1 (#3 is unlocked!) and managerPrompt
+      const api = await (await fetch(`${baseUrl}/api?swarm=wave-demo&project=${encodeURIComponent(proj)}`)).json();
+      assert.equal(api.wave.runnable, 1);
+      assert.match(api.managerPrompt, /swarmctl create/);
+
+      // POST /api/launch WITHOUT CSRF token -> 403
+      const noTok = await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj }),
+      });
+      assert.equal(noTok.status, 403);
+
+      // POST /api/launch WITH evil Origin -> 403
+      const badOrig = await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken, origin: "https://evil.example" },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj }),
+      });
+      assert.equal(badOrig.status, 403);
+
+      // POST /api/launch WITH invalid count 9 -> 400
+      const badCnt = await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, count: 9 }),
+      });
+      assert.equal(badCnt.status, 400);
+
+      // POST /api/launch VALID auto count -> 200, launches 1 worker in cli mode
+      const okRes = await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, count: "auto", role: "worker" }),
+      });
+      assert.equal(okRes.status, 200);
+      const okBody = await okRes.json();
+      assert.equal(okBody.ok, true);
+      assert.equal(okBody.mode, "cli");
+      assert.equal(capturedLaunch.workers.length, 1);
+      assert.equal(capturedLaunch.mode, "cli");
+
+      // 7. Native Chinese board name end-to-end (never stripped back to "default")
+      assert.equal(sanitizeSwarmName("支付模块重构"), "支付模块重构");
+      assert.equal(sanitizeSwarmName("../用户 认证/优化"), "用户-认证-优化");
+      assert.equal(swarmNamePrefix("支付模块重构", "worker"), "支付模块重构-w");
+      const defMgrPrompt = buildManagerPrompt({ project: proj, swarm: "default" });
+      assert.match(defMgrPrompt, /NEVER use "--swarm default"/);
+      assert.match(defMgrPrompt, /<本次任务中文名>/);
+
+      const cnBase = ["--project", proj, "--swarm", "支付模块重构"];
+      const cnJoin = await ctl(["join", ...cnBase, "--agent", "manager", "--role", "manager", "--goal", "重构支付主链路"]);
+      assert.equal(cnJoin.code, 0);
+      assert.match(cnJoin.out, /swarm=支付模块重构/);
+      assert.ok(fs.existsSync(path.join(proj, ".swarm", "支付模块重构.json")));
+      const cnCreate = await ctl(["create", ...cnBase, "--agent", "manager", "--title", "拆分子模块"]);
+      assert.equal(cnCreate.code, 0);
+
+      const cnApi = await (await fetch(`${baseUrl}/api?swarm=${encodeURIComponent("支付模块重构")}&project=${encodeURIComponent(proj)}`)).json();
+      assert.equal(cnApi.swarm, "支付模块重构");
+      assert.equal(cnApi.wave.runnable, 1);
+      assert.match(cnApi.managerPrompt, /--swarm "支付模块重构"/);
+
+      const cnLaunch = await (await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "支付模块重构", project: proj, count: "auto", role: "worker" }),
+      })).json();
+      assert.equal(cnLaunch.ok, true);
+      assert.deepEqual(cnLaunch.launchedNames, ["支付模块重构-w1"]);
+
+      // 8. Live-scan discovers boards created inside Seatbelt sandbox (not in projects.json) and filters internal metadata files
+      fs.writeFileSync(
+        path.join(proj, ".swarm", "沙箱新建看板.json"),
+        JSON.stringify({ swarm: "沙箱新建看板", project: proj, createdAt: new Date().toISOString(), seq: { task: 0, message: 0, event: 0 }, agents: {}, tasks: [], messages: [], events: [], notes: {}, locks: {} }),
+      );
+      const boardsList = await (await fetch(`${baseUrl}/api/boards`)).json();
+      assert.ok(boardsList.some((b) => b.swarm === "沙箱新建看板"), "Live-scan must discover sandbox-created board");
+      assert.ok(!boardsList.some((b) => b.swarm === "projects"), "Internal projects.json must never appear as a global board");
+
+      // 9. Cross-board active file lock guard (fail-closed on live conflict, --allow-shared opt-in, ignore done/finished/stale)
+      const boardABase = ["--project", proj, "--swarm", "看板A"];
+      const boardBBase = ["--project", proj, "--swarm", "看板B"];
+      await ctl(["join", ...boardABase, "--agent", "manager", "--role", "manager", "--goal", "A"]);
+      await ctl(["create", ...boardABase, "--agent", "manager", "--title", "Edit shared test"]);
+      await ctl(["claim", ...boardABase, "--agent", "a-w1"]);
+      const lockA = await ctl(["lock", ...boardABase, "--agent", "a-w1", "--task", "1", "src/shared.test.tsx"]);
+      assert.equal(lockA.code, 0);
+
+      await ctl(["join", ...boardBBase, "--agent", "manager", "--role", "manager", "--goal", "B"]);
+      await ctl(["create", ...boardBBase, "--agent", "manager", "--title", "Also edit shared test"]);
+      await ctl(["claim", ...boardBBase, "--agent", "b-w1"]);
+
+      // Active conflict on another unfinished board -> REFUSED (atomic: clean.ts not half-locked!)
+      const lockBBlocked = await ctl(["lock", ...boardBBase, "--agent", "b-w1", "--task", "1", "src/clean.ts", "src/shared.test.tsx"]);
+      assert.equal(lockBBlocked.code, 1, "active cross-board lock must be blocked by default");
+      assert.match(lockBBlocked.out, /Cross-board active lock conflict/);
+      assert.match(lockBBlocked.out, /看板a\/a-w1#1/i);
+      const boardBJson1 = JSON.parse(fs.readFileSync(path.join(proj, ".swarm", "看板b.json"), "utf8"));
+      assert.equal(Object.keys(boardBJson1.locks || {}).length, 0, "failed lock must not partially lock other files");
+
+      // Explicit --allow-shared opt-in succeeds and records sharedWith
+      const lockBShared = await ctl(["lock", ...boardBBase, "--agent", "b-w1", "--task", "1", "--allow-shared", "src/shared.test.tsx"]);
+      assert.equal(lockBShared.code, 0);
+      assert.match(lockBShared.out, /shared-override with 看板a\/a-w1/i);
+      const boardBJson2 = JSON.parse(fs.readFileSync(path.join(proj, ".swarm", "看板b.json"), "utf8"));
+      assert.deepEqual(boardBJson2.locks["src/shared.test.tsx"].sharedWith, ["看板a/a-w1#1"]);
+      await ctl(["unlock", ...boardBBase, "--agent", "b-w1"]);
+
+      // Stale zombie lock (>90m old) on another board -> MUST NOT deadlock live board
+      const zombiePath = path.join(proj, ".swarm", "僵尸看板.json");
+      const oldIso = new Date(Date.now() - 120 * 60_000).toISOString();
+      fs.writeFileSync(
+        zombiePath,
+        JSON.stringify({
+          swarm: "僵尸看板",
+          project: proj,
+          createdAt: oldIso,
+          seq: { task: 1, message: 0, event: 0 },
+          agents: { "z-w1": { name: "z-w1", role: "worker", lastSeen: oldIso } },
+          tasks: [{ id: 1, title: "Old", status: "in_progress", assignee: "z-w1", updatedAt: oldIso, dependsOn: [] }],
+          messages: [],
+          events: [],
+          notes: {},
+          locks: { "src/zombie-only.ts": { by: "z-w1", taskId: 1, at: oldIso } },
+        }),
+      );
+      const lockZombieOk = await ctl(["lock", ...boardBBase, "--agent", "b-w1", "--task", "1", "src/zombie-only.ts"]);
+      assert.equal(lockZombieOk.code, 0, "stale >90m zombie lock must not block active boards");
+
+      // Once Board A finishes its task -> Board B can lock cleanly without --allow-shared
+      await ctl(["done", ...boardABase, "--agent", "a-w1", "--task", "1", "--summary", "done"]);
+      const lockBAfterDone = await ctl(["lock", ...boardBBase, "--agent", "b-w1", "--task", "1", "src/shared.test.tsx"]);
+      assert.equal(lockBAfterDone.code, 0);
+
+      // 10. Dashboard boards ascending sort order (0% active -> 0% idle -> 25% -> 92% -> 100% -> 100% ✓ -> empty global)
+      const sorted = sortBoardsAsc([
+        { baseLabel: "default (global)", total: 0, percent: 0, finished: false, activeRunning: 0, inProgress: 0, done: 0 },
+        { baseLabel: "done-fin", total: 10, percent: 100, finished: true, activeRunning: 0, inProgress: 0, done: 10 },
+        { baseLabel: "mid-92", total: 13, percent: 92, finished: false, activeRunning: 0, inProgress: 0, done: 12 },
+        { baseLabel: "zero-idle", total: 5, percent: 0, finished: false, activeRunning: 0, inProgress: 0, done: 0 },
+        { baseLabel: "done-unfin", total: 9, percent: 100, finished: false, activeRunning: 0, inProgress: 0, done: 9 },
+        { baseLabel: "mid-25", total: 4, percent: 25, finished: false, activeRunning: 2, inProgress: 2, done: 1 },
+        { baseLabel: "zero-run", total: 6, percent: 0, finished: false, activeRunning: 4, inProgress: 4, done: 0 },
+      ]);
+      assert.deepEqual(
+        sorted.map((x) => x.baseLabel),
+        ["zero-run", "zero-idle", "mid-25", "mid-92", "done-unfin", "done-fin", "default (global)"],
+      );
+
+      // 11. Multi-project switcher UI, workspace auto-discovery (Seatbelt sandbox), /api/projects/add & broken-URL guard
+      assert.match(html, /id="projectSel"/, "HTML must include Project switcher dropdown");
+      assert.match(html, /id="addProjectBtn"/, "HTML must include + 项目 button");
+
+      // Broken Markdown URL pasted into ?project= must return 400 and NEVER create a bogus directory
+      const badProjPath = path.join(tmp, "fake](http://127.0.0.1:56432/?swarm=x");
+      const badApi = await fetch(`${baseUrl}/api?swarm=x&project=${encodeURIComponent(badProjPath)}`);
+      assert.equal(badApi.status, 400, "malformed nonexistent ?project= must fail with 400");
+      assert.equal(fs.existsSync(badProjPath), false, "malformed ?project= must NEVER create directory on disk");
+
+      // Auto-discover a brand-new sibling project under SWARM_SCAN_ROOTS without it ever being in projects.json
+      const wsParent = path.join(tmp, "ws-parent");
+      const otherProj = path.join(wsParent, "新项目B");
+      fs.mkdirSync(path.join(otherProj, ".swarm"), { recursive: true });
+      fs.writeFileSync(
+        path.join(otherProj, ".swarm", "新项目看板.json"),
+        JSON.stringify({ swarm: "新项目看板", project: otherProj, createdAt: new Date().toISOString(), seq: { task: 1, message: 0, event: 0 }, agents: {}, tasks: [{ id: 1, title: "Init", status: "todo", dependsOn: [] }], messages: [], events: [], notes: {}, locks: {} }),
+      );
+      const prevScan = process.env.SWARM_SCAN_ROOTS;
+      process.env.SWARM_SCAN_ROOTS = wsParent;
+      try {
+        const discBoards = await (await fetch(`${baseUrl}/api/boards`)).json();
+        assert.ok(discBoards.some((b) => b.swarm === "新项目看板"), "SWARM_SCAN_ROOTS must auto-discover sandboxed sibling project board");
+      } finally {
+        if (prevScan === undefined) delete process.env.SWARM_SCAN_ROOTS;
+        else process.env.SWARM_SCAN_ROOTS = prevScan;
+      }
+
+      // POST /api/projects/add registers custom project directory with CSRF protection
+      const customProj = path.join(tmp, "custom-proj-c");
+      fs.mkdirSync(path.join(customProj, ".swarm"), { recursive: true });
+      fs.writeFileSync(
+        path.join(customProj, ".swarm", "定制看板.json"),
+        JSON.stringify({ swarm: "定制看板", project: customProj, createdAt: new Date().toISOString(), seq: { task: 0, message: 0, event: 0 }, agents: {}, tasks: [], messages: [], events: [], notes: {}, locks: {} }),
+      );
+      const addNoCsrf = await fetch(`${baseUrl}/api/projects/add`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: customProj }),
+      });
+      assert.equal(addNoCsrf.status, 403);
+      const addOk = await fetch(`${baseUrl}/api/projects/add`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ path: customProj }),
+      });
+      assert.equal(addOk.status, 200);
+      const addBody = await addOk.json();
+      assert.equal(addBody.ok, true);
+      assert.ok(addBody.projectBoards.some((b) => b.swarm === "定制看板"));
+    } finally {
+      server.close();
+    }
+  }
+
+  console.log("swarmctl & dashboard launch tests passed");
+} finally {
+  if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;
+  else process.env.SWARM_MCP_HOME = prevHome;
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
