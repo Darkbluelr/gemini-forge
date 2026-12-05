@@ -647,22 +647,30 @@ export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
   const banner = String(chatSnap?.error_banner || "");
   const combined = `${reply}\n${banner}`.toLowerCase();
 
+  const explicitContinueOrStepCap =
+    /(?:请\s*回复|回复)\s*[「"『'【]?\s*继续|步数上限|步数触顶|触及\s*120\s*步|120\s*步上限/i.test(combined);
+  const asksHumanDecision =
+    combined.includes("人工决策") ||
+    combined.includes("请确认") ||
+    combined.includes("方案 a") ||
+    combined.includes("方案 b") ||
+    combined.includes("实质冲突") ||
+    combined.includes("无法安全合并");
+
   if (
-    combined.includes("remote_tool_device_unreachable") ||
-    combined.includes("client stream disconnected") ||
-    combined.includes("connection reset") ||
-    combined.includes("stream closed") ||
-    combined.includes("步数上限") ||
-    combined.includes("步数触顶") ||
-    combined.includes("请回复「继续」") ||
-    combined.includes("回复「继续」") ||
-    combined.includes("回复继续") ||
-    combined.includes("max steps") ||
-    combined.includes("step limit") ||
-    combined.includes("网络错误") ||
-    combined.includes("网络连接已中断") ||
-    combined.includes("something went wrong") ||
-    (banner && !reply.trim())
+    !asksHumanDecision && (
+      combined.includes("remote_tool_device_unreachable") ||
+      combined.includes("client stream disconnected") ||
+      combined.includes("connection reset") ||
+      combined.includes("stream closed") ||
+      explicitContinueOrStepCap ||
+      combined.includes("max steps") ||
+      combined.includes("step limit") ||
+      combined.includes("网络错误") ||
+      combined.includes("网络连接已中断") ||
+      combined.includes("something went wrong") ||
+      (banner && !reply.trim())
+    )
   ) {
     if ((caseFile?.resumeCount || 0) >= 2) {
       return {
@@ -1586,6 +1594,16 @@ export class SwarmSupervisor {
     );
     const gitShort = readGitBrief(state.project, "status");
 
+    const composerReady = Boolean(
+      !chatSnap?.is_streaming &&
+      (chatSnap?.has_composer ?? true) &&
+      (chatSnap?.composer_draft_empty ?? true),
+    );
+    const sanitizedChronicle = (caseFile?.chronicle || []).slice(-5).map((item) => ({
+      ...item,
+      note: String(item?.note || "").replace(/\bis_ready=/g, "unread_dot="),
+    }));
+
     const briefPayload = {
       board: state.swarm,
       goal: String(state.goal || "").slice(0, 180),
@@ -1594,13 +1612,17 @@ export class SwarmSupervisor {
         resume_count: caseFile?.resumeCount || 0,
         handover_count: caseFile?.handoverCount || 0,
         nudge_count: caseFile?.nudgeCount || 0,
-        chronicle: (caseFile?.chronicle || []).slice(-5),
+        chronicle: sanitizedChronicle,
       },
       other_agent_locks: lockInfo.sameBoard,
       cross_board_project_locks: lockInfo.crossBoard,
       cross_board_lock_conflicts: lockInfo.conflicts.slice(0, 5),
       git_status_head: gitShort,
       chat_snapshot: {
+        is_streaming: Boolean(chatSnap?.is_streaming),
+        has_composer: Boolean(chatSnap?.has_composer ?? true),
+        composer_draft_empty: Boolean(chatSnap?.composer_draft_empty ?? true),
+        composer_ready: composerReady,
         error_banner: chatSnap.error_banner || "",
         last_assistant_reply: String(chatSnap.last_assistant_reply || "").slice(-1100),
       },
@@ -1608,10 +1630,11 @@ export class SwarmSupervisor {
 
     const sys = [
       "你是 Swarm Supervisor，负责监控并自动恢复 Gemini Desktop App 中因断流、超步或卡顿而中断的 Worker 任务。",
+      "重要判定规则：只要 chat_snapshot.composer_ready=true 且 is_streaming=false，就说明该会话已完全空闲且输入框可立即接收回复！unread_dot=false 仅代表侧边栏未读蓝点已被查看，绝不代表会话不可接收回复，禁止据此返回 defer_wait！",
       "你只能输出一个严格 JSON 对象，不要附加任何解释或 Markdown。action 必须是以下 5 选 1：",
-      '1) {"action":"reply_current","reply":"简短中文续跑指令(<=120字，严禁任何破坏性shell命令)","reason":"原因"} — 适合明确断流/步数上限/工具超时且原窗口健康。',
+      '1) {"action":"reply_current","reply":"简短中文续跑指令(<=120字，严禁任何破坏性shell命令)","reason":"原因"} — 适合明确断流/步数上限/工具超时/Worker明确要求回复继续且原窗口健康。',
       '2) {"action":"handover_new_window","handoff_brief":"给新窗口的<=260字中文交接摘要","reason":"原因"} — 适合原窗口已连续多次断流、上下文污染或卡死，需要干净新窗接力。',
-      '3) {"action":"defer_wait","reason":"原因"} — 适合暂不需要干预、再观察一轮。',
+      '3) {"action":"defer_wait","reason":"原因"} — 仅适合输入框未就绪/仍有草稿/明显还在等待外部前置依赖时暂缓一轮。',
       '4) {"action":"mark_done_and_clear","reason":"原因"} — 适合确认该窗口已答完/提交完成/空闲。',
       '5) {"action":"escalate_human","card_title":"<=40字标题","card_summary":"<=180字事实摘要","recommendation":"1句建议","reason":"原因"} — 适合存在真实代码冲突、架构分歧、外部凭证缺失或把握不足时（宁可保守上报，绝不盲发指令）。',
     ].join("\n");
@@ -1625,6 +1648,19 @@ export class SwarmSupervisor {
       { baseMaxTokens: 420, fetchFn: this.fetchFn },
     );
     const parsed = parseSupervisorPrescription(raw);
+    // Guardrail: if deterministic rules confirmed an explicit step-cap/disconnect continue with an idle ready composer
+    // and zero lock conflicts, never let an overly cautious LLM defer_wait stall recovery indefinitely.
+    if (
+      parsed?.action === "defer_wait" &&
+      fallback?.action === "reply_current" &&
+      composerReady &&
+      lockInfo.conflicts.length === 0
+    ) {
+      return {
+        ...fallback,
+        reason: `${fallback.reason}（已覆盖保守 defer_wait）`,
+      };
+    }
     return parsed || fallback;
   }
 
@@ -2109,15 +2145,26 @@ export class SwarmSupervisor {
           }
           if (insp.is_streaming) {
             this.stoppedFirstSeen.delete(trackKey);
+            this.store.clearCardsFor({ project: proj, swarm: sw, taskId: task.id });
             continue;
           }
 
+          // Successful inspection supersedes any previous inspect_failed timeout escalation card for this task
+          const existingCards = this.store.readCards();
+          const prunedInspect = existingCards.filter(
+            (c) => !(String(c.dedupKey || "").startsWith("inspect_failed:") && boardKey(c.project, c.swarm) === boardKey(proj, sw) && c.taskId === task.id),
+          );
+          if (prunedInspect.length !== existingCards.length) {
+            this.store.writeCards(prunedInspect);
+          }
+
+          const composerReadyNow = Boolean((insp.has_composer ?? true) && (insp.composer_draft_empty ?? true));
           const updatedCase = this.store.appendTaskEvent(
             proj,
             sw,
             task,
             "inspected",
-            `is_ready=${entry.is_ready}, banner=${insp.error_banner || "none"}`,
+            `composer_ready=${composerReadyNow}, streaming=false, unread_dot=${Boolean(entry.is_ready)}, banner=${insp.error_banner || "none"}`,
             {
               inspectFailCount: 0,
               lastChatSummary: String(insp.last_assistant_reply || "").slice(-600),

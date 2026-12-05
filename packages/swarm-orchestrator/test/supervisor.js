@@ -97,11 +97,18 @@ try {
 
     const stepCapRule = deterministicTaskFallback({
       task: { id: 2, title: "Wave2" },
-      chatSnap: { last_assistant_reply: "步数触顶前已触发校验。请回复「继续」，我将直接接续完成。" },
+      chatSnap: { last_assistant_reply: "步数触顶前已触发校验。请回复 「继续」，我将直接接续完成。" },
       caseFile: { resumeCount: 0 },
     });
     assert.equal(stepCapRule.action, "reply_current");
     assert.match(stepCapRule.reply, /继续/);
+
+    const humanDecisionPriority = deterministicTaskFallback({
+      task: { id: 2, title: "Wave2" },
+      chatSnap: { last_assistant_reply: "请确认方案 A 还是方案 B，确认后请回复「继续」。" },
+      caseFile: { resumeCount: 0 },
+    });
+    assert.equal(humanDecisionPriority.action, "escalate_human", "explicit human decision prompt must never be auto-resumed");
   }
 
   // 3. Natural Chinese Manager Closeout Prompt (zero English prompt-injection triggers)
@@ -883,6 +890,33 @@ try {
         assert.equal(inspectCount, 0, "must NOT inspect dead old window when live session carries exact agent signature");
         assert.equal(gStore.readBoardOps(regProj, "防假失联验证").conversationIdByAgent["防假失联验证-w3"], "c_live_real");
         assert.equal(gStore.readCards().some((c) => c.swarm === "防假失联验证"), false, "stale inspect_failed card must auto-prune once live worker matched");
+
+        // 5) LLM defer_wait guardrail + legacy is_ready= sanitization when composer_ready=true & explicit continue prompt
+        let capturedLlmBody = null;
+        const guardSup = new SwarmSupervisor({
+          homeDir: regHome,
+          axConfigPath: path.join(regHome, "no-ax.json"),
+          supervisorConfigPath: path.join(regHome, "guard-supervisor.json"),
+          ignoreTempProjects: false,
+          fetchFn: async (_url, init) => {
+            capturedLlmBody = JSON.parse(init.body);
+            return {
+              ok: true,
+              json: async () => ({ choices: [{ message: { content: JSON.stringify({ action: "defer_wait", reason: "再观察一轮" }) } }] }),
+            };
+          },
+        });
+        guardSup.config.llm = { enabled: true, configured: true, baseUrl: "https://relay.example.com/v1", apiKey: "k", model: "gpt-4o-mini", timeoutSec: 10 };
+        const dec = await guardSup.decideInterruptedTask({
+          state: { swarm: "防假失联验证", project: regProj, goal: "test", locks: {} },
+          task: { id: 2, title: "Wave2", assignee: "防假失联验证-w2", progress: 50 },
+          chatSnap: { is_streaming: false, has_composer: true, composer_draft_empty: true, error_banner: "", last_assistant_reply: "会话已触及120步上限，请回复 「继续」接续完成。" },
+          caseFile: { resumeCount: 0, chronicle: [{ at: new Date().toISOString(), kind: "inspected", note: "is_ready=false, banner=none" }] },
+        });
+        const sentUserPayload = JSON.parse(capturedLlmBody.messages[1].content);
+        assert.equal(sentUserPayload.chat_snapshot.composer_ready, true);
+        assert.equal(sentUserPayload.case_history.chronicle[0].note, "unread_dot=false, banner=none");
+        assert.equal(dec.action, "reply_current", "overly cautious LLM defer_wait must be overridden for explicit step-cap continue with ready composer");
       }
 
       // Prompt enforcement: CLI worker & closeout prompts forbid view_file and direct image checks to gbatch image
