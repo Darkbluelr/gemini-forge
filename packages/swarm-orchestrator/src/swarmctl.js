@@ -242,7 +242,7 @@ Commands:
   note-get  [--key <k>]
   msg       --agent <name> --to <agent|*> --text "..." [--needs-reply] [--reply-to <id>]
   inbox     --agent <name>
-  finish    --agent <name> [--summary "..."]`;
+  finish    --agent <name> [--summary "..."] [--force]  (Manager only; refuses open tasks unless --force)`;
 
 export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: process.stdout, stderr: process.stderr, stdinText: null }) {
   const { cmd, rest, flags } = parseArgs(argv);
@@ -639,7 +639,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const nextHint =
       res.nextRunnable > 0
         ? `NEXT_RUNNABLE=${res.nextRunnable} (you may call 'swarmctl claim --agent ${agent}' for the next task)`
-        : `NEXT_RUNNABLE=0 -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll.`;
+        : `NEXT_RUNNABLE=0 -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll or call \`swarmctl finish\` (manager only).`;
     emit(
       res,
       `[SWARM_${res.status.toUpperCase()}] #${res.id} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}\n${nextHint}`,
@@ -730,13 +730,86 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
 
   if (cmd === "finish") {
     const summary = String(flags.summary || "").trim();
+    const force = Boolean(flags.force);
+    const caller = agent || "manager";
     const res = await store.update((state) => {
-      ensureAgent(state, agent || "manager", "manager");
+      const existing = state.agents[caller];
+      const existingRole = String(existing?.role || "").trim().toLowerCase();
+      const looksLikeNonManagerName = /(?:^|[-_])(?:w\d+|worker(?:[-_]?\d+)?|reviewer(?:[-_]?\d+)?)$/i.test(caller);
+      const isAssignedNonManager =
+        !existingRole &&
+        !/manager|boss|lead|coord|closeout/i.test(caller) &&
+        (state.tasks || []).some((t) => t.assignee === caller);
+      if ((existingRole && existingRole !== "manager") || (!existingRole && (looksLikeNonManagerName || isAssignedNonManager))) {
+        return {
+          ok: false,
+          reason: "non_manager_forbidden",
+          caller,
+          role: existingRole || (/(?:^|[-_])reviewer(?:[-_]?\d+)?$/i.test(caller) ? "reviewer" : "worker"),
+          openTasks: [],
+        };
+      }
+
+      const openTasks = (state.tasks || []).filter(
+        (t) => !["done", "cancelled"].includes(String(t.status || "").toLowerCase()),
+      );
+      if (openTasks.length > 0 && !force) {
+        return {
+          ok: false,
+          reason: "open_tasks_remaining",
+          caller,
+          role: existingRole || "manager",
+          openTasks: openTasks.map((t) => ({
+            id: t.id,
+            status: t.status,
+            assignee: t.assignee || null,
+            title: t.title,
+          })),
+        };
+      }
+
+      ensureAgent(state, caller, "manager");
       state.finishedAt = now();
-      state.agents[agent || "manager"].status = "offline";
-      pushEvent(state, agent || "manager", "finish", `${agent || "manager"} finished swarm${summary ? `: ${summary}` : ""}`);
-      return { finishedAt: state.finishedAt, totals: snapshot(state).totals };
+      state.agents[caller].status = "offline";
+      pushEvent(
+        state,
+        caller,
+        "finish",
+        `${caller} finished swarm${force && openTasks.length ? ` (--force with ${openTasks.length} open)` : ""}${summary ? `: ${summary}` : ""}`,
+      );
+      return {
+        ok: true,
+        finishedAt: state.finishedAt,
+        forced: force && openTasks.length > 0,
+        openCount: openTasks.length,
+        totals: snapshot(state).totals,
+      };
     });
+    if (!res.ok) {
+      if (res.reason === "non_manager_forbidden") {
+        emit(
+          res,
+          [
+            `[SWARM_FINISH_REFUSED] Only a manager may call \`swarmctl finish\` (caller="${res.caller}", role="${res.role}").`,
+            `Workers must complete individual tasks with: \`swarmctl done --agent ${res.caller} --task <id> --summary "..."\``,
+            `Board state was NOT modified.`,
+          ].join("\n"),
+        );
+      } else {
+        const list = res.openTasks
+          .map((t) => `  - #${t.id} [${t.status}] (${t.assignee || "unassigned"}): ${t.title}`)
+          .join("\n");
+        emit(
+          res,
+          [
+            `[SWARM_FINISH_REFUSED] Cannot finish swarm while ${res.openTasks.length} task(s) are still open:`,
+            list,
+            `Wait for remaining tasks to reach done/cancelled, or re-run as manager with \`--force\` to close early.`,
+          ].join("\n"),
+        );
+      }
+      return 1;
+    }
     emit(res, `[SWARM_FINISHED] ${res.totals.done}/${res.totals.tasks} done at ${res.finishedAt}`);
     return 0;
   }

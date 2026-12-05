@@ -349,6 +349,65 @@ try {
     }
   }
 
+  // 12. Fail-closed `swarmctl finish` guard: block workers/reviewers (even with --force) and open tasks unless manager passes --force
+  {
+    const finBase = ["--project", proj, "--swarm", "结项门禁测试"];
+    await ctl(["join", ...finBase, "--agent", "manager", "--role", "manager", "--goal", "Verify finish guard"]);
+    await ctl(["create", ...finBase, "--agent", "manager", "--title", "Task A"]);
+    await ctl(["create", ...finBase, "--agent", "manager", "--title", "Task B", "--depends", "1"]);
+    await ctl(["claim", ...finBase, "--agent", "guard-w1"]);
+    await ctl(["join", ...finBase, "--agent", "rev-1", "--role", "reviewer"]);
+
+    const finPath = path.join(proj, ".swarm", "结项门禁测试.json");
+    const readFin = () => JSON.parse(fs.readFileSync(finPath, "utf8"));
+
+    // 12a. Registered worker refused (normal & --force)
+    const wRefused = await ctl(["finish", ...finBase, "--agent", "guard-w1", "--summary", "accident"]);
+    assert.equal(wRefused.code, 1, "worker must be refused from calling swarmctl finish");
+    assert.match(wRefused.out, /SWARM_FINISH_REFUSED/);
+    assert.equal(readFin().finishedAt, undefined, "refused worker finish must not set finishedAt");
+
+    const wForceRefused = await ctl(["finish", ...finBase, "--agent", "guard-w1", "--force", "--summary", "force-accident"]);
+    assert.equal(wForceRefused.code, 1, "worker must NOT bypass finish role guard even with --force");
+    assert.equal(readFin().finishedAt, undefined);
+
+    // 12b. Unregistered worker-named caller refused
+    const unregW = await ctl(["finish", ...finBase, "--agent", "guard-w9", "--summary", "unregistered worker"]);
+    assert.equal(unregW.code, 1, "unregistered -wN agent name must be refused");
+    assert.equal(readFin().finishedAt, undefined);
+
+    // 12c. Registered reviewer refused
+    const revRefused = await ctl(["finish", ...finBase, "--agent", "rev-1", "--summary", "reviewer"]);
+    assert.equal(revRefused.code, 1, "reviewer must be refused from calling swarmctl finish");
+    assert.equal(readFin().finishedAt, undefined);
+
+    // 12d. Manager refused while open tasks remain (without --force)
+    const mgrOpenRefused = await ctl(["finish", ...finBase, "--agent", "manager", "--summary", "too early"]);
+    assert.equal(mgrOpenRefused.code, 1, "manager must be refused when open tasks remain without --force");
+    assert.match(mgrOpenRefused.out, /SWARM_FINISH_REFUSED/);
+    assert.match(mgrOpenRefused.out, /#1 \[in_progress\]/);
+    assert.match(mgrOpenRefused.out, /#2 \[todo\]/);
+    assert.equal(readFin().finishedAt, undefined);
+
+    // 12e. Complete #1 and cancel #2 -> manager finish succeeds cleanly
+    await ctl(["done", ...finBase, "--agent", "guard-w1", "--task", "1", "--summary", "done #1"]);
+    await ctl(["done", ...finBase, "--agent", "manager", "--task", "2", "--status", "cancelled", "--summary", "not needed"]);
+    const mgrOk = await ctl(["finish", ...finBase, "--agent", "manager", "--summary", "all done"]);
+    assert.equal(mgrOk.code, 0, "manager finish must succeed once all tasks are done/cancelled");
+    assert.match(mgrOk.out, /SWARM_FINISHED/);
+    assert.ok(readFin().finishedAt, "manager finish must set finishedAt");
+
+    // 12f. Manager explicit --force closes a board with open tasks
+    const forceBase = ["--project", proj, "--swarm", "强制结项测试"];
+    await ctl(["join", ...forceBase, "--agent", "boss", "--role", "manager", "--goal", "Force close"]);
+    await ctl(["create", ...forceBase, "--agent", "boss", "--title", "Still open"]);
+    const mgrForceOk = await ctl(["finish", ...forceBase, "--agent", "boss", "--force", "--summary", "early close"]);
+    assert.equal(mgrForceOk.code, 0, "manager with --force must be allowed to close early");
+    const forceState = JSON.parse(fs.readFileSync(path.join(proj, ".swarm", "强制结项测试.json"), "utf8"));
+    assert.ok(forceState.finishedAt);
+    assert.ok(forceState.events.some((e) => e.type === "finish" && e.text.includes("--force with 1 open")));
+  }
+
   console.log("swarmctl & dashboard launch tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;
