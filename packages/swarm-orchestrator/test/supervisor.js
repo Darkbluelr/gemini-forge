@@ -17,6 +17,7 @@ import {
   findRenamedBlueDotCandidates,
   hardPreFilterChat,
   isEligibleAutoBoard,
+  isSubagentCallbackChannelDrop,
   loadSupervisorConfig,
   matchSidebarForAssignee,
   nextFreshWorkerName,
@@ -1041,6 +1042,142 @@ try {
         assert.equal(sentUserPayload.chat_snapshot.composer_ready, true);
         assert.equal(sentUserPayload.case_history.chronicle[0].note, "unread_dot=false, banner=none");
         assert.equal(dec.action, "reply_current", "overly cautious LLM defer_wait must be overridden for explicit step-cap continue with ready composer");
+      }
+
+      // 6) Cloud subagent callback local-channel drop: deterministic zero-LLM recovery without burning resumeCount
+      {
+        const cbReply = [
+          "内置只读审查子代理（Code Reviewer）已完成独立代码审计，裁决结果为 VERDICT: PASS（0 Critical, 0 Major, 0 Minor）。",
+          "由于当前回合由云端子代理回调唤醒（Automated subagent execution update），桌面端本机工具通道 client:run_command 未随回调挂载，暂无法直接在本回合调用本机 /opt/homebrew/bin/swarmctl done。",
+          "请回复继续以恢复本机命令通道，我将立即清理临时测试目录并执行最终的 swarmctl done --task 7 提交结单回执。",
+        ].join("\n");
+
+        assert.equal(isSubagentCallbackChannelDrop(cbReply), true);
+        assert.equal(
+          isSubagentCallbackChannelDrop("Automated subagent execution update received, but local tool client:run_command is not attached."),
+          true,
+        );
+        assert.equal(isSubagentCallbackChannelDrop("会话已触及120步上限，请回复 「继续」接续完成。"), false);
+        assert.equal(
+          isSubagentCallbackChannelDrop(`${cbReply}\n另：发现实质冲突，请人工决策采用方案 A 还是方案 B。`),
+          false,
+          "fail-closed: human decision / conflict must never be hijacked by callback recovery",
+        );
+
+        const conflictDec = deterministicTaskFallback({
+          task: { id: 7, title: "Wave3", assignee: "回调验证-w1" },
+          chatSnap: { last_assistant_reply: `${cbReply}\n发现实质冲突，请人工决策。`, error_banner: "" },
+          caseFile: { resumeCount: 0, callbackRecoveryCount: 0 },
+        });
+        assert.equal(conflictDec.action, "escalate_human");
+
+        const capDec = deterministicTaskFallback({
+          task: { id: 7, title: "Wave3", assignee: "回调验证-w1" },
+          chatSnap: { last_assistant_reply: cbReply, error_banner: "" },
+          caseFile: { resumeCount: 0, callbackRecoveryCount: 6 },
+        });
+        assert.equal(capDec.action, "handover_new_window");
+        assert.equal(capDec.source, "rules_subagent_callback");
+
+        const cbHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-supervisor-cb-home-"));
+        const cbProj = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-supervisor-cb-proj-"));
+        try {
+          const cbBoard = await openBoard("回调恢复验证", cbProj);
+          const cbTs = new Date(Date.now() - 5 * 60_000).toISOString();
+          await cbBoard.update((s) => {
+            s.goal = "verify subagent callback recovery";
+            s.project = cbProj;
+            s.agents["回调恢复验证-w1"] = { name: "回调恢复验证-w1", role: "worker", status: "online", lastSeen: cbTs };
+            s.tasks.push({
+              id: 7,
+              title: "Wave3 审计结单",
+              status: "in_progress",
+              assignee: "回调恢复验证-w1",
+              dependsOn: [],
+              progress: 90,
+              claimedAt: cbTs,
+              updatedAt: cbTs,
+            });
+          });
+          const cbStore = new SupervisorCaseStore(cbHome);
+          const cbOps = cbStore.readBoardOps(cbProj, "回调恢复验证");
+          cbOps.conversationIdByAgent["回调恢复验证-w1"] = "c_cb_w1";
+          cbStore.writeBoardOps(cbProj, "回调恢复验证", cbOps);
+          // Exhaust normal resumeCount up to maxResumesPerTask to prove callback recovery does not burn/block on it
+          cbStore.writeTaskCase(cbProj, "回调恢复验证", 7, {
+            taskId: 7,
+            swarm: "回调恢复验证",
+            project: cbProj,
+            title: "Wave3 审计结单",
+            assignee: "回调恢复验证-w1",
+            status: "in_progress",
+            resumeCount: 3,
+            callbackRecoveryCount: 0,
+            lastActionAt: 0,
+          });
+
+          let cbLlmCalls = 0;
+          let cbLaunchCalls = 0;
+          const cbSent = [];
+          const cbSup = new SwarmSupervisor({
+            homeDir: cbHome,
+            axConfigPath: path.join(cbHome, "no-ax.json"),
+            supervisorConfigPath: path.join(cbHome, "cb-supervisor.json"),
+            ignoreTempProjects: false,
+            fetchFn: async () => {
+              cbLlmCalls++;
+              throw new Error("LLM must be bypassed for deterministic callback channel recovery");
+            },
+            listBoardsFn: () => [{ swarm: "回调恢复验证", project: cbProj, label: "回调恢复验证" }],
+            openStoreFn: async () => cbBoard,
+            launchFn: async () => {
+              cbLaunchCalls++;
+              return { ok: false, code: "UNEXPECTED_LAUNCH", results: [] };
+            },
+            bridgeClient: {
+              baseUrl: "http://127.0.0.1:56433",
+              health: async () => ({ ok: true, authorized: true, launcher_lock_active: false, external_supervisor_active: true }),
+              listSidebar: async () => ({
+                ok: true,
+                sidebar_partial: false,
+                user_interacting: false,
+                idle_seconds: 60,
+                entries: [{ id: "c_cb_w1", title: "回调恢复验证-w1 #7", is_in_progress: false, is_ready: true }],
+              }),
+              inspectChat: async () => ({
+                ok: true,
+                is_streaming: false,
+                has_composer: true,
+                composer_draft_empty: true,
+                error_banner: "",
+                last_assistant_reply: cbReply,
+              }),
+              sendReply: async (payload) => {
+                cbSent.push(payload);
+                return { ok: true };
+              },
+            },
+          });
+          cbSup.config.enabled = true;
+          cbSup.config.maxResumesPerTask = 3;
+          cbSup.config.llm = { enabled: true, configured: true, baseUrl: "https://relay.example.com/v1", apiKey: "k", model: "gpt-4o-mini", timeoutSec: 10 };
+
+          await cbSup.runCycle({ force: true });
+          assert.equal(cbLlmCalls, 0, "subagent callback recovery must skip external LLM completely");
+          assert.equal(cbLaunchCalls, 0, "must not handover when callbackRecoveryCount < 6 even if resumeCount == maxResumesPerTask");
+          assert.equal(cbSent.length, 1, "must send deterministic continue reply immediately");
+          assert.match(cbSent[0].text, /swarmctl done --task 7/);
+          assert.match(cbSent[0].text, /不要重复调用审查子代理/);
+
+          const savedCase = cbStore.readTaskCase(cbProj, "回调恢复验证", 7);
+          assert.equal(savedCase.resumeCount, 3, "callback recovery must NOT burn abnormal resumeCount");
+          assert.equal(savedCase.callbackRecoveryCount, 1, "callbackRecoveryCount must increment independently");
+          assert.equal(cbStore.readTimeline()[0]?.kind, "callback_recover");
+          assert.equal(cbStore.readCards().length, 0);
+        } finally {
+          fs.rmSync(cbProj, { recursive: true, force: true });
+          fs.rmSync(cbHome, { recursive: true, force: true });
+        }
       }
 
       // Prompt enforcement: CLI worker & closeout prompts forbid view_file and direct image checks to gbatch image

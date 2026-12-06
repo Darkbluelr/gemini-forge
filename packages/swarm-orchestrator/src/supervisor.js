@@ -248,6 +248,7 @@ export function compactCaseFile(caseObj) {
     assignee: String(caseObj.assignee || "").slice(0, 80),
     status: String(caseObj.status || "in_progress"),
     resumeCount: Number(caseObj.resumeCount || 0),
+    callbackRecoveryCount: Number(caseObj.callbackRecoveryCount || 0),
     handoverCount: Number(caseObj.handoverCount || 0),
     nudgeCount: Number(caseObj.nudgeCount || 0),
     inspectFailCount: Number(caseObj.inspectFailCount || 0),
@@ -643,6 +644,37 @@ export async function callRelayLlm(llmCfg, messages, { baseMaxTokens = 400, fetc
   }
 }
 
+const MAX_CALLBACK_RECOVERIES_PER_TASK = 6;
+
+export function isSubagentCallbackChannelDrop(text) {
+  const raw = String(text || "");
+  const lower = raw.toLowerCase();
+  if (!lower.trim()) return false;
+  // Fail-closed: never hijack a human-decision request or merge conflict as a pure callback channel drop
+  const asksHumanDecision =
+    lower.includes("人工决策") ||
+    lower.includes("请确认") ||
+    lower.includes("方案 a") ||
+    lower.includes("方案 b") ||
+    lower.includes("实质冲突") ||
+    lower.includes("无法安全合并");
+  if (asksHumanDecision) return false;
+
+  if (
+    /未随回调挂载|回调(?:回合)?未挂载本机|未挂载本机(?:命令|工具)通道|恢复本机(?:命令|工具)通道|本机(?:命令|工具)通道[^。\n]{0,24}(?:未挂载|暂不可用|丢失|断开)/.test(raw) ||
+    /client:run_command[^\n]{0,40}未随回调/.test(lower)
+  ) {
+    return true;
+  }
+
+  const hasCallbackCue =
+    /automated subagent execution update|云端子代理回调|子代理回调|subagent[^\n]{0,24}(?:callback|wakeup|update)/.test(lower);
+  const hasLocalToolDropCue =
+    /client:run_command|本机(?:命令|工具)通道|run_command[^\n]{0,30}(?:未挂载|不可用|not attached|unavail|missing)|local[^\n]{0,24}(?:tool|command)[^\n]{0,24}(?:unavail|missing|not attached|drop)/.test(lower);
+
+  return hasCallbackCue && hasLocalToolDropCue;
+}
+
 export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
   const reply = String(chatSnap?.last_assistant_reply || "");
   const banner = String(chatSnap?.error_banner || "");
@@ -657,6 +689,28 @@ export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
     combined.includes("方案 b") ||
     combined.includes("实质冲突") ||
     combined.includes("无法安全合并");
+
+  // Fast-path: desktop host dropped local client:run_command on a cloud subagent callback turn.
+  // Recover deterministically without wasting an LLM round-trip or burning abnormal resumeCount budget.
+  if (isSubagentCallbackChannelDrop(`${reply}\n${banner}`)) {
+    if ((caseFile?.callbackRecoveryCount || 0) >= MAX_CALLBACK_RECOVERIES_PER_TASK) {
+      return {
+        action: "handover_new_window",
+        handoff_brief: `任务 #${task.id}（${task.title}）原窗口多次子代理回调丢本机通道仍未结单，请认领 #${task.id} 核验工作区改动并完成验证与 swarmctl done。`,
+        reason: `子代理回调丢本机通道自动恢复已达 ${MAX_CALLBACK_RECOVERIES_PER_TASK} 次上限，换干净新窗口接力`,
+        source: "rules_subagent_callback",
+        skipLlm: true,
+      };
+    }
+    return {
+      action: "reply_current",
+      reply: `继续：本机命令通道已恢复。请直接基于已收到的子代理审查裁决完成收尾（若 PASS 则清理临时文件并执行 swarmctl done --task ${task.id}；若需修改则就地修复、重跑双门禁后结单），不要重复调用审查子代理。`,
+      reason: "检测到云端子代理回调未挂载本机命令通道，确定性秒回恢复通道（不计入异常续跑上限）",
+      source: "rules_subagent_callback",
+      skipLlm: true,
+      preserveResumeBudget: true,
+    };
+  }
 
   if (
     !asksHumanDecision && (
@@ -1688,6 +1742,14 @@ export class SwarmSupervisor {
 
   async decideInterruptedTask({ state, task, chatSnap, caseFile, loadedBoards = [] }) {
     const fallback = deterministicTaskFallback({ task, chatSnap, caseFile });
+    const composerReady = Boolean(
+      !chatSnap?.is_streaming &&
+      (chatSnap?.has_composer ?? true) &&
+      (chatSnap?.composer_draft_empty ?? true),
+    );
+    // Deterministic fast-path (e.g. cloud subagent callback dropped local tool channel):
+    // skip the external LLM round-trip when the composer is already idle & ready.
+    if (fallback?.skipLlm && composerReady) return fallback;
     if (!this.config.llm.enabled || !this.config.llm.configured) return fallback;
 
     const lockInfo = collectProjectLocks(
@@ -1698,11 +1760,6 @@ export class SwarmSupervisor {
     );
     const gitShort = readGitBrief(state.project, "status");
 
-    const composerReady = Boolean(
-      !chatSnap?.is_streaming &&
-      (chatSnap?.has_composer ?? true) &&
-      (chatSnap?.composer_draft_empty ?? true),
-    );
     const sanitizedChronicle = (caseFile?.chronicle || []).slice(-5).map((item) => ({
       ...item,
       note: String(item?.note || "").replace(/\bis_ready=/g, "unread_dot="),
@@ -1714,6 +1771,7 @@ export class SwarmSupervisor {
       task: { id: task.id, title: task.title, assignee: task.assignee, progress: task.progress || 0 },
       case_history: {
         resume_count: caseFile?.resumeCount || 0,
+        callback_recovery_count: caseFile?.callbackRecoveryCount || 0,
         handover_count: caseFile?.handoverCount || 0,
         nudge_count: caseFile?.nudgeCount || 0,
         chronicle: sanitizedChronicle,
@@ -2351,9 +2409,14 @@ export class SwarmSupervisor {
             continue;
           }
 
+          const isCallbackDropRecovery =
+            isSubagentCallbackChannelDrop(`${insp.last_assistant_reply || ""}\n${insp.error_banner || ""}`) &&
+            (updatedCase.callbackRecoveryCount || 0) < MAX_CALLBACK_RECOVERIES_PER_TASK;
+
           // Check resume cap before calling AI: instead of silently parking on a card, hand over to ONE fresh window
           // (release task + locks); only fall back to a human card when that is impossible.
-          if ((updatedCase.resumeCount || 0) >= this.config.maxResumesPerTask) {
+          // Exempt pure subagent-callback channel drops so normal review cycles don't burn abnormal resume budget.
+          if (!isCallbackDropRecovery && (updatedCase.resumeCount || 0) >= this.config.maxResumesPerTask) {
             if (canLaunchForeground && globalActive < this.config.maxGlobalWorkers && (updatedCase.handoverCount || 0) < 1) {
               const ho = await this._launchHandoverWorker({
                 project: proj,
@@ -2409,15 +2472,18 @@ export class SwarmSupervisor {
             });
             if (sent?.ok) {
               this.store.clearCardsFor({ project: proj, swarm: sw, taskId: task.id });
+              const countPatch = verdict.preserveResumeBudget
+                ? { callbackRecoveryCount: (updatedCase.callbackRecoveryCount || 0) + 1 }
+                : { resumeCount: (updatedCase.resumeCount || 0) + 1 };
               this.store.appendTaskEvent(proj, sw, task, "reply_current", `[${verdict.source}] ${verdict.reason}`, {
-                resumeCount: (updatedCase.resumeCount || 0) + 1,
+                ...countPatch,
                 lastActionAt: Date.now(),
               });
               this.store.appendTimeline({
-                kind: "resume",
+                kind: verdict.preserveResumeBudget ? "callback_recover" : "resume",
                 swarm: sw,
                 taskId: task.id,
-                summary: `[${verdict.source}] 续跑 ${task.assignee} (#${task.id}): ${verdict.reason}`,
+                summary: `[${verdict.source}] ${verdict.preserveResumeBudget ? "恢复通道" : "续跑"} ${task.assignee} (#${task.id}): ${verdict.reason}`,
               });
               this.stoppedFirstSeen.delete(trackKey);
               acted = true;
