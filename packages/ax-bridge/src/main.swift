@@ -3178,24 +3178,58 @@ final class SafetyGuard {
 // MARK: - 目标进程发现
 // ============================================================================
 
-func findTargetApps(matching name: String) -> [NSRunningApplication] {
+func isBackgroundPluginOrHelperApp(_ app: NSRunningApplication, explicitTarget target: String) -> Bool {
+    if app.activationPolicy == .prohibited {
+        return true
+    }
+    let bundlePath = (app.bundleURL?.path ?? "").lowercased()
+    let execPath = (app.executableURL?.path ?? "").lowercased()
+    let execName = (app.executableURL?.lastPathComponent ?? "").lowercased()
+
+    let forbiddenPathSegments = [
+        ".appex",
+        "/contents/plugins/",
+        "/contents/helpers/",
+        "/contents/xpcservices/",
+        "/contents/frameworks/",
+    ]
+    for seg in forbiddenPathSegments {
+        if bundlePath.contains(seg) || execPath.contains(seg) {
+            return true
+        }
+    }
+
+    if execName != target {
+        let forbiddenExecHints = ["helper", "extension", "launcher", "crashpad", "xpc"]
+        for hint in forbiddenExecHints {
+            if execName.contains(hint) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func isEligibleTargetApp(_ app: NSRunningApplication, matching name: String) -> Bool {
     let target = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !target.isEmpty else { return [] }
+    guard !target.isEmpty, !app.isTerminated else { return false }
+    let localized = (app.localizedName ?? "").lowercased()
+    let bundleId = (app.bundleIdentifier ?? "").lowercased()
+    let execName = (app.executableURL?.lastPathComponent ?? "").lowercased()
+    guard localized == target || bundleId == target || execName == target else { return false }
+    return !isBackgroundPluginOrHelperApp(app, explicitTarget: target)
+}
 
+func findTargetApps(matching name: String) -> [NSRunningApplication] {
     let matches = NSWorkspace.shared.runningApplications.filter { app in
-        guard !app.isTerminated else { return false }
-        let localized = (app.localizedName ?? "").lowercased()
-        let bundleId = (app.bundleIdentifier ?? "").lowercased()
-        let execName = (app.executableURL?.lastPathComponent ?? "").lowercased()
-        return localized == target || bundleId == target || execName == target
+        isEligibleTargetApp(app, matching: name)
     }
 
-    let regular = matches.filter { $0.activationPolicy == .regular }
+    let regular = matches
+        .filter { $0.activationPolicy == .regular }
+        .sorted { $0.processIdentifier > $1.processIdentifier }
     if !regular.isEmpty { return regular }
-    return matches.filter { app in
-        let execName = (app.executableURL?.lastPathComponent ?? "").lowercased()
-        return !execName.contains("helper")
-    }
+    return matches.sorted { $0.processIdentifier > $1.processIdentifier }
 }
 
 func listRegularApps() -> [NSRunningApplication] {
@@ -5816,13 +5850,21 @@ final class ProcessMonitor {
     var attachedPIDs: [pid_t] {
         watchersLock.lock()
         defer { watchersLock.unlock() }
-        return Array(watchers.keys)
+        return Array(watchers.keys).sorted()
     }
 
     private func primaryWatcher() -> AppWatcher? {
         watchersLock.lock()
         defer { watchersLock.unlock() }
-        return watchers.values.first
+        return watchers.values
+            .filter { !$0.app.isTerminated }
+            .sorted { lhs, rhs in
+                let lReg = (lhs.app.activationPolicy == .regular)
+                let rReg = (rhs.app.activationPolicy == .regular)
+                if lReg != rReg { return lReg }
+                return lhs.app.processIdentifier > rhs.app.processIdentifier
+            }
+            .first
     }
 
     private func parseBoolArg(_ body: [String: Any], key: String, defaultVal: Bool) -> Bool {
@@ -5987,11 +6029,11 @@ final class ProcessMonitor {
     }
 
     func focusConversation(conversationId: String?, conversationTitle: String? = nil) {
-        watchers.values.first?.focusConversation(conversationId: conversationId, conversationTitle: conversationTitle)
+        primaryWatcher()?.focusConversation(conversationId: conversationId, conversationTitle: conversationTitle)
     }
 
     var primaryUISnapshot: WatcherUISnapshot {
-        watchers.values.first?.snapshotUI() ?? WatcherUISnapshot()
+        primaryWatcher()?.snapshotUI() ?? WatcherUISnapshot()
     }
 
     var totalQuarantinedCount: Int {
@@ -6082,14 +6124,7 @@ final class ProcessMonitor {
     }
 
     private func matchesTarget(_ app: NSRunningApplication) -> Bool {
-        let target = config.appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !target.isEmpty else { return false }
-        let localized = (app.localizedName ?? "").lowercased()
-        let bundleId = (app.bundleIdentifier ?? "").lowercased()
-        let execName = (app.executableURL?.lastPathComponent ?? "").lowercased()
-        guard localized == target || bundleId == target || execName == target else { return false }
-        if app.activationPolicy == .regular { return true }
-        return !execName.contains("helper")
+        return isEligibleTargetApp(app, matching: config.appName)
     }
 
     private func attachExistingTargets() {
@@ -6099,6 +6134,7 @@ final class ProcessMonitor {
     }
 
     private func attach(_ app: NSRunningApplication) {
+        guard isEligibleTargetApp(app, matching: config.appName) else { return }
         let pid = app.processIdentifier
         watchersLock.lock()
         let exists = (watchers[pid] != nil)
@@ -6108,9 +6144,24 @@ final class ProcessMonitor {
             self?.onEvent?(kind, summary, review)
         }
         if watcher.start() {
+            var staleWatchers: [AppWatcher] = []
             watchersLock.lock()
             watchers[pid] = watcher
+            if app.activationPolicy == .regular {
+                let stalePIDs = watchers.compactMap { (k, w) -> pid_t? in
+                    guard k != pid else { return nil }
+                    return (w.app.isTerminated || w.app.activationPolicy != .regular) ? k : nil
+                }
+                for stalePID in stalePIDs {
+                    if let removed = watchers.removeValue(forKey: stalePID) {
+                        staleWatchers.append(removed)
+                    }
+                }
+            }
             watchersLock.unlock()
+            for stale in staleWatchers {
+                stale.stop()
+            }
         }
     }
 }
