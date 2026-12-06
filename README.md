@@ -260,11 +260,11 @@ gemini-forge/
   - 自动发现本地工作区项目并支持浏览器顶部一键切换项目或通过 `+ 项目` 添加目录；
   - 看板列表按完成度从低到高（`0% → 100% ✓`）稳定升序排列，结合侧边栏实时流式状态准确区分 `跑 / 停`；
   - 顶部展示 `Gemini实跑 X · 看板占槽 Y/6`，支持单看板级「自动调度 / 仅观测」切换、跨看板锁冲突告警与决策卡片。
-- **`SwarmSupervisor`（0%→100% 自动调度器）**：通过 AX Bridge 0ms 缓存感知会话存活与不可变 `conversationId`，自动续跑 120 步停流会话、催补 `swarmctl done`、释放死锁并开启洁净新会话接管、自动推进下一波并在全部完成时唤醒终验 Manager 完成 `swarmctl finish`。
+- **`SwarmSupervisor`（0%→100% 自动调度器）**：通过 AX Bridge 0ms 缓存感知会话存活与不可变 `conversationId`，自动续跑 120 步停流会话、零 LLM 确定性恢复云端子代理回调丢失本机命令通道、催补 `swarmctl done`、释放死锁并开启洁净新会话接管、自动推进下一波并在全部完成时唤醒终验 Manager 完成 `swarmctl finish`。
 
 ### 3. `packages/ax-bridge`（`GeminiAXBridge.app`）
 
-- 基于 macOS `AXUIElement` / `AXObserver` / `AXPress` 的原生后台服务，不移动鼠标、不抢占焦点；
+- 基于 macOS `AXUIElement` / `AXObserver` / `AXPress` 的原生后台服务，不移动鼠标、不抢占焦点，并自动排除 `.appex` 等后台扩展进程，确保始终仅挂载常规主应用窗口；
 - 内置高危安全黑名单与 `BridgeSafetyGuard`，支持 `blacklist_only` / `strict` 双模式热切换；
 - 仅监听 `127.0.0.1:56433`（`~/.swarm-mcp/ax-bridge.token` Bearer 鉴权），提供 `/health`、0ms 内存缓存 `/sidebar`、`/inspect-chat`、`/reply-chat` 与 TCC 代理 `/launch-workers`。
 
@@ -272,7 +272,7 @@ gemini-forge/
 
 ## 客户端底层机制剖析
 
-以下 8 项结论均来自对 `~/Library/Caches/com.google.GeminiMacOS/Logs/diagnostic*.log` 的逐行统计：
+以下 11 项结论均来自对 `~/Library/Caches/com.google.GeminiMacOS/Logs/diagnostic*.log` 的逐行统计：
 
 1. **任务模式后端固定 `1/1` 串行派发工具**：100% 请求均为 `Received tool call with 1 function`。提速只能通过 **Tool Collapsing**——在单次 `run_command` 中完成批量操作。
 2. **`view_file` 读本地代码会先上传至 Google Scotty 服务器**：约 87% 调用走云端上传（中位 `3.61s`、P90 `8.26s`），网络抖动时极易超时。代码/文本统一走 `gbatch read`，截图优先走离线 `gbatch image`。
@@ -282,6 +282,9 @@ gemini-forge/
 6. **`*.googleapis.com` 与 `*.google.com` 分流脑裂**：对话主通道走 `*.googleapis.com`，但图片上传走 `push.clients6.google.com`、每 50 分钟 OAuth 刷新走 `accounts.google.com`。若代理将两者分流到不同节点，会出现能聊天但上传 100% 报 `-1200`、Cookie 刷新报 `curl 35`。需通过 [`prompts/02-network-and-proxy-setup.md`](./prompts/02-network-and-proxy-setup.md) 统一节点并拦截 QUIC（UDP 443）。
 7. **并发任务窗口实测硬上限为 15**：满 15 路并发时单进程 CPU 易触及 `100%` 并偶发工具派发超时；`SwarmSupervisor` 默认将自动调度上限设为 `6`（日常均衡档；高强度冲刺可上调至 `12`，相对 15 窗硬上限预留余量）。
 8. **客户端 `GetCustomizationCatalog` 订阅者线性累积**：长时间新开数十个会话后，每次窗口聚焦触发的并发 `GetCustomizationCatalog` RPC 会从 `1` 线性增长至 `50~60+`。建议每完成一大波任务后在空闲间隙 `Cmd+Q` 重启一次 Gemini App 清零。
+9. **云端子代理回调回合偶发未挂载本机 `client:run_command`**：当任务调用内置云端子代理并在服务端回调唤醒（`Automated subagent execution update`）时，桌面端可能未随回调挂载本机命令通道，导致任务卡在收尾前等待回复「继续」。`SwarmSupervisor` 已内置确定性零 LLM 快速恢复（独立计数，不消耗异常续跑额度）。
+10. **同卷全量目录备份阻塞 5s `CLIENT_TIMEOUT`**：当连接的项目位于系统盘且触发全量备份时，桌面端会在单线程 actor `ConnectedFolderServiceImpl` 上同步克隆整个项目目录（含 `.venv`、`node_modules` 的数万个文件，耗时可达数十至上百秒），直接把并行 `run_command` 挤死在 5 秒 `CLIENT_TIMEOUT`。将含大量依赖文件的重型仓库放在独立 APFS 卷（如外置 SSD）可显著避免该类卡顿。
+11. **`fastmcp` 系 MCP 在 macOS Seatbelt 沙箱下触发 `list_mcp` 25s 超时**：若全局 `~/.gemini/config/mcp_config.json` 挂载了默认写入 `~/Library/Application Support/fastmcp` 的 MCP 服务，在 Gemini Desktop App 沙箱内会因 `PermissionError` 崩溃并导致每次握手 25s 100% 超时；需通过包装脚本设置 `FASTMCP_CHECK_FOR_UPDATES=off` 并将 `FASTMCP_HOME` 回退至 `$TMPDIR`。
 
 ---
 

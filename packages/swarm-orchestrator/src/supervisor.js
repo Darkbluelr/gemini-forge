@@ -704,7 +704,7 @@ export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
     }
     return {
       action: "reply_current",
-      reply: `继续：本机命令通道已恢复。请直接基于已收到的子代理审查裁决完成收尾（若 PASS 则清理临时文件并执行 swarmctl done --task ${task.id}；若需修改则就地修复、重跑双门禁后结单），不要重复调用审查子代理。`,
+      reply: `继续：本机命令通道已恢复。请直接基于刚刚收到的子代理返回结果继续完成 #${task.id} 剩余步骤与验证，完成后执行 swarmctl done --task ${task.id}，不要重复调用同一子代理。`,
       reason: "检测到云端子代理回调未挂载本机命令通道，确定性秒回恢复通道（不计入异常续跑上限）",
       source: "rules_subagent_callback",
       skipLlm: true,
