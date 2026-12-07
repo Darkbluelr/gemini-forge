@@ -1292,6 +1292,58 @@ try {
           await rqSup.runCycle({ force: true });
           assert.equal((await rqBoard.view()).tasks.find((x) => x.id === 12).status, "blocked", "must enforce max 1 auto-requeue per task");
           assert.equal(rqLaunched.length, 1);
+
+          // 8) Failed closeout Manager launch must record cooldown immediately & circuit-break after 2 failures (no focus-stealing loop!)
+          await rqBoard.update((s) => {
+            for (const t of s.tasks) t.status = "done";
+            s.locks = {};
+          });
+          let mgrLaunchAttempts = 0;
+          const mgrSup = new SwarmSupervisor({
+            homeDir: rqHome,
+            axConfigPath: path.join(rqHome, "no-ax.json"),
+            supervisorConfigPath: path.join(rqHome, "mgr-supervisor.json"),
+            ignoreTempProjects: false,
+            listBoardsFn: () => [{ swarm: "步数误标自愈验证", project: rqProj, label: "步数误标自愈验证" }],
+            openStoreFn: async () => rqBoard,
+            launchManagerFn: async () => {
+              mgrLaunchAttempts++;
+              return { ok: false, code: "FRONTMOST_LOST", message: "Aborted mid-batch" };
+            },
+            bridgeClient: {
+              baseUrl: "http://127.0.0.1:56433",
+              health: async () => ({ ok: true, authorized: true, launcher_lock_active: false, external_supervisor_active: true }),
+              listSidebar: async () => ({ ok: true, sidebar_partial: false, user_interacting: false, idle_seconds: 60, entries: [] }),
+            },
+          });
+          mgrSup.config.enabled = true;
+          mgrSup.config.managerIdleWaitSec = 0;
+          mgrSup.config.managerWakeupCooldownSec = 900;
+          const mOps0 = rqStore.readBoardOps(rqProj, "步数误标自愈验证");
+          mOps0.idleSince = Date.now() - 120_000;
+          mOps0.pendingLaunches = [];
+          mOps0.wakeFingerprint = "fp_v1";
+          rqStore.writeBoardOps(rqProj, "步数误标自愈验证", mOps0);
+          assert.equal(rqStore.readBoardOps(rqProj, "步数误标自愈验证").wakeFingerprint, "fp_v1", "wakeFingerprint must persist across readBoardOps");
+
+          // 1st failed launch -> sets lastManagerWakeAt cooldown immediately so next cycle does NOT retry
+          await mgrSup.runCycle({ force: false });
+          assert.equal(mgrLaunchAttempts, 1);
+          const mOps1 = rqStore.readBoardOps(rqProj, "步数误标自愈验证");
+          assert.equal(mOps1.managerWakeFailCount, 1);
+          assert.ok(mOps1.lastManagerWakeAt > 0, "failed wakeManager must set cooldown timestamp immediately");
+          await mgrSup.runCycle({ force: false });
+          assert.equal(mgrLaunchAttempts, 1, "must NOT repeatedly steal focus on consecutive poll cycles after failure");
+
+          // 2nd failed launch after cooldown expires -> circuit-breaker pauses auto-wakeup and emits mgrfail card
+          mOps1.lastManagerWakeAt = Date.now() - 1_000_000;
+          rqStore.writeBoardOps(rqProj, "步数误标自愈验证", mOps1);
+          await mgrSup.runCycle({ force: false });
+          assert.equal(mgrLaunchAttempts, 2);
+          const mOps2 = rqStore.readBoardOps(rqProj, "步数误标自愈验证");
+          assert.equal(mOps2.managerWakeFailCount, 2);
+          assert.equal(mOps2.managerCapEscalated, true);
+          assert.ok(rqStore.readCards().some((c) => String(c.dedupKey || "").startsWith("mgrfail:")));
         } finally {
           fs.rmSync(rqProj, { recursive: true, force: true });
           fs.rmSync(rqHome, { recursive: true, force: true });

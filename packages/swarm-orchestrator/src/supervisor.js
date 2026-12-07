@@ -349,6 +349,8 @@ export class SupervisorCaseStore {
       idleSince: base.idleSince ?? null,
       managerWakeups: Number(base.managerWakeups || 0),
       lastManagerWakeAt: Number(base.lastManagerWakeAt || 0),
+      managerWakeFailCount: Number(base.managerWakeFailCount || 0),
+      wakeFingerprint: base.wakeFingerprint ? String(base.wakeFingerprint) : null,
       respawnCount: Number(base.respawnCount || 0),
       lastRespawnAt: Number(base.lastRespawnAt || 0),
       spawnedNames: Array.isArray(base.spawnedNames) ? base.spawnedNames : [],
@@ -1721,6 +1723,7 @@ export class SwarmSupervisor {
         const convId = res.results?.[0]?.conversationId || null;
         ops.managerWakeups = nextIdx;
         ops.lastManagerWakeAt = doneAt;
+        ops.managerWakeFailCount = 0;
         ops.idleSince = null;
         ops.spawnedNames = [...(ops.spawnedNames || []), mgrName];
         if (convId) ops.conversationIdByAgent[mgrName] = convId;
@@ -1735,10 +1738,31 @@ export class SwarmSupervisor {
         });
         this.notifyFn(`Supervisor · 已唤醒终验 Manager`, `看板「${state.swarm || swarm}」已开启 ${mgrName} 执行最后核查与结项。`);
       } else {
+        const failAt = Date.now();
+        ops.lastManagerWakeAt = failAt;
+        ops.managerWakeFailCount = (ops.managerWakeFailCount || 0) + 1;
+        if (!force && ops.managerWakeFailCount >= 2) {
+          ops.managerCapEscalated = true;
+          ops.managerWakeups = Math.max(ops.managerWakeups || 0, this.config.maxManagerWakeupsPerBoard);
+          this.store.upsertCard({
+            dedupKey: `mgrfail:${boardKey(state.project || project, state.swarm || swarm)}`,
+            severity: "warn",
+            swarm: state.swarm || swarm,
+            project: state.project || project,
+            title: `看板「${state.swarm || swarm}」自动唤醒终验 Manager 连续失败`,
+            summary: `连续 ${ops.managerWakeFailCount} 次拉起失败（${res.message || res.code || "FAILED"}），为避免反复抢占前台窗口焦点，已暂停自动唤醒。`,
+            recommendation: "请检查 Gemini App 窗口是否正常展开，随后手动点击下方按钮唤醒或直接完成结项。",
+            actions: [
+              { id: "wake_manager", label: "👑 手动唤醒终验 Manager" },
+              { id: "dismiss", label: "忽略" },
+            ],
+          });
+        }
+        this.store.writeBoardOps(state.project || project, state.swarm || swarm, ops);
         this.store.appendTimeline({
           kind: "warn",
           swarm: state.swarm || swarm,
-          summary: `拉起终验 Manager「${mgrName}」失败: ${res.message || res.code}`,
+          summary: `拉起终验 Manager「${mgrName}」失败 (第 ${ops.managerWakeFailCount} 次): ${res.message || res.code}，已进入冷却防反复抢焦点`,
         });
       }
       return { ...res, managerName: mgrName, briefing };
@@ -2907,6 +2931,7 @@ export class SwarmSupervisor {
             ops.managerWakeups = 0;
             ops.managerCapEscalated = false;
             ops.lastManagerWakeAt = 0;
+            ops.managerWakeFailCount = 0;
             ops.idleSince = null;
             ops.wakeFingerprint = wakeFp;
             this.store.writeBoardOps(proj, sw, ops);
