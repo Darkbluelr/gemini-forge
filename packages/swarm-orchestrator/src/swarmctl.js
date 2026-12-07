@@ -607,6 +607,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       t.status = nextStatus;
       t.updatedAt = t.progressAt = now();
       if (nextStatus === "done") t.progress = 100;
+      if (nextStatus === "todo") t.assignee = null;
       if (summary) {
         if (nextStatus === "done" || nextStatus === "review") t.result = summary;
         else t.notes.push({ by: agent, at: now(), text: summary });
@@ -625,7 +626,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       const evType = nextStatus === "done" ? "task_done" : nextStatus === "review" ? "task_review" : nextStatus === "blocked" ? "task_blocked" : "task_todo";
       pushEvent(state, agent, evType, `${agent} marked #${t.id} ${nextStatus}${summary ? `: ${summary.slice(0, 120)}` : ""}`);
       const nextRunnable = runnableTasks(state, agent).length;
-      if (nextRunnable === 0) {
+      if (nextRunnable === 0 || nextStatus === "todo") {
         state.agents[agent].status = "offline";
       }
       return {
@@ -637,9 +638,11 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       };
     });
     const nextHint =
-      res.nextRunnable > 0
-        ? `NEXT_RUNNABLE=${res.nextRunnable} (you may call 'swarmctl claim --agent ${agent}' for the next task)`
-        : `NEXT_RUNNABLE=0 -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll or call \`swarmctl finish\` (manager only).`;
+      res.status === "todo"
+        ? `HANDOFF_REQUEUED -> STOP THIS TURN IMMEDIATELY so a fresh clean window can claim #${res.id}.`
+        : res.nextRunnable > 0
+          ? `NEXT_RUNNABLE=${res.nextRunnable} (you may call 'swarmctl claim --agent ${agent}' for the next task)`
+          : `NEXT_RUNNABLE=0 -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll or call \`swarmctl finish\` (manager only).`;
     emit(
       res,
       `[SWARM_${res.status.toUpperCase()}] #${res.id} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}\n${nextHint}`,

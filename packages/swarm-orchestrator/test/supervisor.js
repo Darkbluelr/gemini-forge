@@ -17,6 +17,7 @@ import {
   findRenamedBlueDotCandidates,
   hardPreFilterChat,
   isEligibleAutoBoard,
+  isStepCapHandoffBlocked,
   isSubagentCallbackChannelDrop,
   loadSupervisorConfig,
   matchSidebarForAssignee,
@@ -1180,10 +1181,123 @@ try {
         }
       }
 
+      // 7) False-blocked 120-step / POLICY_DECISION_DENY checkpoint handoff: auto-requeue ONCE -> todo & launch fresh window
+      {
+        assert.equal(
+          isStepCapHandoffBlocked({
+            status: "blocked",
+            notes: [{ text: "【环境步数硬上限安全停靠】宿主单会话触发 120 次模型调用硬上限（call 119/120），停靠在已验证全绿检查点，待新会话续接剩余项。" }],
+          }),
+          true,
+        );
+        assert.equal(
+          isStepCapHandoffBlocked({
+            status: "blocked",
+            notes: [{ text: "触发宿主 POLICY_DECISION_DENY 策略拦截，按协议诚实停靠绿色检查点等待新窗口接力。" }],
+          }),
+          true,
+        );
+        // Fail-closed on genuine blockers
+        assert.equal(
+          isStepCapHandoffBlocked({
+            status: "blocked",
+            notes: [{ text: "环境与 Connected Folders 沙盒边界阻塞，请补充授权外部资产目录后继续。" }],
+          }),
+          false,
+        );
+        assert.equal(
+          isStepCapHandoffBlocked({
+            status: "blocked",
+            notes: [{ text: "触及 120 步上限且发现实质冲突，请人工决策采用方案 A 还是方案 B。" }],
+          }),
+          false,
+        );
+
+        const rqHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-supervisor-rq-home-"));
+        const rqProj = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-supervisor-rq-proj-"));
+        try {
+          const rqBoard = await openBoard("步数误标自愈验证", rqProj);
+          const nowIso = new Date().toISOString();
+          await rqBoard.update((s) => {
+            s.goal = "verify step-cap blocked auto-requeue";
+            s.project = rqProj;
+            s.agents["步数误标自愈验证-w1"] = { name: "步数误标自愈验证-w1", role: "worker", status: "offline", lastSeen: nowIso };
+            s.tasks.push(
+              { id: 1, title: "前置任务", status: "done", assignee: "步数误标自愈验证-w1", dependsOn: [], updatedAt: nowIso },
+              {
+                id: 12,
+                title: "步数触顶误标任务",
+                status: "blocked",
+                assignee: "步数误标自愈验证-w1",
+                dependsOn: [1],
+                updatedAt: nowIso,
+                notes: [{ by: "步数误标自愈验证-w1", at: nowIso, text: "宿主单会话触发 120 次模型调用硬上限（call 119/120），停靠检查点待新会话续接。" }],
+              },
+              {
+                id: 18,
+                title: "已被 Manager 加锁的阻塞任务",
+                status: "blocked",
+                assignee: "步数误标自愈验证-w2",
+                dependsOn: [1],
+                updatedAt: nowIso,
+                notes: [{ by: "步数误标自愈验证-w2", at: nowIso, text: "触及 120 步上限停靠检查点待新窗接力。" }],
+              },
+            );
+            s.locks["src/locked.ts"] = { by: "步数误标自愈验证-mgr-1", taskId: 18, at: nowIso };
+          });
+
+          const rqLaunched = [];
+          const rqSup = new SwarmSupervisor({
+            homeDir: rqHome,
+            axConfigPath: path.join(rqHome, "no-ax.json"),
+            supervisorConfigPath: path.join(rqHome, "rq-supervisor.json"),
+            ignoreTempProjects: false,
+            listBoardsFn: () => [{ swarm: "步数误标自愈验证", project: rqProj, label: "步数误标自愈验证" }],
+            openStoreFn: async () => rqBoard,
+            launchFn: async (opts) => {
+              rqLaunched.push(opts);
+              return { ok: true, code: "OK", results: [{ name: opts.workers[0].name, ok: true, conversationId: "c_fresh_w2" }] };
+            },
+            bridgeClient: {
+              baseUrl: "http://127.0.0.1:56433",
+              health: async () => ({ ok: true, authorized: true, launcher_lock_active: false, external_supervisor_active: true }),
+              listSidebar: async () => ({ ok: true, sidebar_partial: false, user_interacting: false, idle_seconds: 60, entries: [] }),
+            },
+          });
+          rqSup.config.enabled = true;
+
+          await rqSup.runCycle({ force: true });
+          const st1 = await rqBoard.view();
+          const t12 = st1.tasks.find((x) => x.id === 12);
+          const t18 = st1.tasks.find((x) => x.id === 18);
+          assert.equal(t12.status, "todo", "unlocked step-cap blocked task must be auto-requeued to todo");
+          assert.equal(t12.assignee, null, "assignee must be cleared on requeue");
+          assert.equal(t18.status, "blocked", "task locked by manager must NOT be requeued");
+          assert.equal(rqLaunched.length, 1, "wave_relay must immediately launch a fresh worker in the same cycle");
+
+          const rqStore = new SupervisorCaseStore(rqHome);
+          assert.equal(rqStore.readTaskCase(rqProj, "步数误标自愈验证", 12).blockedRequeueCount, 1);
+
+          // Simulate second step-cap block on #12 -> must NOT requeue a second time (hard cap = 1)
+          await rqBoard.update((s) => {
+            const target = s.tasks.find((x) => x.id === 12);
+            target.status = "blocked";
+            target.assignee = "步数误标自愈验证-w2";
+          });
+          await rqSup.runCycle({ force: true });
+          assert.equal((await rqBoard.view()).tasks.find((x) => x.id === 12).status, "blocked", "must enforce max 1 auto-requeue per task");
+          assert.equal(rqLaunched.length, 1);
+        } finally {
+          fs.rmSync(rqProj, { recursive: true, force: true });
+          fs.rmSync(rqHome, { recursive: true, force: true });
+        }
+      }
+
       // Prompt enforcement: CLI worker & closeout prompts forbid view_file and direct image checks to gbatch image
       const wPrompt = buildWorkerLaunchPrompt({ name: "demo-w1", role: "worker", project: "/tmp/p", swarm: "demo", mode: "cli" });
       assert.match(wPrompt, /严禁调用内置 `view_file`/);
       assert.match(wPrompt, /gbatch image/);
+      assert.match(wPrompt, /--status todo/);
       const mPrompt = buildManagerCloseoutPrompt({ name: "demo-mgr-1", project: "/tmp/p", swarm: "demo" });
       assert.match(mPrompt, /禁止调用内置 `view_file`/);
       assert.match(mPrompt, /gbatch image/);

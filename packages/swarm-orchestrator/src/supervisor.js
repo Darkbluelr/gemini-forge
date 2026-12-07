@@ -249,6 +249,7 @@ export function compactCaseFile(caseObj) {
     status: String(caseObj.status || "in_progress"),
     resumeCount: Number(caseObj.resumeCount || 0),
     callbackRecoveryCount: Number(caseObj.callbackRecoveryCount || 0),
+    blockedRequeueCount: Number(caseObj.blockedRequeueCount || 0),
     handoverCount: Number(caseObj.handoverCount || 0),
     nudgeCount: Number(caseObj.nudgeCount || 0),
     inspectFailCount: Number(caseObj.inspectFailCount || 0),
@@ -673,6 +674,26 @@ export function isSubagentCallbackChannelDrop(text) {
     /client:run_command|本机(?:命令|工具)通道|run_command[^\n]{0,30}(?:未挂载|不可用|not attached|unavail|missing)|local[^\n]{0,24}(?:tool|command)[^\n]{0,24}(?:unavail|missing|not attached|drop)/.test(lower);
 
   return hasCallbackCue && hasLocalToolDropCue;
+}
+
+export function isStepCapHandoffBlocked(task) {
+  if (!task || task.status !== "blocked") return false;
+  const notes = Array.isArray(task.notes) ? task.notes : [];
+  const latestNote = notes.length ? String(notes[notes.length - 1]?.text || "") : "";
+  const raw = `${latestNote}\n${String(task.result || "")}`;
+  if (!raw.trim()) return false;
+
+  // Fail-closed: never auto-requeue real human-decision, conflict, sandbox/permission, quota, or external blockers.
+  const hasRealBlockerCue =
+    /人工决策|人工确认|请确认|方案\s*[ab]|实质冲突|无法安全合并|缺少凭证|凭证缺失|缺少\s*api\s*key|api\s*key\s*缺失|外部服务不可用|外部依赖缺失|沙盒拦截|沙盒边界|补充授权|connected\s*folders|用量限额|额度已用尽|quota exceeded|rate limit|需求不明确|需求冲突|权限不足|需要登录/i.test(raw);
+  if (hasRealBlockerCue) return false;
+
+  const hasStepCapCue =
+    /(?:单轮|单回合|单会话|宿主)?\s*120\s*(?:步|次模型调用)(?:硬)?上限|call\s*(?:11[5-9]|120)\s*\/\s*120|步数(?:硬)?上限|触及\s*120\s*步|max[_\s-]?steps|step[_\s-]?limit|step[_\s-]?cap|policy_decision_deny/i.test(raw);
+  const hasHandoffCue =
+    /检查点|停靠|续接|新会话|新窗(?:口)?|下一轮|接力|checkpoint|hand\s*off|fresh\s*window|requeue/i.test(raw);
+
+  return hasStepCapCue && hasHandoffCue;
 }
 
 export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
@@ -2679,8 +2700,60 @@ export class SwarmSupervisor {
           const pendingCount = perBoardPending[bKey] || 0;
           const ops = this.store.readBoardOps(proj, sw);
 
-          // Collect runnable worker todo tasks (deps all done, not manager-only)
+          // Collect runnable worker todo tasks (deps all done, not manager-only).
+          // First, auto-requeue false-blocked step-cap / policy-deny checkpoint handoffs ONCE per task
+          // so clean fresh windows can pick them up immediately instead of stalling downstream waves.
           const allTasks = state.tasks || [];
+          if (typeof store?.update === "function") {
+            const lockedTaskIds = new Set(Object.values(state.locks || {}).map((l) => l?.taskId).filter(Boolean));
+            const requeueCandidates = allTasks.filter((t) => {
+              if (t.status !== "blocked") return false;
+              if (lockedTaskIds.has(t.id)) return false;
+              if (!isStepCapHandoffBlocked(t)) return false;
+              const cf = this.store.readTaskCase(proj, sw, t.id);
+              if ((cf?.blockedRequeueCount || 0) >= 1) return false;
+              return (t.dependsOn || []).every((id) => allTasks.find((x) => x.id === id)?.status === "done");
+            });
+            if (requeueCandidates.length > 0) {
+              const requeued = [];
+              await store.update((st) => {
+                const nowIso = new Date().toISOString();
+                const liveLocked = new Set(Object.values(st.locks || {}).map((l) => l?.taskId).filter(Boolean));
+                for (const cand of requeueCandidates) {
+                  const target = (st.tasks || []).find((x) => x.id === cand.id);
+                  if (!target || target.status !== "blocked" || liveLocked.has(target.id)) continue;
+                  const prev = target.assignee || "previous-worker";
+                  target.status = "todo";
+                  target.assignee = null;
+                  target.updatedAt = nowIso;
+                  if (!Array.isArray(target.notes)) target.notes = [];
+                  target.notes.push({
+                    by: "supervisor",
+                    at: nowIso,
+                    text: `原窗口 ${prev} 仅因 120 步上限/单会话策略拦截停靠检查点并误标 blocked，Supervisor 已自动回退 todo（每任务限 1 次）由干净新窗接力。`,
+                  });
+                  cand.status = "todo";
+                  cand.assignee = null;
+                  cand.updatedAt = nowIso;
+                  requeued.push({ id: target.id, prev, task: cand });
+                }
+              });
+              for (const rq of requeued) {
+                const prevCase = this.store.readTaskCase(proj, sw, rq.id);
+                this.store.appendTaskEvent(proj, sw, rq.task, "auto_requeue_step_cap", `原窗 ${rq.prev} 步数触顶误标 blocked，已自动回退 todo 交由新窗接力`, {
+                  blockedRequeueCount: (prevCase?.blockedRequeueCount || 0) + 1,
+                  lastActionAt: Date.now(),
+                });
+                this.store.clearCardsFor({ project: proj, swarm: sw, taskId: rq.id });
+                this.store.appendTimeline({
+                  kind: "requeue_step_cap",
+                  swarm: sw,
+                  taskId: rq.id,
+                  summary: `识别到 #${rq.id} 仅为 120 步/策略拦截检查点交接（误标 blocked），已自动回退 todo 准备新窗接力`,
+                });
+              }
+            }
+          }
           const runnableTodoTasks = allTasks.filter((t) => {
             if (t.status !== "todo") return false;
             const a = String(t.assignee || "").trim().toLowerCase();
