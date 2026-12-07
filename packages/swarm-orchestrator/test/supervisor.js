@@ -13,6 +13,7 @@ import {
   compactCaseFile,
   countWorkerRunnable,
   deterministicTaskFallback,
+  effectiveBoardRespawnCap,
   evaluateCloseoutReadiness,
   findRenamedBlueDotCandidates,
   hardPreFilterChat,
@@ -1212,6 +1213,10 @@ try {
           }),
           false,
         );
+
+        assert.equal(effectiveBoardRespawnCap({ tasks: Array.from({ length: 6 }, () => ({ status: "todo" })) }, 16), 16);
+        assert.equal(effectiveBoardRespawnCap({ tasks: Array.from({ length: 26 }, () => ({ status: "todo" })) }, 16), 39);
+        assert.equal(effectiveBoardRespawnCap({ tasks: Array.from({ length: 80 }, () => ({ status: "todo" })) }, 16), 80);
 
         const rqHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-supervisor-rq-home-"));
         const rqProj = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-supervisor-rq-proj-"));

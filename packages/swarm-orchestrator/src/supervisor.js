@@ -676,6 +676,13 @@ export function isSubagentCallbackChannelDrop(text) {
   return hasCallbackCue && hasLocalToolDropCue;
 }
 
+export function effectiveBoardRespawnCap(state, baseCap = 16) {
+  const base = Math.max(1, Number(baseCap) || 16);
+  const liveTasks = (state?.tasks || []).filter((t) => t.status !== "cancelled").length;
+  // Large multi-wave boards (e.g. 20-30 tasks) legitimately need more than 16 total window launches.
+  return Math.min(80, Math.max(base, Math.ceil(liveTasks * 1.5)));
+}
+
 export function isStepCapHandoffBlocked(task) {
   if (!task || task.status !== "blocked") return false;
   const notes = Array.isArray(task.notes) ? task.notes : [];
@@ -2815,13 +2822,14 @@ export class SwarmSupervisor {
           const boardActive = perBoardActive[bKey] || 0;
           if (boardActive >= this.config.maxPerBoardWorkers) continue;
 
-          if ((ops.respawnCount || 0) >= this.config.maxRespawnsPerBoard) {
+          const boardRespawnCap = effectiveBoardRespawnCap(state, this.config.maxRespawnsPerBoard);
+          if ((ops.respawnCount || 0) >= boardRespawnCap) {
             this.store.upsertCard({
               dedupKey: `respawncap:${bKey}`,
               severity: "warn",
               swarm: sw,
               project: proj,
-              title: `看板「${sw}」自动开窗已达 ${this.config.maxRespawnsPerBoard} 次上限`,
+              title: `看板「${sw}」自动开窗已达 ${boardRespawnCap} 次上限`,
               summary: `当前仍有 ${effectiveRunnable} 个待领任务，但已触达单看板自动开窗安全上限，暂停继续自动开新窗。`,
               recommendation: "确认看板无死循环后，可点击下方按钮重置开窗计数继续接力。",
               actions: [
