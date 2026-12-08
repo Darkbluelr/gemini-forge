@@ -36,6 +36,7 @@ struct LaunchRequest: Decodable {
     let projectBasename: String?
     let projectPath: String?
     let dryRun: Bool?
+    let ignoreKeyboardGuard: Bool?
 }
 
 struct WorkerOutcome: Encodable {
@@ -1080,6 +1081,43 @@ func performLaunch() -> (LaunchResponse, Int32) {
         ), 1)
     }
 
+    func isKeyboardActiveForLaunch(graceSeconds: TimeInterval = 5.0) -> Bool {
+        let modifierMask: CGEventFlags = [
+            .maskShift,
+            .maskControl,
+            .maskAlternate,
+            .maskCommand,
+            .maskSecondaryFn
+        ]
+        let flags = CGEventSource.flagsState(.hidSystemState)
+        if !flags.intersection(modifierMask).isEmpty {
+            return true
+        }
+        let kbEvents: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
+        for ev in kbEvents {
+            let s = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: ev)
+            if s >= 0 && s < graceSeconds {
+                return true
+            }
+        }
+        // Only scan non-modifier keyState when caller daemon supplies calibrated SWARM_STUCK_KEYCODES
+        // so hardware-stuck ghost keys on a host cannot trigger false 180s blocks in one-shot invocations.
+        if let stuckRaw = ProcessInfo.processInfo.environment["SWARM_STUCK_KEYCODES"] {
+            let stuck = Set(stuckRaw.split(separator: ",").compactMap { UInt16($0.trimmingCharacters(in: .whitespaces)) }.map { CGKeyCode($0) })
+            let sinceKeyDown = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+            if sinceKeyDown >= 0 && sinceKeyDown < 180.0 {
+                for raw in 0..<128 {
+                    let code = CGKeyCode(raw)
+                    if code == 57 || (code >= 54 && code <= 63) || stuck.contains(code) { continue }
+                    if CGEventSource.keyState(.hidSystemState, key: code) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     // Acquire cross-process UI lockfile so GeminiAXBridge pauses background sidebar switches / RETURN while launching.
     let launcherLockPath = "/tmp/swarm-window-launcher.lock"
     func touchLauncherLock() {
@@ -1101,6 +1139,20 @@ func performLaunch() -> (LaunchResponse, Int32) {
             usleep(120_000)
             _ = prev.activate(options: [])
         }
+    }
+
+    let ignoreKeyboardGuard = (req.ignoreKeyboardGuard ?? false)
+        || (ProcessInfo.processInfo.environment["SWARM_IGNORE_KEYBOARD_GUARD"] == "1")
+    if !ignoreKeyboardGuard && isKeyboardActiveForLaunch(graceSeconds: 5.0) {
+        return (LaunchResponse(
+            ok: false,
+            code: "USER_KEYBOARD_ACTIVE",
+            message: "Keyboard activity detected (key held down or input within 5s); deferred window activation to avoid interrupting typing or push-to-talk.",
+            accessibilityTrusted: true,
+            geminiRunning: true,
+            returnedToPreviousChat: false,
+            results: []
+        ), 1)
     }
 
     // Bring Gemini.app to front reliably across macOS Cooperative Activation and verify live via AXFocusedApplication.

@@ -12,8 +12,8 @@ import http from "node:http";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { SwarmStore, followMove, listProjects, listSwarms, registerProjectDir, swarmHome } from "./store.js";
-import { HEARTBEAT_MS } from "./board.js";
+import { SwarmStore, followMove, listProjects, listSwarms, pushEvent, registerProjectDir, swarmHome } from "./store.js";
+import { HEARTBEAT_MS, isReviewRequired, reviewPolicy } from "./board.js";
 import {
   HARD_MAX_WORKERS,
   buildManagerPrompt,
@@ -421,6 +421,37 @@ export async function createDashboardServer({
         if (typeof body.enabled === "boolean") notifyEnabled = body.enabled;
         return send(res, 200, "application/json", JSON.stringify({ ok: true, notifyEnabled }));
       }
+      if (u.pathname === "/api/board/require-review" && req.method === "POST") {
+        if (!isLocalOriginHeader(req.headers.origin) || !tokensEqual(req.headers["x-swarm-token"], csrfToken)) {
+          return send(res, 403, "application/json", JSON.stringify({ ok: false, code: "FORBIDDEN", error: "Invalid CSRF token or origin" }));
+        }
+        const body = JSON.parse((await readBody(req)) || "{}");
+        const targetSwarm = String(body.swarm || "default").trim() || "default";
+        const targetProject = body.project ? String(body.project) : null;
+        const store = await followMove(new SwarmStore(targetSwarm, { project: targetProject }));
+        const policy = await store.update((state) => {
+          if (body.enabled === null || body.enabled === "auto") delete state.requireReview;
+          else state.requireReview = Boolean(body.enabled);
+          pushEvent(
+            state,
+            "dashboard",
+            "config",
+            `dashboard set requireReview=${body.enabled === null || body.enabled === "auto" ? "auto" : String(Boolean(body.enabled))}`,
+          );
+          return reviewPolicy(state);
+        });
+        return send(
+          res,
+          200,
+          "application/json",
+          JSON.stringify({
+            ok: true,
+            requireReview: policy.required,
+            requireReviewSource: policy.source,
+            requireReviewExplicit: policy.explicit,
+          }),
+        );
+      }
       if (u.pathname === "/api/launch" && req.method === "POST") {
         if (!isLocalOriginHeader(req.headers.origin) || !tokensEqual(req.headers["x-swarm-token"], csrfToken)) {
           return send(res, 403, "application/json", JSON.stringify({ ok: false, code: "FORBIDDEN", message: "Invalid CSRF token or origin." }));
@@ -463,6 +494,8 @@ export async function createDashboardServer({
             autoRename: Boolean(body.autoRename),
             requireTaskMode: true,
             returnToPreviousChat: body.returnToPreviousChat !== false,
+            requireReview: isReviewRequired(state),
+            ignoreKeyboardGuard: body.ignoreKeyboardGuard !== false,
             dryRun: Boolean(body.dryRun),
           });
           if (!body.dryRun) {
@@ -788,10 +821,7 @@ footer{margin-top:40px;padding-top:12px;border-top:1px solid var(--rule);display
   <div class="legend"><span style="--c:var(--ink)">done</span><span style="--c:var(--hold)">review</span><span style="--c:var(--signal)">in progress (fill = % done)</span><span style="--c:var(--stop)">blocked</span><span style="--c:var(--rule2)">not started</span></div>
   <div class="dispatch" id="dispatchBar">
     <span class="cap" id="waveBadge">本波可执行 0 项 · 零 MCP Stop-on-Idle</span>
-    <select class="sel" id="launchRole" aria-label="Role">
-      <option value="worker">Worker</option>
-      <option value="reviewer">Reviewer</option>
-    </select>
+    <button class="btn" id="requireReviewBtn" type="button" aria-pressed="false" title="开启后，Worker 结单前必须先调用独立只读子代理审查并提供 --review PASS 与 --review-ref，否则 swarmctl done 会直接拦截拒单">🛡️ 必审: 关</button>
     <select class="sel" id="launchCount" aria-label="Count">
       <option value="auto">自动匹配</option>
       <option value="1">1 个窗口</option>
@@ -936,6 +966,23 @@ $("addProjectBtn").onclick = async () => {
     window.alert("添加项目请求失败：" + err.message);
   }
 };
+$("requireReviewBtn").onclick = async () => {
+  const btn = $("requireReviewBtn");
+  const cur = btn.getAttribute("aria-pressed") === "true";
+  btn.disabled = true;
+  try {
+    const r = await (await fetch("/api/board/require-review", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-swarm-token": CSRF },
+      body: JSON.stringify({ swarm: board.swarm, project: board.project, enabled: !cur }),
+    })).json();
+    if (r.ok) {
+      btn.setAttribute("aria-pressed", String(Boolean(r.requireReview)));
+      btn.textContent = r.requireReview ? "🛡️ 必审: 开" : "🛡️ 必审: 关";
+      load();
+    }
+  } catch {} finally { btn.disabled = false; }
+};
 $("notifyBtn").onclick = async () => {
   const cur = $("notifyBtn").getAttribute("aria-pressed") === "true";
   try {
@@ -948,7 +995,7 @@ $("launchBtn").onclick = async () => {
   btn.disabled = true; st.hidden = false; st.className = "status"; fb.hidden = true;
   st.textContent = "正在拉起 Gemini App 窗口（约 3~5 秒，请暂时不要动键鼠）…";
   try {
-    const role = $("launchRole").value;
+    const role = "worker";
     const rawCount = $("launchCount").value;
     const count = rawCount === "auto" ? "auto" : Number(rawCount);
     const r = await fetch("/api/launch", {
@@ -1089,6 +1136,13 @@ function render(d) {
     const autoOpt = $("launchCount").querySelector('option[value="auto"]');
     if (autoOpt) autoOpt.textContent = "自动 (" + Math.max(1, w.suggestedCount || 1) + " 窗口)";
   }
+  if (typeof d.requireReview === "boolean") {
+    const rbtn = $("requireReviewBtn");
+    rbtn.setAttribute("aria-pressed", String(d.requireReview));
+    rbtn.textContent = d.requireReview
+      ? (d.requireReviewSource === "notes" ? "🛡️ 必审: 开(自动)" : "🛡️ 必审: 开")
+      : "🛡️ 必审: 关";
+  }
   if (d.system && typeof d.system.notifyEnabled === "boolean") {
     $("notifyBtn").setAttribute("aria-pressed", String(d.system.notifyEnabled));
     $("notifyBtn").textContent = d.system.notifyEnabled ? "🔔 通知: 开" : "🔕 通知: 关";
@@ -1125,11 +1179,13 @@ function ledger(d) {
   const rows = [...d.tasks].sort((a, b) => (a.status === "cancelled") - (b.status === "cancelled") || a.id - b.id);
   $("ledger").innerHTML = rows.map((x) => {
     const progress = x.status === "in_progress" ? '<div class="rule" style="margin-top:7px"><i style="width:' + x.progress + '%"></i></div><div class="tiny num">' + x.progress + "%" + (x.eta ? " · " + esc(x.eta) : "") + "</div>" : '<span class="tiny num">' + (x.status === "done" ? "100%" : x.status === "todo" && x.waitingOnDeps ? "waits on " + x.dependsOn.map((n) => "#" + n).join(", ") : "—") + "</span>";
-    let html = '<tr class="row ' + x.status + '" data-id="' + x.id + '"><td class="n num">#' + x.id + "</td><td>" + esc(x.title) + (x.priority === "high" ? ' <span class="tiny" style="color:var(--signal)">high</span>' : "") + (x.files.length ? '<div class="tiny">' + x.files.length + " file" + (x.files.length > 1 ? "s" : "") + " changed</div>" : "") + '</td><td class="w mono">' + (x.assignee ? '<span class="sw" style="background:' + colorOf(x.assignee) + '"></span>' + esc(x.assignee) : '<span class="tiny">open</span>') + '</td><td class="s"><span class="st ' + x.status + '">' + x.status.replace("_", " ") + '</span></td><td class="p">' + progress + '</td><td class="u num">' + rel(x.updatedAt) + "</td></tr>";
+    const revBadge = x.review ? ' <span class="tiny" style="color:var(--go)">✓ ' + esc(x.review.verdict) + "</span>" : "";
+    let html = '<tr class="row ' + x.status + '" data-id="' + x.id + '"><td class="n num">#' + x.id + "</td><td>" + esc(x.title) + (x.priority === "high" ? ' <span class="tiny" style="color:var(--signal)">high</span>' : "") + revBadge + (x.files.length ? '<div class="tiny">' + x.files.length + " file" + (x.files.length > 1 ? "s" : "") + " changed</div>" : "") + '</td><td class="w mono">' + (x.assignee ? '<span class="sw" style="background:' + colorOf(x.assignee) + '"></span>' + esc(x.assignee) : '<span class="tiny">open</span>') + '</td><td class="s"><span class="st ' + x.status + '">' + x.status.replace("_", " ") + '</span></td><td class="p">' + progress + '</td><td class="u num">' + rel(x.updatedAt) + "</td></tr>";
     if (open.has(x.id)) html += '<tr class="more"><td></td><td colspan="5"><dl class="detail">' +
       (x.description ? "<dt>Brief</dt><dd>" + esc(x.description) + "</dd>" : "") +
       "<dt>Created</dt><dd>" + rel(x.createdAt) + " ago by " + esc(x.createdBy) + (x.claimedAt ? " · claimed " + rel(x.claimedAt) + " ago" : "") + "</dd>" +
       (x.dependsOn.length ? "<dt>Depends on</dt><dd class=mono>" + x.dependsOn.map((n) => "#" + n).join(", ") + "</dd>" : "") +
+      (x.review ? "<dt>Review</dt><dd class=mono>" + esc(x.review.verdict) + " · ref=" + esc(x.review.ref) + (x.review.by ? " · by " + esc(x.review.by) : "") + "</dd>" : "") +
       (x.result ? "<dt>Result</dt><dd>" + esc(x.result) + "</dd>" : "") +
       (x.files.length ? "<dt>Files</dt><dd><ul>" + x.files.map((f) => "<li><code>" + esc(f) + "</code></li>").join("") + "</ul></dd>" : "") +
       (x.trail.length ? "<dt>Activity</dt><dd><ul>" + [...x.trail].reverse().slice(0, 15).map((t) => '<li><span class="tiny num">' + clock(t.at) + '</span> <span class="mono">' + esc(t.tool) + "</span> " + esc(t.target) + "</li>").join("") + "</ul></dd>" : "") +

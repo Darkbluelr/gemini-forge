@@ -8,9 +8,12 @@ import path from "node:path";
 import {
   baseCommit,
   changedFiles,
+  isReviewRequired,
   projectPath,
   returnStalledTasks,
+  reviewPolicy,
   startRound,
+  validateReviewSubmission,
 } from "./board.js";
 import { snapshot } from "./server.js";
 import {
@@ -165,7 +168,9 @@ function parseArgs(argv) {
     "project", "swarm", "agent", "role", "goal", "file", "title", "desc", "description",
     "assignee", "priority", "depends", "task", "id", "pct", "progress", "eta", "note",
     "summary", "result", "status", "key", "value", "to", "text", "reply-to",
+    "review", "review-ref", "reviewer", "broadcast",
   ]);
+  const OPTIONAL_VALUE_RE = /^(?:on|off|true|false|yes|no|1|0|auto|clear)$/i;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") {
@@ -180,6 +185,8 @@ function parseArgs(argv) {
         const key = a.slice(2);
         if (VALUE_FLAGS.has(key) && i + 1 < argv.length) {
           flags[key] = argv[++i];
+        } else if (key === "require-review" && i + 1 < argv.length && OPTIONAL_VALUE_RE.test(argv[i + 1])) {
+          flags[key] = argv[++i];
         } else {
           flags[key] = true;
         }
@@ -191,6 +198,26 @@ function parseArgs(argv) {
     }
   }
   return { cmd: positionals[0] || "help", rest: positionals.slice(1), flags };
+}
+
+function parseRequireReviewFlag(flags) {
+  if (flags["no-require-review"]) return false;
+  if (flags["require-review"] === undefined) return undefined;
+  const raw = flags["require-review"];
+  if (raw === true) return true;
+  const s = String(raw).trim().toLowerCase();
+  if (["auto", "clear", "default"].includes(s)) return null;
+  if (["off", "false", "no", "0"].includes(s)) return false;
+  if (["on", "true", "yes", "1"].includes(s)) return true;
+  throw new Error(`Invalid --require-review value "${raw}". Use on, off, or auto.`);
+}
+
+function formatUnreadBlock(messages) {
+  if (!Array.isArray(messages) || !messages.length) return "";
+  const shown = messages.slice(-10);
+  const omitted = messages.length - shown.length;
+  const header = omitted > 0 ? `\nUnread messages (showing latest ${shown.length} of ${messages.length}):\n` : "\nUnread messages:\n";
+  return header + shown.map((m) => `  #${m.id} [${m.from}]: ${m.content}`).join("\n");
 }
 
 function readStdin() {
@@ -230,14 +257,15 @@ Global flags: --project <dir>  --swarm <本次任务中文名>  --agent <name>  
 Naming rule : Always name new swarms with a concise task name (e.g. --swarm "用户认证重构"); avoid "default".
 
 Commands:
-  join      --agent <name> [--role worker|manager|reviewer] [--goal "..."] [--new-round]
+  join      --agent <name> [--role worker|manager|reviewer] [--goal "..."] [--new-round] [--require-review [on|off|auto]]
+  config    [--require-review on|off|auto]   (Inspect or update board policy toggles)
   status    Show board totals, runnable count, agents, tasks, locks, and notes
   create    --agent <name> (--file <json> | stdin JSON | --title "..." [--desc "..."] [--depends 1,2])
   claim     --agent <name> [--task <id>]   (Non-blocking! Prints [SWARM_IDLE] if nothing runnable -> STOP TURN)
   lock      --agent <name> <file1> [file2 ...] [--task <id>]
   unlock    --agent <name> [file1 ...]
   progress  --agent <name> --task <id> --pct <0-100> [--eta "..."] [--note "..."]
-  done      --agent <name> --task <id> --summary "..." [--status done|review|blocked|todo]
+  done      --agent <name> --task <id> --summary "..." [--status done|review|blocked|todo] [--review PASS|PASS_WITH_MINOR_FIXES --review-ref <subagent_id>] [--broadcast "..."]
   note-set  --agent <name> --key <k> (--value <v> | --file <p> | stdin)
   note-get  [--key <k>]
   msg       --agent <name> --to <agent|*> --text "..." [--needs-reply] [--reply-to <id>]
@@ -261,11 +289,42 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
 
   const store = await openBoard(swarm, project);
 
+  if (cmd === "config") {
+    const reqRev = parseRequireReviewFlag(flags);
+    const res = await store.update((state) => {
+      if (project && !state.project) state.project = project;
+      if (reqRev !== undefined) {
+        if (reqRev === null) delete state.requireReview;
+        else state.requireReview = reqRev;
+        const actor = agent || "config";
+        pushEvent(state, actor, "config", `${actor} set requireReview=${reqRev === null ? "auto" : String(reqRev)}`);
+      }
+      const policy = reviewPolicy(state);
+      return {
+        swarm: state.swarm,
+        project: state.project || null,
+        requireReview: policy.required,
+        requireReviewSource: policy.source,
+        requireReviewExplicit: policy.explicit,
+      };
+    });
+    emit(
+      res,
+      `[SWARM_CONFIG] swarm=${res.swarm} requireReview=${res.requireReview ? "ON" : "OFF"} (source=${res.requireReviewSource})`,
+    );
+    return 0;
+  }
+
   if (cmd === "join") {
     const role = String(flags.role || "worker").trim().toLowerCase();
     const goal = flags.goal ? String(flags.goal) : null;
+    const reqRev = parseRequireReviewFlag(flags);
     const res = await store.update((state) => {
       if (project && !state.project) state.project = project;
+      if (reqRev !== undefined) {
+        if (reqRev === null) delete state.requireReview;
+        else state.requireReview = reqRev;
+      }
       if (goal && (flags["new-round"] || (!state.goal && role === "manager"))) {
         if (state.goal && flags["new-round"]) startRound(state, agent, goal, project);
         else {
@@ -275,12 +334,15 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         }
       }
       ensureAgent(state, agent, role);
+      const policy = reviewPolicy(state);
       return {
         swarm: state.swarm,
         project: state.project,
         agent,
         role,
         goal: state.goal,
+        requireReview: policy.required,
+        requireReviewSource: policy.source,
         runnable: countWaveRunnable(state),
         totals: snapshot(state).totals,
       };
@@ -291,7 +353,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         : "";
     emit(
       res,
-      `[SWARM_JOINED] agent=${res.agent} role=${res.role} swarm=${res.swarm} project=${res.project || "-"}\nGoal: ${res.goal || "(none)"}\nTasks: ${res.totals.done}/${res.totals.tasks} done, ${res.totals.inProgress} in_progress, ${res.runnable} runnable_todo${nameHint}`,
+      `[SWARM_JOINED] agent=${res.agent} role=${res.role} swarm=${res.swarm} project=${res.project || "-"}\nGoal: ${res.goal || "(none)"}\nRequireReview: ${res.requireReview ? `ON (${res.requireReviewSource})` : "OFF"}\nTasks: ${res.totals.done}/${res.totals.tasks} done, ${res.totals.inProgress} in_progress, ${res.runnable} runnable_todo${nameHint}`,
     );
     return 0;
   }
@@ -301,7 +363,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const snap = snapshot(state);
     const runnable = countWaveRunnable(state);
     const lines = [
-      `Swarm "${snap.swarm}" (${snap.project || "global"}) — ${snap.totals.percent}% (${snap.totals.done}/${snap.totals.tasks} done, ${snap.totals.inProgress} moving, ${snap.totals.review} review, ${runnable} runnable, ${snap.totals.blocked} blocked)`,
+      `Swarm "${snap.swarm}" (${snap.project || "global"}) — ${snap.totals.percent}% (${snap.totals.done}/${snap.totals.tasks} done, ${snap.totals.inProgress} moving, ${snap.totals.review} review, ${runnable} runnable, ${snap.totals.blocked} blocked)${snap.requireReview ? ` [require-review: ON/${snap.requireReviewSource}]` : ""}`,
       `Goal: ${snap.goal || "(none)"}`,
     ];
     if (snap.tasks.length) {
@@ -311,7 +373,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         const depStr = t.dependsOn.length ? ` deps:${t.dependsOn.map((d) => `#${d}`).join(",")}` : "";
         const own = t.assignee ? ` @${t.assignee}` : "";
         const wait = t.waitingOnDeps ? " (waiting deps)" : "";
-        lines.push(`  #${t.id} [${t.status}${t.status === "in_progress" ? ` ${t.progress}%` : ""}] ${t.title}${own}${depStr}${wait}`);
+        const rev = t.review ? ` [review:${t.review.verdict}]` : "";
+        lines.push(`  #${t.id} [${t.status}${t.status === "in_progress" ? ` ${t.progress}%` : ""}] ${t.title}${own}${depStr}${wait}${rev}`);
       }
     }
     if (snap.locks.length) {
@@ -412,6 +475,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       const msgs = takeUnread(state, agent);
 
       const busy = state.tasks.find((t) => t.assignee === agent && t.status === "in_progress");
+      const policy = reviewPolicy(state);
       if (busy) {
         return {
           status: "ALREADY_IN_PROGRESS",
@@ -419,6 +483,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           notes: state.notes,
           locks: state.locks,
           messages: msgs,
+          requireReview: policy.required,
+          requireReviewSource: policy.source,
         };
       }
 
@@ -461,13 +527,13 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         notes: state.notes,
         locks: state.locks,
         messages: msgs,
+        requireReview: policy.required,
+        requireReviewSource: policy.source,
       };
     });
 
     if (res.status === "IDLE") {
-      const msgBlock = res.messages.length
-        ? "\nUnread messages:\n" + res.messages.map((m) => `  #${m.id} [${m.from}]: ${m.content}`).join("\n")
-        : "";
+      const msgBlock = formatUnreadBlock(res.messages);
       emit(
         { ...res, instruction: "STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT loop or poll." },
         `[SWARM_IDLE] No runnable tasks available on "${swarm}" (${res.totals.done}/${res.totals.tasks} done, ${res.totals.inProgress} in_progress, ${res.waitingDeps} waiting_deps).${msgBlock}\nACTION REQUIRED: STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT loop, sleep, or poll.`,
@@ -475,12 +541,13 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       return 0;
     }
 
-    const msgBlock = res.messages.length
-      ? "\nUnread messages:\n" + res.messages.map((m) => `  #${m.id} [${m.from}]: ${m.content}`).join("\n")
+    const msgBlock = formatUnreadBlock(res.messages);
+    const reviewBlock = res.requireReview
+      ? `\nREVIEW GATE: REQUIRED (${res.requireReviewSource}) — Before \`swarmctl done --status done\`, you MUST invoke an independent read-only reviewer subagent and pass \`--review PASS --review-ref <subagent_conversation_id>\` (or \`PASS_WITH_MINOR_FIXES\` after fixing Minor items and re-running gates). Closeout without valid review credentials will be rejected (exit 1).`
       : "";
     emit(
       res,
-      `[SWARM_${res.status}]\n${fmtTaskBlock(res.task, res.notes, res.locks)}${msgBlock}`,
+      `[SWARM_${res.status}]\n${fmtTaskBlock(res.task, res.notes, res.locks)}${reviewBlock}${msgBlock}`,
     );
     return 0;
   }
@@ -524,7 +591,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
             : `${agent} locked ${k}`,
         );
       }
-      return { ok: true, locked: keys, sharedWith: crossBoardConflicts };
+      const msgs = takeUnread(state, agent);
+      return { ok: true, locked: keys, sharedWith: crossBoardConflicts, messages: msgs };
     });
     if (!res.ok) {
       if (res.crossBoardConflicts?.length) {
@@ -549,7 +617,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const sharedNote = res.sharedWith?.length
       ? ` (shared-override with ${res.sharedWith.map((c) => `${c.swarm}/${c.by}`).join(", ")})`
       : "";
-    emit(res, `[SWARM_LOCKED] ${res.locked.join(", ")}${sharedNote}`);
+    emit(res, `[SWARM_LOCKED] ${res.locked.join(", ")}${sharedNote}${formatUnreadBlock(res.messages)}`);
     return 0;
   }
 
@@ -586,9 +654,10 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       if (flags.note) t.notes.push({ by: agent, at: now(), text: String(flags.note) });
       t.updatedAt = t.progressAt = now();
       pushEvent(state, agent, "task_updated", `${agent} updated #${t.id} (${t.progress}%)`);
-      return { id: t.id, progress: t.progress, eta: t.eta };
+      const msgs = takeUnread(state, agent);
+      return { id: t.id, progress: t.progress, eta: t.eta, messages: msgs };
     });
-    emit(res, `[SWARM_PROGRESS] #${res.id} ${res.progress}%${res.eta ? ` eta=${res.eta}` : ""}`);
+    emit(res, `[SWARM_PROGRESS] #${res.id} ${res.progress}%${res.eta ? ` eta=${res.eta}` : ""}${formatUnreadBlock(res.messages)}`);
     return 0;
   }
 
@@ -600,14 +669,44 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       throw new Error(`Invalid status: ${nextStatus}`);
     }
     const summary = String(flags.summary || flags.result || flags.note || "").trim();
+    const reviewVerdictRaw = flags.review != null && flags.review !== true ? String(flags.review) : "";
+    const reviewRefRaw =
+      flags["review-ref"] != null && flags["review-ref"] !== true
+        ? String(flags["review-ref"])
+        : flags.reviewer != null && flags.reviewer !== true
+          ? String(flags.reviewer)
+          : "";
+    const broadcastText = flags.broadcast != null && flags.broadcast !== true ? String(flags.broadcast).trim() : "";
+
     const res = await store.update((state) => {
-      ensureAgent(state, agent, "worker");
+      const a = ensureAgent(state, agent, "worker");
       const t = state.tasks.find((x) => x.id === taskId);
       if (!t) throw new Error(`No task #${taskId}`);
+      const policy = reviewPolicy(state);
+      const needsReviewGate = nextStatus === "done" && policy.required && String(a.role || "worker").toLowerCase() !== "reviewer";
+      let validatedReview = null;
+      if (reviewVerdictRaw || reviewRefRaw || needsReviewGate) {
+        const check = validateReviewSubmission(reviewVerdictRaw, reviewRefRaw);
+        if (!check.ok && needsReviewGate) {
+          return {
+            ok: false,
+            code: "REVIEW_REQUIRED",
+            reason: check.reason,
+            id: t.id,
+            title: t.title,
+            policy,
+          };
+        }
+        if (check.ok) {
+          validatedReview = { verdict: check.verdict, ref: check.ref, by: agent, at: now() };
+        }
+      }
+
       t.status = nextStatus;
       t.updatedAt = t.progressAt = now();
       if (nextStatus === "done") t.progress = 100;
       if (nextStatus === "todo") t.assignee = null;
+      if (validatedReview) t.review = validatedReview;
       if (summary) {
         if (nextStatus === "done" || nextStatus === "review") t.result = summary;
         else t.notes.push({ by: agent, at: now(), text: summary });
@@ -624,28 +723,82 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         }
       }
       const evType = nextStatus === "done" ? "task_done" : nextStatus === "review" ? "task_review" : nextStatus === "blocked" ? "task_blocked" : "task_todo";
-      pushEvent(state, agent, evType, `${agent} marked #${t.id} ${nextStatus}${summary ? `: ${summary.slice(0, 120)}` : ""}`);
+      pushEvent(
+        state,
+        agent,
+        evType,
+        `${agent} marked #${t.id} ${nextStatus}${validatedReview ? ` [${validatedReview.verdict}]` : ""}${summary ? `: ${summary.slice(0, 120)}` : ""}`,
+      );
+
+      // Post explicit peer broadcast (--broadcast) or automatic handoff/blocker message into Conversations
+      const autoMsgText =
+        broadcastText ||
+        (nextStatus === "todo" && summary
+          ? `[接力 #${t.id}] ${summary.slice(0, 500)}`
+          : nextStatus === "blocked" && summary
+            ? `[阻塞 #${t.id}] ${summary.slice(0, 500)}`
+            : "");
+      let broadcastedId = null;
+      if (autoMsgText) {
+        const msgId = ++state.seq.message;
+        state.messages.push({
+          id: msgId,
+          from: agent,
+          to: "*",
+          content: autoMsgText,
+          at: now(),
+          needsReply: false,
+          replyTo: null,
+          repliedBy: [],
+        });
+        pushEvent(state, agent, "message", `${agent} -> all: ${autoMsgText.slice(0, 100)}`);
+        broadcastedId = msgId;
+      }
+
+      const msgs = takeUnread(state, agent);
       const nextRunnable = runnableTasks(state, agent).length;
       if (nextRunnable === 0 || nextStatus === "todo") {
         state.agents[agent].status = "offline";
       }
       return {
+        ok: true,
         id: t.id,
         status: nextStatus,
+        review: validatedReview,
+        broadcastedId,
+        messages: msgs,
         releasedLocks: released,
         nextRunnable,
         totals: snapshot(state).totals,
       };
     });
+
+    if (!res.ok && res.code === "REVIEW_REQUIRED") {
+      emit(
+        res,
+        [
+          `[SWARM_REVIEW_REQUIRED] Refused to mark #${res.id} "${res.title}" done (${res.reason}).`,
+          `This board enforces independent read-only subagent review before closeout (source=${res.policy.source}).`,
+          `Required steps BEFORE re-running \`swarmctl done\`:`,
+          `  1. Invoke an independent read-only reviewer subagent with task AC, scoped diff/files, and Gate A/B exit codes.`,
+          `  2. Obtain VERDICT: PASS (or if PASS_WITH_MINOR_FIXES, fix Minor items locally and re-run Gate A/B).`,
+          `  3. Re-run with --review PASS --review-ref <subagent_conversation_id> (placeholders like self/none/inline are rejected).`,
+        ].join("\n"),
+      );
+      return 1;
+    }
+
     const nextHint =
       res.status === "todo"
         ? `HANDOFF_REQUEUED -> STOP THIS TURN IMMEDIATELY so a fresh clean window can claim #${res.id}.`
         : res.nextRunnable > 0
           ? `NEXT_RUNNABLE=${res.nextRunnable} (you may call 'swarmctl claim --agent ${agent}' for the next task)`
           : `NEXT_RUNNABLE=0 -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll or call \`swarmctl finish\` (manager only).`;
+    const revTag = res.review ? ` [review:${res.review.verdict} ref=${res.review.ref}]` : "";
+    const msgTag = res.broadcastedId ? ` [broadcast:#${res.broadcastedId}]` : "";
     emit(
       res,
-      `[SWARM_${res.status.toUpperCase()}] #${res.id} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}\n${nextHint}`,
+      `[SWARM_${res.status.toUpperCase()}] #${res.id}${revTag}${msgTag} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}\n${nextHint}${formatUnreadBlock(res.messages)}`,
     );
     return 0;
   }

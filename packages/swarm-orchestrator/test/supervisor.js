@@ -1344,17 +1344,53 @@ try {
           assert.equal(mOps2.managerWakeFailCount, 2);
           assert.equal(mOps2.managerCapEscalated, true);
           assert.ok(rqStore.readCards().some((c) => String(c.dedupKey || "").startsWith("mgrfail:")));
+
+          // 9) USER_KEYBOARD_ACTIVE is a polite defer: zero failCount bump, zero cooldown penalty, and runCycle skips when keyboard_active=true
+          const kbOps = rqStore.readBoardOps(rqProj, "步数误标自愈验证");
+          kbOps.managerWakeFailCount = 0;
+          kbOps.managerCapEscalated = false;
+          kbOps.managerWakeups = 0;
+          kbOps.lastManagerWakeAt = 0;
+          rqStore.writeBoardOps(rqProj, "步数误标自愈验证", kbOps);
+          let kbActiveNow = true;
+          const kbSup = new SwarmSupervisor({
+            homeDir: rqHome,
+            axConfigPath: path.join(rqHome, "no-ax.json"),
+            supervisorConfigPath: path.join(rqHome, "kb-supervisor.json"),
+            ignoreTempProjects: false,
+            listBoardsFn: () => [{ swarm: "步数误标自愈验证", project: rqProj, label: "步数误标自愈验证" }],
+            openStoreFn: async () => rqBoard,
+            launchManagerFn: async () => ({ ok: false, code: "USER_KEYBOARD_ACTIVE", message: "Keyboard active" }),
+            bridgeClient: {
+              baseUrl: "http://127.0.0.1:56433",
+              health: async () => ({ ok: true, authorized: true, launcher_lock_active: false, external_supervisor_active: true }),
+              listSidebar: async () => ({ ok: true, sidebar_partial: false, user_interacting: kbActiveNow, keyboard_active: kbActiveNow, idle_seconds: 1.2, entries: [] }),
+            },
+          });
+          kbSup.config.enabled = true;
+          kbSup.config.managerIdleWaitSec = 0;
+          const skipRes = await kbSup.runCycle({ force: false });
+          assert.equal(skipRes.skipped, "user_keyboard_active", "runCycle must defer cleanly when keyboard_active=true");
+
+          kbActiveNow = false;
+          const wakeDef = await kbSup.wakeManagerForBoard(rqProj, "步数误标自愈验证", { force: false });
+          assert.equal(wakeDef.code, "USER_KEYBOARD_ACTIVE");
+          const kbOpsAfter = rqStore.readBoardOps(rqProj, "步数误标自愈验证");
+          assert.equal(kbOpsAfter.managerWakeFailCount, 0, "USER_KEYBOARD_ACTIVE must NOT increment managerWakeFailCount");
+          assert.equal(kbOpsAfter.lastManagerWakeAt, 0, "USER_KEYBOARD_ACTIVE must NOT impose 15m failure cooldown");
         } finally {
           fs.rmSync(rqProj, { recursive: true, force: true });
           fs.rmSync(rqHome, { recursive: true, force: true });
         }
       }
 
-      // Prompt enforcement: CLI worker & closeout prompts forbid view_file and direct image checks to gbatch image
-      const wPrompt = buildWorkerLaunchPrompt({ name: "demo-w1", role: "worker", project: "/tmp/p", swarm: "demo", mode: "cli" });
+      // Prompt enforcement: CLI worker & closeout prompts forbid view_file, include review gate when requireReview=true, and document swarmctl msg
+      const wPrompt = buildWorkerLaunchPrompt({ name: "demo-w1", role: "worker", project: "/tmp/p", swarm: "demo", mode: "cli", requireReview: true });
       assert.match(wPrompt, /严禁调用内置 `view_file`/);
       assert.match(wPrompt, /gbatch image/);
       assert.match(wPrompt, /--status todo/);
+      assert.match(wPrompt, /--review PASS --review-ref/);
+      assert.match(wPrompt, /swarmctl msg/);
       const mPrompt = buildManagerCloseoutPrompt({ name: "demo-mgr-1", project: "/tmp/p", swarm: "demo" });
       assert.match(mPrompt, /禁止调用内置 `view_file`/);
       assert.match(mPrompt, /gbatch image/);

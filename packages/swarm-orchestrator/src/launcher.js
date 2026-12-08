@@ -106,7 +106,7 @@ export function buildManagerCloseoutPrompt({ name = "manager-closeout", project,
   return lines.join("\n");
 }
 
-export function buildWorkerLaunchPrompt({ name, role = "worker", project, swarm = "default", focus, mode = "mcp" }) {
+export function buildWorkerLaunchPrompt({ name, role = "worker", project, swarm = "default", focus, mode = "mcp", requireReview = false }) {
   const cleanName = normalizeWorkerName(name);
   const cleanRole = String(role || "worker").trim().toLowerCase() || "worker";
   const cleanSwarm = String(swarm || "default").trim() || "default";
@@ -129,8 +129,13 @@ export function buildWorkerLaunchPrompt({ name, role = "worker", project, swarm 
         `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> <文件路径...>\` 登记要修改的文件。`,
         `3. 严禁调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`（避免云端上传与大仓检索超时）：代码阅读/检索/改码/校验全部统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / patch / check），查看截图或图片使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
         `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把读/搜/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
-        `4. 验证通过后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --summary "<改动说明与验证退出码>"\` 提交结单，看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status blocked），禁止只写总结汇报而不结单，也不要把"运行 swarmctl status 核实结单"留作下一步。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
-        `5. 异常停靠与接力铁律（严格区分三类场景）：`,
+        `4. 结单与独立审查铁律：${
+          requireReview
+            ? `【本看板已开启强制必审门禁】本地双门禁（测试 + 静态检查）全绿后，**严禁直接结单**！必须先派发内置只读审查子代理（传入任务 AC、改动文件/diff 与真实门禁退出码）拿到 \`VERDICT: PASS\`（若为 \`PASS_WITH_MINOR_FIXES\` 则原地修完 Minor 并复跑绿灯；严禁用本窗自审顶替），随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --review PASS --review-ref <子代理会话ID> --summary "<改动说明、验证退出码与审查结论>"\` 提交结单；缺少有效 \`--review\` / \`--review-ref\` 会被直接拒单（exit 1）。`
+            : `验证通过后，若看板说明/技能要求独立审查（或 \`claim\` 输出提示 \`REVIEW GATE: REQUIRED\`），须先派发内置只读子代理审查拿到 \`VERDICT: PASS\`（或修完 Minor 复跑绿灯）并带 \`--review PASS --review-ref <子代理会话ID>\`；随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --summary "<改动说明与验证退出码>"\` 提交结单。`
+        }看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status todo/blocked），禁止只写总结汇报而不结单。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
+        `5. 跨代理协作消息（保持看板 Conversations 有效互通）：改动公共接口/Schema/导出符号、踩到影响并行或下游任务的坑、或需要给后续波次留交接提醒时，运行 \`/opt/homebrew/bin/swarmctl msg${baseFlags} --to "*" --text "<简短契约/踩坑提醒>"\`（或在结单时直接附带 \`--broadcast "<提醒>"\`）；\`claim\` / \`lock\` / \`progress\` 输出中若附带 \`Unread messages\`，必须优先阅读并遵守队友约定。`,
+        `6. 异常停靠与接力铁律（严格区分三类场景）：`,
         `   - 本机命令通道临时断连，或窗口仍健康仅触及单回合 120 步上限 → 保持 \`in_progress\`（不要解锁、不要标 blocked），简洁列出检查点并请回复「继续」由 Supervisor 原地续跑；`,
         `   - 上下文已压缩/过长触顶，或触发单会话策略误拦（POLICY_DECISION_DENY）需要换干净新窗接力 → 执行 \`swarmctl done${baseFlags} --task <id> --status todo --summary "【检查点接力】已完成... / 剩余..."\`（自动释放锁并退回 todo，Supervisor 将自动开干净新窗无缝续接；严禁对此类步数/换窗交接标 \`--status blocked\`！）；`,
         `   - 仅当遇到真实外部阻塞（需求/架构分歧需人工决策、无法安全合并的实质冲突、外部凭证/服务缺失）时，才使用 \`swarmctl done${baseFlags} --task <id> --status blocked --summary "..."\`。`,
@@ -181,6 +186,8 @@ export function remediationForCode(code) {
     case "FRONTMOST_CHECK_FAILED":
     case "FRONTMOST_LOST":
       return "Do not switch apps while launching (takes ~1–2s); aborted safely so nothing was pasted into another app.";
+    case "USER_KEYBOARD_ACTIVE":
+      return "Keyboard activity was detected (key held down or input within 5s); deferred automatically so typing or voice push-to-talk is never interrupted.";
     default:
       return null;
   }
@@ -285,6 +292,8 @@ export async function launchDesktopWorkers({
   autoRename = false,
   requireTaskMode = true,
   returnToPreviousChat = true,
+  requireReview = false,
+  ignoreKeyboardGuard = false,
   dryRun = false,
   binPath = process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN,
   runBinary = null,
@@ -314,6 +323,7 @@ export async function launchDesktopWorkers({
       swarm,
       focus: w?.focus,
       mode: w?.mode || mode,
+      requireReview: w?.requireReview ?? requireReview,
     });
     return { name, role, prompt };
   });
@@ -370,6 +380,7 @@ export async function launchDesktopWorkers({
     returnToPreviousChat: Boolean(returnToPreviousChat),
     projectBasename: project ? path.basename(project) : null,
     projectPath: project ? path.resolve(project) : null,
+    ignoreKeyboardGuard: Boolean(ignoreKeyboardGuard),
     dryRun: Boolean(dryRun),
   };
 
@@ -418,6 +429,7 @@ export async function launchManagerCloseoutWindow({
   autoRename = false,
   requireTaskMode = true,
   returnToPreviousChat = true,
+  ignoreKeyboardGuard = false,
   dryRun = false,
   binPath = process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN,
   runBinary = null,
@@ -469,6 +481,7 @@ export async function launchManagerCloseoutWindow({
     returnToPreviousChat: Boolean(returnToPreviousChat),
     projectBasename: project ? path.basename(project) : null,
     projectPath: project ? path.resolve(project) : null,
+    ignoreKeyboardGuard: Boolean(ignoreKeyboardGuard),
     dryRun: Boolean(dryRun),
   };
 

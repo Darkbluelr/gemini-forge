@@ -33,6 +33,7 @@ import {
   isWaiting,
   projectPath,
   returnStalledTasks,
+  reviewPolicy,
   sameProject,
   startRound,
 } from "./board.js";
@@ -253,12 +254,16 @@ export function snapshot(state, live = null) {
   const percent = liveTasks.length
     ? Math.round(liveTasks.reduce((n, t) => n + (credit[t.status] ?? (t.status === "in_progress" ? t.progress || 0 : 0)), 0) / liveTasks.length)
     : 0;
+  const policy = reviewPolicy(state);
   return {
     swarm: state.swarm,
     goal: state.goal,
     project: state.project || null,
     round: state.round || 1,
     finished: !!state.finishedAt,
+    requireReview: policy.required,
+    requireReviewSource: policy.source,
+    requireReviewExplicit: policy.explicit,
     updatedAt: state.events.at(-1)?.at || state.createdAt,
     totals: { tasks: liveTasks.length, done: count("done"), review: count("review"), inProgress: count("in_progress"), todo: count("todo"), blocked: count("blocked"), percent },
     createdAt: state.createdAt,
@@ -299,6 +304,7 @@ export function snapshot(state, live = null) {
       dependsOn: t.dependsOn,
       waitingOnDeps: t.status === "todo" && !depsDone(state, t),
       result: t.result,
+      review: t.review || null,
       files: t.files || [],
       notes: t.notes,
       createdAt: t.createdAt,

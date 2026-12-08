@@ -490,6 +490,119 @@ try {
     }
   }
 
+  // ---- Review Hard Gate, Dashboard Require-Review Toggle, and Inter-Agent Messaging ----
+  {
+    const revBase = ["--project", proj, "--swarm", "review-gate-demo"];
+    assert.equal((await ctl(["join", ...revBase, "--agent", "mgr", "--role", "manager", "--goal", "Review gate E2E"])).code, 0);
+    assert.equal((await ctl(["create", ...revBase, "--agent", "mgr", "--title", "Implement feature X"])).code, 0);
+    assert.equal((await ctl(["create", ...revBase, "--agent", "mgr", "--title", "Downstream feature Y", "--depends", "1"])).code, 0);
+
+    // 1) Auto-detection from shared board notes enables review gate automatically
+    assert.equal(
+      (await ctl(["note-set", ...revBase, "--agent", "mgr", "--key", "00_rules", "--value", "All workers must run 只读子代理审查 before done."])).code,
+      0,
+    );
+    const cfgAuto = await ctl(["config", ...revBase, "--json"]);
+    assert.equal(cfgAuto.code, 0);
+    assert.equal(JSON.parse(cfgAuto.out).requireReview, true);
+    assert.equal(JSON.parse(cfgAuto.out).requireReviewSource, "notes");
+
+    // 2) Claim shows REVIEW GATE: REQUIRED
+    const claim1 = await ctl(["claim", ...revBase, "--agent", "w1"]);
+    assert.equal(claim1.code, 0);
+    assert.match(claim1.out, /REVIEW GATE: REQUIRED/);
+    assert.equal((await ctl(["lock", ...revBase, "--agent", "w1", "--task", "1", "src/x.js"])).code, 0);
+
+    // 3) Attempting done without --review or with self placeholder -> REJECTED (exit 1), locks preserved!
+    const rejMissing = await ctl(["done", ...revBase, "--agent", "w1", "--task", "1", "--summary", "tests green"]);
+    assert.equal(rejMissing.code, 1);
+    assert.match(rejMissing.out, /\[SWARM_REVIEW_REQUIRED\]/);
+
+    const rejSelf = await ctl(["done", ...revBase, "--agent", "w1", "--task", "1", "--review", "PASS", "--review-ref", "self", "--summary", "self reviewed"]);
+    assert.equal(rejSelf.code, 1);
+    assert.match(rejSelf.out, /\[SWARM_REVIEW_REQUIRED\]/);
+
+    // Verify task is still in_progress and lock is still held
+    const stMid = JSON.parse((await ctl(["status", ...revBase, "--json"])).out);
+    assert.equal(stMid.tasks.find((t) => t.id === 1).status, "in_progress");
+    assert.equal(stMid.locks.length, 1);
+
+    // 4) Peer broadcast piggyback: another worker broadcasts while w1 is working -> w1 receives on `progress`!
+    assert.equal((await ctl(["msg", ...revBase, "--agent", "mgr", "--to", "*", "--text", "API schema v2 frozen"])).code, 0);
+    const prog1 = await ctl(["progress", ...revBase, "--agent", "w1", "--task", "1", "--pct", "80"]);
+    assert.equal(prog1.code, 0);
+    assert.match(prog1.out, /API schema v2 frozen/);
+
+    // 5) Valid --review PASS --review-ref + --broadcast succeeds, persists t.review, and delivers broadcast to next worker!
+    const okDone = await ctl([
+      "done", ...revBase, "--agent", "w1", "--task", "1",
+      "--review", "PASS",
+      "--review-ref", "subagent-conv-99ab12",
+      "--broadcast", "Exported helper buildX() in src/x.js for #2",
+      "--summary", "Done and reviewed",
+    ]);
+    assert.equal(okDone.code, 0);
+    assert.match(okDone.out, /\[SWARM_DONE\] #1 \[review:PASS ref=subagent-conv-99ab12\] \[broadcast:#2\]/);
+
+    const claim2 = await ctl(["claim", ...revBase, "--agent", "w2"]);
+    assert.equal(claim2.code, 0);
+    assert.match(claim2.out, /Exported helper buildX\(\) in src\/x\.js for #2/);
+
+    // 6) Checkpoint handoff (`--status todo`) auto-posts a handoff message into Conversations
+    const handoff2 = await ctl(["done", ...revBase, "--agent", "w2", "--task", "2", "--status", "todo", "--summary", "Half done, remaining unit test"]);
+    assert.equal(handoff2.code, 0);
+    assert.match(handoff2.out, /\[broadcast:#3\]/);
+    const claim2b = await ctl(["claim", ...revBase, "--agent", "w3"]);
+    assert.equal(claim2b.code, 0);
+    assert.match(claim2b.out, /\[接力 #2\] Half done, remaining unit test/);
+
+    // 7) Dashboard HTML has #requireReviewBtn (and NO #launchRole dropdown), and POST /api/board/require-review toggles policy
+    const srvInfo2 = await createDashboardServer({
+      port: 0,
+      enableWatcher: false,
+      enableSupervisor: false,
+    });
+    try {
+      await new Promise((r) => srvInfo2.server.listen(0, "127.0.0.1", r));
+      const addr = srvInfo2.server.address();
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+      const html = await (await fetch(baseUrl + "/")).text();
+      assert.match(html, /id="requireReviewBtn"/, "Dashboard must expose Require Review toggle");
+      assert.ok(!html.includes('id="launchRole"'), "Obsolete Worker/Reviewer role dropdown must be removed");
+      const csrf = html.match(/const CSRF = "([^"]+)"/)?.[1];
+      assert.ok(csrf);
+
+      // Explicitly disable requireReview via Dashboard endpoint
+      const toggleOff = await (await fetch(baseUrl + "/api/board/require-review", {
+        method: "POST",
+        headers: { "content-type": "application/json", "origin": baseUrl, "x-swarm-token": csrf },
+        body: JSON.stringify({ swarm: "review-gate-demo", project: proj, enabled: false }),
+      })).json();
+      assert.equal(toggleOff.ok, true);
+      assert.equal(toggleOff.requireReview, false);
+      assert.equal(toggleOff.requireReviewSource, "explicit");
+
+      // Now w3 can close #2 without --review because explicit toggle overrides notes
+      const doneNoRev = await ctl(["done", ...revBase, "--agent", "w3", "--task", "2", "--summary", "finished without gate"]);
+      assert.equal(doneNoRev.code, 0);
+
+      // Re-enable via Dashboard endpoint and confirm /api exposes requireReview + task #1 review record
+      const toggleOn = await (await fetch(baseUrl + "/api/board/require-review", {
+        method: "POST",
+        headers: { "content-type": "application/json", "origin": baseUrl, "x-swarm-token": csrf },
+        body: JSON.stringify({ swarm: "review-gate-demo", project: proj, enabled: true }),
+      })).json();
+      assert.equal(toggleOn.requireReview, true);
+
+      const apiSnap = await (await fetch(`${baseUrl}/api?swarm=review-gate-demo&project=${encodeURIComponent(proj)}`)).json();
+      assert.equal(apiSnap.requireReview, true);
+      assert.equal(apiSnap.tasks.find((t) => t.id === 1).review?.verdict, "PASS");
+      assert.equal(apiSnap.tasks.find((t) => t.id === 1).review?.ref, "subagent-conv-99ab12");
+    } finally {
+      srvInfo2.server.close();
+    }
+  }
+
   console.log("swarmctl & dashboard launch tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

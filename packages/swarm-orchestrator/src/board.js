@@ -172,3 +172,59 @@ export function changedFiles(state, task) {
   const covered = (f) => othersLocked.some((p) => f === p || f.startsWith(`${p}/`));
   return [...new Set([...own, ...found])].filter((f) => f && !covered(f)).sort().slice(0, 100);
 }
+
+export const REVIEW_VERDICTS = ["PASS", "PASS_WITH_MINOR_FIXES"];
+
+const NOTE_REVIEW_HINT_RE =
+  /require_subagent_review|subagent_review_required|read-only subagent review|只读子代理审查|独立只读审查|独立审查|invoke_subagent/i;
+
+const INVALID_REVIEW_REF_RE =
+  /^(?:self|none|null|n\/a|na|skip|skipped|inline|local|manual|todo|tbd|fake|dummy|ok|pass|true|yes|myself|me|-+|_+)$/i;
+
+/**
+ * Resolve whether independent read-only subagent review is enforced before `done`.
+ * Explicit board toggle (`state.requireReview === true|false`) always takes precedence;
+ * when unset, falls back to detecting review directives in shared board notes.
+ */
+export function reviewPolicy(state) {
+  if (typeof state?.requireReview === "boolean") {
+    return {
+      required: state.requireReview,
+      source: "explicit",
+      explicit: state.requireReview,
+    };
+  }
+  const notes = state?.notes || {};
+  for (const [k, entry] of Object.entries(notes)) {
+    const val = typeof entry === "string" ? entry : String(entry?.value || "");
+    if (NOTE_REVIEW_HINT_RE.test(k) || NOTE_REVIEW_HINT_RE.test(val)) {
+      return { required: true, source: "notes", explicit: null };
+    }
+  }
+  return { required: false, source: "default", explicit: null };
+}
+
+export function isReviewRequired(state) {
+  return reviewPolicy(state).required;
+}
+
+export function validateReviewSubmission(verdictRaw, refRaw) {
+  const verdict = String(verdictRaw || "").trim().toUpperCase();
+  if (!REVIEW_VERDICTS.includes(verdict)) {
+    return {
+      ok: false,
+      reason: verdict
+        ? `Invalid --review verdict "${verdict}". Must be PASS or PASS_WITH_MINOR_FIXES.`
+        : "Missing --review <PASS|PASS_WITH_MINOR_FIXES>.",
+    };
+  }
+  const ref = String(refRaw || "").trim();
+  if (ref.length < 3 || INVALID_REVIEW_REF_RE.test(ref)) {
+    return {
+      ok: false,
+      reason:
+        "Missing valid --review-ref <subagent_conversation_id> (self/none/inline placeholders are rejected).",
+    };
+  }
+  return { ok: true, verdict, ref };
+}

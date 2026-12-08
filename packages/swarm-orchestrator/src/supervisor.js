@@ -15,6 +15,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SwarmStore, followMove, listProjects, listSwarms, pushEvent, swarmHome } from "./store.js";
+import { isReviewRequired } from "./board.js";
 import {
   launchDesktopWorkers,
   launchManagerCloseoutWindow,
@@ -1717,6 +1718,7 @@ export class SwarmSupervisor {
         autoSend: true,
         autoRename: false,
         returnToPreviousChat: true,
+        ignoreKeyboardGuard: Boolean(force),
       });
       if (res.ok) {
         const doneAt = Date.now();
@@ -1737,6 +1739,9 @@ export class SwarmSupervisor {
           summary: `已拉起终验 Manager「${mgrName}」(${customReason})`,
         });
         this.notifyFn(`Supervisor · 已唤醒终验 Manager`, `看板「${state.swarm || swarm}」已开启 ${mgrName} 执行最后核查与结项。`);
+      } else if (res.code === "USER_KEYBOARD_ACTIVE") {
+        // Polite defer: keyboard is active (held key or input within 5s); never penalize fail count or cooldown.
+        this._noteSkip("user_keyboard_active");
       } else {
         const failAt = Date.now();
         ops.lastManagerWakeAt = failAt;
@@ -1946,6 +1951,7 @@ export class SwarmSupervisor {
         autoSend: true,
         autoRename: false,
         returnToPreviousChat: true,
+        requireReview: isReviewRequired(state),
       });
       if (res.ok) {
         const doneAt = Date.now();
@@ -1999,6 +2005,7 @@ export class SwarmSupervisor {
       let sidebarPartial = false;
       let sidebarErr = null;
       let userInteracting = false;
+      let keyboardActive = false;
       let idleSeconds = 999;
       if (bridgeReady) {
         const sb = await this.bridge.listSidebar({ allowScroll: false });
@@ -2009,6 +2016,7 @@ export class SwarmSupervisor {
           this.lastSidebarEntries = sb.entries;
           this.lastSidebarAt = Date.now();
           userInteracting = Boolean(sb.user_interacting);
+          keyboardActive = Boolean(sb.keyboard_active);
           idleSeconds = Number(sb.idle_seconds ?? 999);
         } else {
           sidebarErr = sb?.error || "sidebar_read_failed";
@@ -2084,9 +2092,10 @@ export class SwarmSupervisor {
       if (health.launcher_lock_active || this.isLaunchBusyFn()) {
         return { ok: true, skipped: "launcher_busy" };
       }
-      if (!force && userInteracting) {
-        this._noteSkip("user_interacting_gemini");
-        return { ok: true, skipped: "user_active" };
+      if (!force && (userInteracting || keyboardActive)) {
+        const reason = keyboardActive ? "user_keyboard_active" : "user_interacting_gemini";
+        this._noteSkip(reason);
+        return { ok: true, skipped: keyboardActive ? "user_keyboard_active" : "user_active" };
       }
       // Background AX inspect / reply never steals focus, so global keyboard activity in OTHER apps must not starve
       // the supervisor. Only foreground window launching (which briefly activates Gemini) requires global idle time.
@@ -2878,6 +2887,7 @@ export class SwarmSupervisor {
               autoSend: true,
               autoRename: false,
               returnToPreviousChat: true,
+              requireReview: isReviewRequired(state),
             });
             const doneAt = Date.now();
             if (res.ok) {
@@ -2896,6 +2906,9 @@ export class SwarmSupervisor {
                 summary: `新波次已解锁 (${effectiveRunnable} 项待领)，自动开干净新窗「${nextName}」接力`,
               });
               acted = true;
+            } else if (res.code === "USER_KEYBOARD_ACTIVE") {
+              // Polite defer when keyboard is active; do not burn respawn cooldown or log failure.
+              this._noteSkip("user_keyboard_active");
             } else {
               ops.lastRespawnAt = doneAt;
               this.store.writeBoardOps(proj, sw, ops);

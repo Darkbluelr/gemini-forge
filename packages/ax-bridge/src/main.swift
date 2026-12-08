@@ -1828,10 +1828,105 @@ enum AXHelper {
         return nil
     }
 
-    /// 获取距离最近一次任意键鼠操作（含键盘、左/右键点击、拖拽、鼠标移动、滚轮/触控板滚动）的秒数
+    private static let stuckKeysLock = NSLock()
+    private static var baselineStuckKeys: Set<CGKeyCode> = []
+    private static var baselineInitialized = false
+    private static let keyboardEventTypes: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
+    // 仅检测主动按住的修饰键（排除 CapsLock 与小键盘锁定标志）
+    private static let activeModifierMask: CGEventFlags = [
+        .maskShift,
+        .maskControl,
+        .maskAlternate,
+        .maskCommand,
+        .maskSecondaryFn
+    ]
+    // 排除 CapsLock(57) 与已由 flagsState 覆盖的纯修饰键码
+    private static let nonModifierKeyCodes: [CGKeyCode] = (0..<128).compactMap { raw in
+        let code = CGKeyCode(raw)
+        if code == 57 || (code >= 54 && code <= 63) { return nil }
+        return code
+    }
+
+    /// 获取距离最近一次全局键盘事件（按键按下、抬起、修饰键变化）的秒数
+    static func secondsSinceLastKeyboardInput() -> TimeInterval {
+        var minIdle: TimeInterval = .greatestFiniteMagnitude
+        for ev in keyboardEventTypes {
+            let s = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: ev)
+            if s >= 0 && s < minIdle {
+                minIdle = s
+            }
+        }
+        return minIdle == .greatestFiniteMagnitude ? 9999.0 : minIdle
+    }
+
+    private static func probeRawPressedNonModifierKeys() -> Set<CGKeyCode> {
+        var pressed = Set<CGKeyCode>()
+        for code in nonModifierKeyCodes {
+            if CGEventSource.keyState(.hidSystemState, key: code) {
+                pressed.insert(code)
+            }
+        }
+        return pressed
+    }
+
+    /// 自校准硬件幽灵粘滞键（如长期常置 true 的小键盘键码），防止错误永久锁死自动点击；
+    /// 若某键之后恢复 false，会自动从基线移除，确保真实长按（如语音说话按住按键）100% 生效。
+    private static func inspectActiveNonModifierKeys() -> (active: Set<CGKeyCode>, stuckBaseline: Set<CGKeyCode>) {
+        let kbIdle = secondsSinceLastKeyboardInput()
+        let rawPressed = probeRawPressedNonModifierKeys()
+        stuckKeysLock.lock()
+        defer { stuckKeysLock.unlock() }
+        baselineStuckKeys = baselineStuckKeys.intersection(rawPressed)
+        if !baselineInitialized {
+            if kbIdle >= 3.0 {
+                baselineStuckKeys.formUnion(rawPressed)
+            }
+            baselineInitialized = true
+        } else if kbIdle >= 60.0 && !rawPressed.isEmpty {
+            baselineStuckKeys.formUnion(rawPressed)
+        }
+        let active = rawPressed.subtracting(baselineStuckKeys)
+        return (active, baselineStuckKeys)
+    }
+
+    /// 返回当前校准出的幽灵粘滞键码 CSV（供子进程 swarm-window-launcher 继承校准基线）
+    static func stuckKeyCodesCSV() -> String {
+        let (_, baseline) = inspectActiveNonModifierKeys()
+        return baseline.sorted().map { String($0) }.joined(separator: ",")
+    }
+
+    /// 检测全局是否有任意按键正在被按住（含语音说话长按修饰键或普通键）
+    static func isAnyKeyActivelyHeld() -> Bool {
+        let flags = CGEventSource.flagsState(.hidSystemState)
+        if !flags.intersection(activeModifierMask).isEmpty {
+            return true
+        }
+        let (activeKeys, _) = inspectActiveNonModifierKeys()
+        if !activeKeys.isEmpty {
+            let sinceKeyDown = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+            if sinceKeyDown >= 0 && sinceKeyDown < 180.0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 全局键盘静默护栏：无论当前前台是哪个 App，只要有按键正被按住或 graceSeconds 秒内有过键盘动静即返回 true
+    static func isKeyboardActive(graceSeconds: TimeInterval = 5.0) -> Bool {
+        if isAnyKeyActivelyHeld() {
+            return true
+        }
+        return secondsSinceLastKeyboardInput() < max(0.0, graceSeconds)
+    }
+
+    /// 获取距离最近一次任意键鼠操作（含按键按住、键盘按下/抬起、修饰键、左/右键点击、拖拽、鼠标移动、滚轮/触控板滚动）的秒数
     static func secondsSinceLastUserInput() -> TimeInterval {
+        if isAnyKeyActivelyHeld() {
+            return 0.0
+        }
         let eventTypes: [CGEventType] = [
             .keyDown,
+            .keyUp,
             .flagsChanged,
             .leftMouseDown,
             .leftMouseUp,
@@ -4446,8 +4541,9 @@ final class AppWatcher {
                   let toggleBtn = sidebarToggleBtn {
             let now = Date()
             let userIdleSec = AXHelper.secondsSinceLastUserInput()
+            let kbActive = AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds())
             let cooldownOk = now.timeIntervalSince(lastSidebarAutoExpandTime) >= 30.0
-            let canExpand = (!previouslyHadSidebar || userIdleSec >= 5.0) && sidebarAutoExpandAttempts < 1 && cooldownOk
+            let canExpand = !kbActive && (!previouslyHadSidebar || userIdleSec >= 5.0) && sidebarAutoExpandAttempts < 1 && cooldownOk
             if canExpand {
                 lastSidebarAutoExpandTime = now
                 sidebarAutoExpandAttempts += 1
@@ -4834,8 +4930,15 @@ final class AppWatcher {
         return AXHelper.windowTitleMatchesConversation(convTitle: convTitle, windowTitles: windowTitles)
     }
 
-    /// 判断用户当前是否正在操作鼠标/键盘与目标应用交互（含前台活跃或鼠标悬停在未激活窗口上滚动/移动）
+    private func keyboardGuardSeconds() -> TimeInterval {
+        return max(5.0, Double(max(0, config.idleBeforeSwitchMs)) / 1000.0)
+    }
+
+    /// 判断用户当前是否正在操作键盘（全局任意 App）或与目标应用进行鼠标/触控板交互
     private func isUserActivelyInteracting(with candidateWindows: [AXUIElement]) -> Bool {
+        if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
+            return true
+        }
         guard config.idleBeforeSwitchMs > 0 else { return false }
         let isTouchingApp = app.isActive || AXHelper.isCursorOverAnyWindow(candidateWindows)
         guard isTouchingApp else { return false }
@@ -5094,6 +5197,14 @@ final class AppWatcher {
             return .acted
         }
 
+        // 全局键盘护栏：只要用户正按住任意键或 5 秒内有键盘活动，延后自动点击（不抢焦点、不打断输入/语音按键）
+        if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 1200)
+            }
+            return .waitingDelay
+        }
+
         // 仅当按钮不在当前窗口可见区域内时才调用 AXScrollToVisible，避免打扰已可见的 SwiftUI 按钮；滚入后留 50ms 稳定布局
         let alreadyVisibleInWindow: Bool = {
             guard let wf = windowFrame, let bf = buttonFrame, bf.width > 1, bf.height > 1 else { return false }
@@ -5262,6 +5373,14 @@ final class AppWatcher {
             Logger.log("DRY-RUN", "[\(decision.tier)] 模拟点击澄清提问 \(actionTag) (trigger=\(reason)) | 问题: \(card.questionText.prefix(160))")
             onEvent("DRY-RUN", "演练选择\(actionTag)", nil)
             return .acted
+        }
+
+        // 全局键盘护栏：有按键按下或 5 秒内有键盘输入时延后点击澄清选项
+        if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 1200)
+            }
+            return .waitingDelay
         }
 
         _ = AXUIElementPerformAction(targetButton, "AXScrollToVisible" as CFString)
@@ -5498,8 +5617,9 @@ final class AppWatcher {
             let cacheAge = Date().timeIntervalSince(updatedAt)
             if !cached.isEmpty && cacheAge <= 12.0 {
                 let idleSec = AXHelper.secondsSinceLastUserInput()
+                let kbActive = AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds())
                 let launcherBusy = SwarmLauncherLock.isActive()
-                let userInteracting = (config.idleBeforeSwitchMs > 0) && app.isActive && Int(idleSec * 1000.0) < config.idleBeforeSwitchMs
+                let userInteracting = kbActive || ((config.idleBeforeSwitchMs > 0) && app.isActive && Int(idleSec * 1000.0) < config.idleBeforeSwitchMs)
                 return BridgeResponse(statusCode: 200, body: [
                     "ok": true,
                     "cached": true,
@@ -5508,6 +5628,7 @@ final class AppWatcher {
                     "open_conversation_id": openIdCached,
                     "open_conversation_title": String(openTitleCached.prefix(160)),
                     "user_interacting": userInteracting,
+                    "keyboard_active": kbActive,
                     "idle_seconds": round(idleSec * 10.0) / 10.0,
                     "launcher_lock_active": launcherBusy,
                     "entries": cached.prefix(50).map { self.serializeSidebarEntry($0) }
@@ -5552,6 +5673,7 @@ final class AppWatcher {
                 self.uiLock.unlock()
             }
 
+            let kbActive = AXHelper.isKeyboardActive(graceSeconds: self.keyboardGuardSeconds())
             return BridgeResponse(statusCode: 200, body: [
                 "ok": true,
                 "cached": false,
@@ -5559,6 +5681,7 @@ final class AppWatcher {
                 "open_conversation_id": openId ?? "",
                 "open_conversation_title": String(openTitle.prefix(160)),
                 "user_interacting": userInteracting,
+                "keyboard_active": kbActive,
                 "idle_seconds": round(idleSec * 10.0) / 10.0,
                 "launcher_lock_active": launcherBusy,
                 "entries": scanned.entries.prefix(60).map { self.serializeSidebarEntry($0.info) }
@@ -5948,11 +6071,25 @@ final class ProcessMonitor {
             return BridgeResponse(statusCode: 400, body: ["ok": false, "code": "INVALID_PAYLOAD", "message": "failed to encode launch payload"])
         }
 
+        let ignoreKeyboardGuard = parseBoolArg(body, key: "ignoreKeyboardGuard", defaultVal: false)
+            || parseBoolArg(body, key: "force", defaultVal: false)
+        if !ignoreKeyboardGuard && AXHelper.isKeyboardActive(graceSeconds: 5.0) {
+            return BridgeResponse(statusCode: 409, body: [
+                "ok": false,
+                "code": "USER_KEYBOARD_ACTIVE",
+                "message": "检测到键盘有按键按下或 5 秒内有键盘活动，已延后拉起窗口防打断输入"
+            ])
+        }
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
         proc.arguments = ["--launch"]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["SWARM_STUCK_KEYCODES"] = AXHelper.stuckKeyCodesCSV()
+        if ignoreKeyboardGuard {
+            env["SWARM_IGNORE_KEYBOARD_GUARD"] = "1"
+        }
         proc.environment = env
 
         let stdinPipe = Pipe()
