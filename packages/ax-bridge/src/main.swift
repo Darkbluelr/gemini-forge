@@ -1878,9 +1878,7 @@ enum AXHelper {
         defer { stuckKeysLock.unlock() }
         baselineStuckKeys = baselineStuckKeys.intersection(rawPressed)
         if !baselineInitialized {
-            if kbIdle >= 3.0 {
-                baselineStuckKeys.formUnion(rawPressed)
-            }
+            baselineStuckKeys.formUnion(rawPressed)
             baselineInitialized = true
         } else if kbIdle >= 60.0 && !rawPressed.isEmpty {
             baselineStuckKeys.formUnion(rawPressed)
@@ -4702,6 +4700,9 @@ final class AppWatcher {
                 Logger.log("QUARANTINE", "红旗会话「\(active.title)」(\(active.id)) 触发安全拦截，已暂缓自动切换直至你处理完红旗消失。")
                 activeSwitchedConversation = nil
                 updateUISnapshot(currentOpenId: nil, currentOpenTitle: nil, titleById: nil, sidebarCollapsed: nil)
+            } else if let curOpen = openConvIdNow, !curOpen.isEmpty, curOpen != active.id {
+                // 当前视口已被用户或外部桥接切离目标红旗会话，绝不把别页未找到按钮误判为 active.id 卡死隔离
+                activeSwitchedConversation = nil
             } else if active.scansAfterSwitch == 0 && !active.scrolledToBottom {
                 // 首轮未见按钮：可能确认卡片滚出视口外，自动将主聊天区滚动到底部后再复扫！
                 if let scrollArea = mainChatScrollArea {
@@ -5172,6 +5173,12 @@ final class AppWatcher {
                 if now < readyAt {
                     return .waitingDelay
                 }
+                if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 1200)
+                    }
+                    return .waitingDelay
+                }
                 pendingDelayedClicks.removeValue(forKey: delayKey)
             } else {
                 let waitMs = (minDelayMs == maxDelayMs) ? minDelayMs : Int.random(in: minDelayMs...maxDelayMs)
@@ -5350,6 +5357,12 @@ final class AppWatcher {
         if maxDelayMs > 0 {
             if let readyAt = pendingDelayedClicks[delayKey] {
                 if now < readyAt {
+                    return .waitingDelay
+                }
+                if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 1200)
+                    }
                     return .waitingDelay
                 }
                 pendingDelayedClicks.removeValue(forKey: delayKey)
@@ -5703,6 +5716,9 @@ final class AppWatcher {
             if SwarmLauncherLock.isActive() {
                 return BridgeResponse(statusCode: 409, body: ["ok": false, "busy": "launcher_lock", "error": "swarm_launcher_active"])
             }
+            if !force && self.activeSwitchedConversation != nil {
+                return BridgeResponse(statusCode: 409, body: ["ok": false, "busy": "approval_in_progress", "error": "approval_switch_in_progress"])
+            }
             let wins = self.collectLiveWindows()
             guard !wins.isEmpty else {
                 return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "no_target_windows"])
@@ -5786,6 +5802,9 @@ final class AppWatcher {
             }
             if SwarmLauncherLock.isActive() {
                 return BridgeResponse(statusCode: 409, body: ["ok": false, "busy": "launcher_lock", "error": "swarm_launcher_active"])
+            }
+            if !force && self.activeSwitchedConversation != nil {
+                return BridgeResponse(statusCode: 409, body: ["ok": false, "busy": "approval_in_progress", "error": "approval_switch_in_progress"])
             }
             let wins = self.collectLiveWindows()
             guard !wins.isEmpty else {
@@ -5901,6 +5920,9 @@ final class AppWatcher {
             }
             if SwarmLauncherLock.isActive() {
                 return BridgeResponse(statusCode: 409, body: ["ok": false, "busy": "launcher_lock", "error": "swarm_launcher_active"])
+            }
+            if !force && self.activeSwitchedConversation != nil {
+                return BridgeResponse(statusCode: 409, body: ["ok": false, "busy": "approval_in_progress", "error": "approval_switch_in_progress"])
             }
             let wins = self.collectLiveWindows()
             guard !wins.isEmpty else {
