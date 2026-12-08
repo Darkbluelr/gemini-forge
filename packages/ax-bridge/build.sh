@@ -56,6 +56,7 @@ echo "[1/3] 编译 Swift 源码 -> ${BIN_PATH}"
 swiftc -O \
   -framework AppKit \
   -framework ApplicationServices \
+  -framework CoreAudio \
   -framework Security \
   "${PROJECT_DIR}/src/main.swift" \
   "${PROJECT_DIR}/src/SwarmAutoResume.swift" \

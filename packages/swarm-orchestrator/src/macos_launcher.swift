@@ -1,5 +1,6 @@
 import Cocoa
 import ApplicationServices
+import CoreAudio
 import Darwin
 import Foundation
 
@@ -1081,7 +1082,48 @@ func performLaunch() -> (LaunchResponse, Int32) {
         ), 1)
     }
 
+    func isAnyMicrophoneInputRunningForLaunch() -> Bool {
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &devicesAddr, 0, nil, &size) == noErr,
+              size > 0 else {
+            return false
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devicesAddr, 0, nil, &size, &devices) == noErr else {
+            return false
+        }
+        for dev in devices {
+            var inStreamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var inSize: UInt32 = 0
+            if AudioObjectGetPropertyDataSize(dev, &inStreamAddr, 0, nil, &inSize) != noErr || inSize == 0 { continue }
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var running: UInt32 = 0
+            var runSize = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(dev, &runAddr, 0, nil, &runSize, &running) == noErr && running != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     func isKeyboardActiveForLaunch(graceSeconds: TimeInterval = 5.0) -> Bool {
+        if isAnyMicrophoneInputRunningForLaunch() {
+            return true
+        }
         let modifierMask: CGEventFlags = [
             .maskShift,
             .maskControl,
@@ -1100,18 +1142,14 @@ func performLaunch() -> (LaunchResponse, Int32) {
                 return true
             }
         }
-        // Only scan non-modifier keyState when caller daemon supplies calibrated SWARM_STUCK_KEYCODES
-        // so hardware-stuck ghost keys on a host cannot trigger false 180s blocks in one-shot invocations.
+        // Scan full 0..<128 raw HID keyState (including Fn=63, CapsLock=57, modifiers) when caller daemon supplies calibrated SWARM_STUCK_KEYCODES
         if let stuckRaw = ProcessInfo.processInfo.environment["SWARM_STUCK_KEYCODES"] {
             let stuck = Set(stuckRaw.split(separator: ",").compactMap { UInt16($0.trimmingCharacters(in: .whitespaces)) }.map { CGKeyCode($0) })
-            let sinceKeyDown = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-            if sinceKeyDown >= 0 && sinceKeyDown < 180.0 {
-                for raw in 0..<128 {
-                    let code = CGKeyCode(raw)
-                    if code == 57 || (code >= 54 && code <= 63) || stuck.contains(code) { continue }
-                    if CGEventSource.keyState(.hidSystemState, key: code) {
-                        return true
-                    }
+            for raw in 0..<128 {
+                let code = CGKeyCode(raw)
+                if stuck.contains(code) { continue }
+                if CGEventSource.keyState(.hidSystemState, key: code) {
+                    return true
                 }
             }
         }

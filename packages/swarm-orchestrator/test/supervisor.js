@@ -1060,6 +1060,10 @@ try {
           true,
         );
         assert.equal(
+          isSubagentCallbackChannelDrop("当前处于子代理自动回调唤醒回合，本机命令通道暂未挂载（任务仍保持 in_progress 及文件锁）。请回复「继续」。"),
+          true,
+        );
+        assert.equal(
           isSubagentCallbackChannelDrop("Automated subagent execution update received, but local tool client:run_command is not attached."),
           true,
         );

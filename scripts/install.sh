@@ -118,6 +118,7 @@ if [[ -n "${SWIFTC_BIN}" ]]; then
   "${SWIFTC_BIN}" -O \
     -framework AppKit \
     -framework ApplicationServices \
+    -framework CoreAudio \
     "${LIB_DIR}/swarm_mcp/src/macos_launcher.swift" \
     -o "${LIB_BIN_DIR}/swarm-window-launcher"
   chmod +x "${LIB_BIN_DIR}/swarm-window-launcher"

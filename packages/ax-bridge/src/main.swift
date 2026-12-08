@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ApplicationServices
+import CoreAudio
 
 // ============================================================================
 // MARK: - 默认配置常量（实际运行优先加载同目录 config.json，支持环境变量与 CLI 参数覆盖）
@@ -1831,6 +1832,9 @@ enum AXHelper {
     private static let stuckKeysLock = NSLock()
     private static var baselineStuckKeys: Set<CGKeyCode> = []
     private static var baselineInitialized = false
+    private static let voiceLock = NSLock()
+    private static var micActiveSince: Date? = nil
+    private static var lastVoiceActiveAt: Date? = nil
     private static let keyboardEventTypes: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
     // 仅检测主动按住的修饰键（排除 CapsLock 与小键盘锁定标志）
     private static let activeModifierMask: CGEventFlags = [
@@ -1840,12 +1844,9 @@ enum AXHelper {
         .maskCommand,
         .maskSecondaryFn
     ]
-    // 排除 CapsLock(57) 与已由 flagsState 覆盖的纯修饰键码
-    private static let nonModifierKeyCodes: [CGKeyCode] = (0..<128).compactMap { raw in
-        let code = CGKeyCode(raw)
-        if code == 57 || (code >= 54 && code <= 63) { return nil }
-        return code
-    }
+    // 全量 0..<128 物理键码（含 Fn=63、CapsLock=57、左右 Option/Command/Shift/Control），
+    // 通过 HID 硬件态 + baselineStuckKeys 自校准检测：即使语音输入法用 CGEventTap 吞掉了按键事件，仍可 100% 检出物理按住。
+    private static let allScannableKeyCodes: [CGKeyCode] = (0..<128).map { CGKeyCode($0) }
 
     /// 获取距离最近一次全局键盘事件（按键按下、抬起、修饰键变化）的秒数
     static func secondsSinceLastKeyboardInput() -> TimeInterval {
@@ -1859,9 +1860,99 @@ enum AXHelper {
         return minIdle == .greatestFiniteMagnitude ? 9999.0 : minIdle
     }
 
-    private static func probeRawPressedNonModifierKeys() -> Set<CGKeyCode> {
+    /// 检测本机任意音频输入设备（麦克风）当前是否正在录音（捕获语音输入法/听写说话态）
+    static func isAnyMicrophoneInputRunning() -> Bool {
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &devicesAddr, 0, nil, &size) == noErr,
+              size > 0 else {
+            return false
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devicesAddr, 0, nil, &size, &devices) == noErr else {
+            return false
+        }
+        for dev in devices {
+            var inStreamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var inSize: UInt32 = 0
+            if AudioObjectGetPropertyDataSize(dev, &inStreamAddr, 0, nil, &inSize) != noErr || inSize == 0 {
+                continue
+            }
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var running: UInt32 = 0
+            var runSize = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(dev, &runAddr, 0, nil, &runSize, &running) == noErr && running != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 检测屏幕上是否存在语音输入法/听写悬浮窗（辅助区分语音输入与长时语音会议）
+    private static func hasVisibleVoiceInputOverlay() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for w in list {
+            let owner = ((w[kCGWindowOwnerName as String] as? String) ?? "").lowercased()
+            if owner.contains("doubaoime") || owner.contains("dictation") || owner.contains("superwhisper") || owner.contains("typeless") || owner.contains("wispr") {
+                if let bounds = w[kCGWindowBounds as String] as? [String: Any],
+                   let bw = bounds["Width"] as? Double,
+                   let bh = bounds["Height"] as? Double,
+                   bw >= 20, bh >= 16 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// 语音输入防打扰护栏：麦克风正在录音（单段 <= 3 分钟，或可见语音输入悬浮窗）及结束说话后 graceSeconds 秒内（等待语音转文字上屏）均返回 true
+    static func isVoiceInputActive(graceSeconds: TimeInterval = 5.0) -> Bool {
+        let now = Date()
+        let micRunning = isAnyMicrophoneInputRunning()
+        let overlayVisible = hasVisibleVoiceInputOverlay()
+
+        voiceLock.lock()
+        defer { voiceLock.unlock() }
+        if micRunning {
+            if micActiveSince == nil {
+                micActiveSince = now
+            }
+            let duration = now.timeIntervalSince(micActiveSince!)
+            if duration <= 180.0 || overlayVisible {
+                lastVoiceActiveAt = now
+                return true
+            }
+            return false
+        }
+        micActiveSince = nil
+        if overlayVisible {
+            lastVoiceActiveAt = now
+            return true
+        }
+        if let last = lastVoiceActiveAt, now.timeIntervalSince(last) < max(0.0, graceSeconds) {
+            return true
+        }
+        return false
+    }
+
+    private static func probeRawPressedKeys() -> Set<CGKeyCode> {
         var pressed = Set<CGKeyCode>()
-        for code in nonModifierKeyCodes {
+        for code in allScannableKeyCodes {
             if CGEventSource.keyState(.hidSystemState, key: code) {
                 pressed.insert(code)
             }
@@ -1870,17 +1961,18 @@ enum AXHelper {
     }
 
     /// 自校准硬件幽灵粘滞键（如长期常置 true 的小键盘键码），防止错误永久锁死自动点击；
-    /// 若某键之后恢复 false，会自动从基线移除，确保真实长按（如语音说话按住按键）100% 生效。
-    private static func inspectActiveNonModifierKeys() -> (active: Set<CGKeyCode>, stuckBaseline: Set<CGKeyCode>) {
+    /// 若某键之后恢复 false，会自动从基线移除，确保真实长按（含 Fn / CapsLock / 右 Option 等语音按住键）100% 生效。
+    private static func inspectActiveKeys() -> (active: Set<CGKeyCode>, stuckBaseline: Set<CGKeyCode>) {
         let kbIdle = secondsSinceLastKeyboardInput()
-        let rawPressed = probeRawPressedNonModifierKeys()
+        let rawPressed = probeRawPressedKeys()
+        let micRunning = isAnyMicrophoneInputRunning()
         stuckKeysLock.lock()
         defer { stuckKeysLock.unlock() }
         baselineStuckKeys = baselineStuckKeys.intersection(rawPressed)
         if !baselineInitialized {
             baselineStuckKeys.formUnion(rawPressed)
             baselineInitialized = true
-        } else if kbIdle >= 60.0 && !rawPressed.isEmpty {
+        } else if kbIdle >= 60.0 && !micRunning && !rawPressed.isEmpty {
             baselineStuckKeys.formUnion(rawPressed)
         }
         let active = rawPressed.subtracting(baselineStuckKeys)
@@ -1889,37 +1981,71 @@ enum AXHelper {
 
     /// 返回当前校准出的幽灵粘滞键码 CSV（供子进程 swarm-window-launcher 继承校准基线）
     static func stuckKeyCodesCSV() -> String {
-        let (_, baseline) = inspectActiveNonModifierKeys()
+        let (_, baseline) = inspectActiveKeys()
         return baseline.sorted().map { String($0) }.joined(separator: ",")
     }
 
-    /// 检测全局是否有任意按键正在被按住（含语音说话长按修饰键或普通键）
+    /// 检测全局是否有任意按键正在被按住（含 Fn/Globe、CapsLock、左右 Option/Command/Shift/Control 及所有普通键）
     static func isAnyKeyActivelyHeld() -> Bool {
         let flags = CGEventSource.flagsState(.hidSystemState)
         if !flags.intersection(activeModifierMask).isEmpty {
             return true
         }
-        let (activeKeys, _) = inspectActiveNonModifierKeys()
-        if !activeKeys.isEmpty {
-            let sinceKeyDown = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-            if sinceKeyDown >= 0 && sinceKeyDown < 180.0 {
-                return true
-            }
-        }
-        return false
+        let (activeKeys, _) = inspectActiveKeys()
+        return !activeKeys.isEmpty
     }
 
-    /// 全局键盘静默护栏：无论当前前台是哪个 App，只要有按键正被按住或 graceSeconds 秒内有过键盘动静即返回 true
+    /// 全局键盘 + 语音输入静默护栏：无论当前前台是哪个 App，只要有按键按住、5 秒内有键盘动静、或正在语音说话/刚说完 5 秒内即返回 true
     static func isKeyboardActive(graceSeconds: TimeInterval = 5.0) -> Bool {
         if isAnyKeyActivelyHeld() {
+            return true
+        }
+        if isVoiceInputActive(graceSeconds: graceSeconds) {
             return true
         }
         return secondsSinceLastKeyboardInput() < max(0.0, graceSeconds)
     }
 
-    /// 获取距离最近一次任意键鼠操作（含按键按住、键盘按下/抬起、修饰键、左/右键点击、拖拽、鼠标移动、滚轮/触控板滚动）的秒数
+    /// 快速检测目标应用当前打开窗口底部输入框是否已有未发送草稿（防用户停顿思考/语音上屏后页面被后台切走）
+    static func hasUnsentComposerDraft(in windows: [AXUIElement]) -> Bool {
+        let deadline = Date().addingTimeInterval(0.35)
+        let prunedRoles: Set<String> = ["AXOutline", "AXScrollBar", "AXMenuBar", "AXToolbar", "AXSplitter", "AXColumn", "AXTable", "AXRow"]
+        for win in windows {
+            if Date() >= deadline { break }
+            var stack: [(AXUIElement, Int)] = [(win, 0)]
+            var visited = 0
+            while let (node, depth) = stack.popLast() {
+                visited += 1
+                if visited > 320 || (visited % 12 == 0 && Date() >= deadline) { break }
+                let role = AXHelper.role(node)
+                if prunedRoles.contains(role) { continue }
+                if role == "AXTextArea" {
+                    var settable: DarwinBoolean = false
+                    AXUIElementIsAttributeSettable(node, kAXValueAttribute as CFString, &settable)
+                    if settable.boolValue {
+                        let desc = AXHelper.desc(node).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let help = AXHelper.help(node).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !desc.isEmpty || !help.isEmpty {
+                            let cur = AXHelper.valueText(node).trimmingCharacters(in: .whitespacesAndNewlines)
+                            return !cur.isEmpty
+                        }
+                    }
+                    continue
+                }
+                if depth < 14 {
+                    let kids = AXHelper.elementsAttr(node, kAXChildrenAttribute)
+                    for child in kids.suffix(12) {
+                        stack.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// 获取距离最近一次任意键鼠/语音操作（含按键按住、麦克风语音说话、键盘按下/抬起、修饰键、鼠标/滚轮）的秒数
     static func secondsSinceLastUserInput() -> TimeInterval {
-        if isAnyKeyActivelyHeld() {
+        if isAnyKeyActivelyHeld() || isVoiceInputActive(graceSeconds: 5.0) {
             return 0.0
         }
         let eventTypes: [CGEventType] = [
@@ -4935,9 +5061,12 @@ final class AppWatcher {
         return max(5.0, Double(max(0, config.idleBeforeSwitchMs)) / 1000.0)
     }
 
-    /// 判断用户当前是否正在操作键盘（全局任意 App）或与目标应用进行鼠标/触控板交互
+    /// 判断用户当前是否正在操作键盘/语音输入（全局任意 App）、在目标应用输入框起草内容，或与目标应用进行鼠标/触控板交互
     private func isUserActivelyInteracting(with candidateWindows: [AXUIElement]) -> Bool {
         if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
+            return true
+        }
+        if app.isActive && AXHelper.hasUnsentComposerDraft(in: candidateWindows) {
             return true
         }
         guard config.idleBeforeSwitchMs > 0 else { return false }
@@ -5630,7 +5759,8 @@ final class AppWatcher {
             let cacheAge = Date().timeIntervalSince(updatedAt)
             if !cached.isEmpty && cacheAge <= 12.0 {
                 let idleSec = AXHelper.secondsSinceLastUserInput()
-                let kbActive = AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds())
+                let voiceActive = AXHelper.isVoiceInputActive(graceSeconds: keyboardGuardSeconds())
+                let kbActive = voiceActive || AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds())
                 let launcherBusy = SwarmLauncherLock.isActive()
                 let userInteracting = kbActive || ((config.idleBeforeSwitchMs > 0) && app.isActive && Int(idleSec * 1000.0) < config.idleBeforeSwitchMs)
                 return BridgeResponse(statusCode: 200, body: [
@@ -5642,6 +5772,7 @@ final class AppWatcher {
                     "open_conversation_title": String(openTitleCached.prefix(160)),
                     "user_interacting": userInteracting,
                     "keyboard_active": kbActive,
+                    "voice_active": voiceActive,
                     "idle_seconds": round(idleSec * 10.0) / 10.0,
                     "launcher_lock_active": launcherBusy,
                     "entries": cached.prefix(50).map { self.serializeSidebarEntry($0) }
@@ -5686,7 +5817,8 @@ final class AppWatcher {
                 self.uiLock.unlock()
             }
 
-            let kbActive = AXHelper.isKeyboardActive(graceSeconds: self.keyboardGuardSeconds())
+            let voiceActive = AXHelper.isVoiceInputActive(graceSeconds: self.keyboardGuardSeconds())
+            let kbActive = voiceActive || AXHelper.isKeyboardActive(graceSeconds: self.keyboardGuardSeconds())
             return BridgeResponse(statusCode: 200, body: [
                 "ok": true,
                 "cached": false,
@@ -5695,6 +5827,7 @@ final class AppWatcher {
                 "open_conversation_title": String(openTitle.prefix(160)),
                 "user_interacting": userInteracting,
                 "keyboard_active": kbActive,
+                "voice_active": voiceActive,
                 "idle_seconds": round(idleSec * 10.0) / 10.0,
                 "launcher_lock_active": launcherBusy,
                 "entries": scanned.entries.prefix(60).map { self.serializeSidebarEntry($0.info) }
