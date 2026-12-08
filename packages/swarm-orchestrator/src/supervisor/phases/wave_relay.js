@@ -1,0 +1,311 @@
+// Phase B: Wave relay spawning, step-cap blocked auto-requeue, and stale pre-assignment release.
+
+import { isReviewRequired } from "../../board.js";
+import { readRecentReservations, recordRecentReservations } from "../../launch_cli.js";
+import { boardKey } from "../case_store.js";
+import * as sidebarMatcher from "../sidebar_matcher.js";
+import * as boardPolicy from "../board_policy.js";
+import * as taskDiagnostics from "../task_diagnostics.js";
+
+function isTimeoutFailure(res) {
+  const code = String(res?.code || res?.error || "").toUpperCase();
+  if (code === "LAUNCHER_TIMEOUT" || code.includes("TIMEOUT")) return true;
+  return /timed?\s*out/i.test(String(res?.message || ""));
+}
+
+function getActivePendingWorkers(ops, state, nowMs) {
+  const list = boardPolicy.activePendingLaunches(ops, state, nowMs, 95_000, { role: "worker" });
+  return list.filter((p) => !p.role || p.role === "worker");
+}
+
+export async function runWaveRelayPhase(
+  ctx,
+  {
+    loadedBoards,
+    sidebarEntries,
+    perBoardActive,
+    perBoardPending,
+    nowMs,
+    force,
+    canLaunchForeground = true,
+    globalActive = 0,
+    maxUiActionsRemaining = 1,
+  },
+) {
+  let uiActionsTaken = 0;
+  let launchedCount = 0;
+  let wantedForegroundLaunch = false;
+  const maxBoardAgeHours = Number(ctx.config.maxBoardAgeHours ?? 6);
+
+  for (const { store, state } of loadedBoards) {
+    if (state.finishedAt) continue;
+    const proj = state.project || null;
+    const sw = state.swarm || "default";
+    if (!ctx.isBoardManaged(proj, sw)) continue;
+    const elig = boardPolicy.isEligibleAutoBoard(state, {
+      nowMs,
+      maxBoardAgeHours,
+      ignoreTempProjects: ctx.ignoreTempProjects,
+    });
+    if (!elig.ok) continue; // NEVER auto-launch unstarted, stale (>6h), or /tmp demo boards
+
+    const bKey = boardKey(proj, sw);
+    const ops = ctx.store.readBoardOps(proj, sw);
+
+    // ---- PURE-STORE MAINTENANCE (P1-3): Always runs even when canLaunchForeground === false ----
+    // 1) Auto-requeue false-blocked step-cap / policy-deny checkpoint handoffs ONCE per task
+    const allTasks = state.tasks || [];
+    if (typeof store?.update === "function") {
+      const lockedTaskIds = new Set(Object.values(state.locks || {}).map((l) => l?.taskId).filter(Boolean));
+      const requeueCandidates = allTasks.filter((t) => {
+        if (t.status !== "blocked") return false;
+        if (lockedTaskIds.has(t.id)) return false;
+        if (!taskDiagnostics.isStepCapHandoffBlocked(t)) return false;
+        const cf = ctx.store.readTaskCase(proj, sw, t.id);
+        if ((cf?.blockedRequeueCount || 0) >= 1) return false;
+        return (t.dependsOn || []).every((id) => allTasks.find((x) => x.id === id)?.status === "done");
+      });
+      if (requeueCandidates.length > 0) {
+        const requeued = [];
+        await store.update((st) => {
+          const nowIso = new Date().toISOString();
+          const liveLocked = new Set(Object.values(st.locks || {}).map((l) => l?.taskId).filter(Boolean));
+          for (const cand of requeueCandidates) {
+            const target = (st.tasks || []).find((x) => x.id === cand.id);
+            if (!target || target.status !== "blocked" || liveLocked.has(target.id)) continue;
+            const prev = target.assignee || "previous-worker";
+            target.status = "todo";
+            target.assignee = null;
+            target.updatedAt = nowIso;
+            if (!Array.isArray(target.notes)) target.notes = [];
+            target.notes.push({
+              by: "supervisor",
+              at: nowIso,
+              text: `原窗口 ${prev} 仅因 120 步上限/单会话策略拦截停靠检查点并误标 blocked，Supervisor 已自动回退 todo（每任务限 1 次）由干净新窗接力。`,
+            });
+            cand.status = "todo";
+            cand.assignee = null;
+            cand.updatedAt = nowIso;
+            requeued.push({ id: target.id, prev, task: cand });
+          }
+        });
+        for (const rq of requeued) {
+          const prevCase = ctx.store.readTaskCase(proj, sw, rq.id);
+          ctx.store.appendTaskEvent(proj, sw, rq.task, "auto_requeue_step_cap", `原窗 ${rq.prev} 步数触顶误标 blocked，已自动回退 todo 交由新窗接力`, {
+            blockedRequeueCount: (prevCase?.blockedRequeueCount || 0) + 1,
+            lastActionAt: Date.now(),
+          });
+          ctx.store.clearCardsFor({ project: proj, swarm: sw, taskId: rq.id });
+          ctx.store.appendTimeline({
+            kind: "requeue_step_cap",
+            swarm: sw,
+            taskId: rq.id,
+            summary: `识别到 #${rq.id} 仅为 120 步/策略拦截检查点交接（误标 blocked），已自动回退 todo 准备新窗接力`,
+          });
+        }
+      }
+    }
+
+    const runnableTodoTasks = allTasks.filter((t) => {
+      if (t.status !== "todo") return false;
+      const a = String(t.assignee || "").trim().toLowerCase();
+      if (a === "manager") return false;
+      return (t.dependsOn || []).every((id) => allTasks.find((x) => x.id === id)?.status === "done");
+    });
+    if (!runnableTodoTasks.length) continue;
+
+    // 2) P1-9: Unassign stale pre-assigned todo tasks REGARDLESS of claimableByFresh === 0,
+    // sync in-memory state.tasks immediately, and release orphaned locks owned by the dead agent (even without taskId).
+    const activePendingWorkers = getActivePendingWorkers(ops, state, nowMs);
+    const activePendingWorkerNames = new Set(activePendingWorkers.map((p) => String(p.name || "").trim().toLowerCase()));
+    const preAssignedTodos = runnableTodoTasks.filter((t) => Boolean(String(t.assignee || "").trim()));
+    if (preAssignedTodos.length > 0 && typeof store?.update === "function") {
+      const staleTaskIds = [];
+      const deadAssignees = new Set();
+      for (const t of preAssignedTodos) {
+        const oldAssignee = String(t.assignee || "").trim();
+        if (!oldAssignee) continue;
+        // Protect freshly reserved handover targets currently booting in pendingLaunches
+        if (activePendingWorkerNames.has(oldAssignee.toLowerCase())) continue;
+        const holdsInProgress = allTasks.some((x) => x.status === "in_progress" && x.assignee === oldAssignee);
+        if (holdsInProgress) continue;
+        const matchRes = sidebarMatcher.matchSidebarForAssignee(sidebarEntries, oldAssignee, ops.conversationIdByAgent);
+        if (matchRes?.entry?.is_in_progress || matchRes?.entry?.is_flagged) continue;
+        const ag = state.agents?.[oldAssignee];
+        const lastSeenMs = Date.parse(ag?.lastSeen || "") || 0;
+        const taskUpdatedMs = Date.parse(t.updatedAt || "") || 0;
+        // Never unassign a brand-new reservation (< 120s old) for an agent that hasn't joined yet unless forced
+        if (!ag && !force && taskUpdatedMs > 0 && nowMs - taskUpdatedMs < 120_000) continue;
+        const isStaleOrOffline = !ag || ag.status === "offline" || force || (lastSeenMs > 0 && nowMs - lastSeenMs >= 120_000);
+        if (isStaleOrOffline) {
+          staleTaskIds.push(t.id);
+          deadAssignees.add(oldAssignee);
+        }
+      }
+      if (staleTaskIds.length > 0) {
+        const releasedList = [];
+        let unlockedOrphanLocks = 0;
+        await store.update((st) => {
+          const nowIso = new Date().toISOString();
+          for (const tid of staleTaskIds) {
+            const target = (st.tasks || []).find((x) => x.id === tid);
+            if (!target || target.status !== "todo" || !target.assignee) continue;
+            const prev = target.assignee;
+            target.assignee = null;
+            target.updatedAt = nowIso;
+            if (!Array.isArray(target.notes)) target.notes = [];
+            target.notes.push({
+              by: "supervisor",
+              at: nowIso,
+              text: `原预指派的 ${prev} 已停流/离线，Supervisor 已自动解除 #${target.id} 预指派以便新窗直接认领。`,
+            });
+            // Immediately sync updated task into in-memory state.tasks
+            const memTask = allTasks.find((x) => x.id === tid);
+            if (memTask) {
+              memTask.assignee = null;
+              memTask.updatedAt = nowIso;
+            }
+            releasedList.push(`#${target.id}(原 ${prev})`);
+          }
+          // Also release orphaned file locks owned by deadAssignees even if lock lacks taskId
+          for (const deadAg of deadAssignees) {
+            const stillHoldsInProg = (st.tasks || []).some((x) => x.status === "in_progress" && x.assignee === deadAg);
+            if (stillHoldsInProg) continue;
+            for (const [lockPath, lockInfo] of Object.entries(st.locks || {})) {
+              if (lockInfo?.by === deadAg) {
+                delete st.locks[lockPath];
+                if (state.locks) delete state.locks[lockPath];
+                unlockedOrphanLocks++;
+              }
+            }
+          }
+        });
+        if (releasedList.length > 0) {
+          ctx.store.appendTimeline({
+            kind: "unassign_stale_todo",
+            swarm: sw,
+            summary: `已自动解除离线预指派 ${releasedList.join("、")}${unlockedOrphanLocks ? `（并释放 ${unlockedOrphanLocks} 个孤立文件锁）` : ""}，避免新窗空转 [SWARM_IDLE]`,
+          });
+        }
+      }
+    }
+
+    // ---- FOREGROUND LAUNCH DECISION ----
+    const claimableByFresh = runnableTodoTasks.filter((t) => !t.assignee).length;
+    // P1-9: Count only worker-role pending launches so in-flight Manager launches never starve Worker wave relay!
+    const pendingCount = activePendingWorkers.length;
+    const effectiveRunnable = Math.max(0, claimableByFresh - pendingCount);
+    if (effectiveRunnable <= 0) continue;
+
+    const boardActive = perBoardActive[bKey] || 0;
+    if (boardActive >= ctx.config.maxPerBoardWorkers) {
+      if (typeof ctx._noteSkip === "function") ctx._noteSkip("board_concurrency_cap");
+      continue;
+    }
+    if (globalActive + launchedCount >= ctx.config.maxGlobalWorkers) {
+      if (typeof ctx._noteSkip === "function") ctx._noteSkip("global_concurrency_cap");
+      continue;
+    }
+
+    const boardRespawnCap = boardPolicy.effectiveBoardRespawnCap(state, ctx.config.maxRespawnsPerBoard);
+    if ((ops.respawnCount || 0) >= boardRespawnCap) {
+      ctx.store.upsertCard({
+        dedupKey: `respawncap:${bKey}`,
+        severity: "warn",
+        swarm: sw,
+        project: proj,
+        title: `看板「${sw}」自动开窗已达 ${boardRespawnCap} 次上限`,
+        summary: `当前仍有 ${effectiveRunnable} 个待领任务，但已触达单看板自动开窗安全上限，暂停继续自动开新窗。`,
+        recommendation: "确认看板无死循环后，可点击下方按钮重置开窗计数继续接力。",
+        actions: [
+          { id: "reset_respawn_cap", label: "🔄 重置开窗上限继续跑" },
+          { id: "dismiss", label: "忽略" },
+        ],
+      });
+      continue;
+    }
+    if (!force && ops.lastRespawnAt && Date.now() - ops.lastRespawnAt < ctx.config.respawnCooldownSec * 1000) continue;
+
+    if (uiActionsTaken >= maxUiActionsRemaining) continue;
+
+    // P1-3: Only gate actual foreground window spawning on canLaunchForeground, and log clearly as idle-defer (not concurrency_cap!)
+    if (!canLaunchForeground) {
+      wantedForegroundLaunch = true;
+      if (typeof ctx._noteSkip === "function") ctx._noteSkip("wave_relay_wait_user_idle");
+      continue;
+    }
+
+    if (ctx.isLaunchBusyFn()) continue;
+
+    const recent = [...readRecentReservations(proj, sw), ...(ops.spawnedNames || [])];
+    const nextName = boardPolicy.nextFreshWorkerName(state, { role: "worker", swarm: sw, reservedNames: recent, sidebarEntries, ops });
+
+    ctx.setLaunchBusyFn(true);
+    try {
+      const res = await ctx.launchFn({
+        workers: [{ name: nextName, role: "worker", mode: "cli" }],
+        project: proj,
+        swarm: sw,
+        mode: "cli",
+        autoSend: true,
+        autoRename: false,
+        returnToPreviousChat: true,
+        requireReview: isReviewRequired(state),
+      });
+      const doneAt = Date.now();
+      if (res.ok) {
+        const convId = res.results?.[0]?.conversationId || null;
+        ops.respawnCount = (ops.respawnCount || 0) + 1;
+        ops.lastRespawnAt = doneAt;
+        ops.idleSince = null;
+        ops.spawnedNames = [...(ops.spawnedNames || []), nextName];
+        if (convId) ops.conversationIdByAgent[nextName] = convId;
+        ops.pendingLaunches = [...(ops.pendingLaunches || []), { name: nextName, at: doneAt, conversationId: convId, role: "worker" }];
+        ctx.store.writeBoardOps(proj, sw, ops);
+        recordRecentReservations(proj, sw, [nextName]);
+        ctx.store.appendTimeline({
+          kind: "wave_relay",
+          swarm: sw,
+          summary: `新波次已解锁 (${effectiveRunnable} 项待领)，自动开干净新窗「${nextName}」接力`,
+        });
+        uiActionsTaken++;
+        launchedCount++;
+        perBoardActive[bKey] = boardActive + 1;
+        if (perBoardPending) perBoardPending[bKey] = pendingCount + 1;
+      } else if (res.code === "USER_KEYBOARD_ACTIVE") {
+        // Polite defer when keyboard is active; do not burn respawn cooldown or log failure.
+        wantedForegroundLaunch = true;
+        if (typeof ctx._noteSkip === "function") ctx._noteSkip("user_keyboard_active");
+      } else if (isTimeoutFailure(res)) {
+        // P1-9: Post-timeout ghost protection during wave relay
+        const convId = res.results?.[0]?.conversationId || null;
+        ops.lastRespawnAt = doneAt;
+        ops.spawnedNames = [...(ops.spawnedNames || []), nextName];
+        if (convId) ops.conversationIdByAgent[nextName] = convId;
+        ops.pendingLaunches = [
+          ...(ops.pendingLaunches || []),
+          { name: nextName, at: doneAt, conversationId: convId, role: "worker", status: "timeout_uncertain" },
+        ];
+        ctx.store.writeBoardOps(proj, sw, ops);
+        recordRecentReservations(proj, sw, [nextName]);
+        ctx.store.appendTimeline({
+          kind: "warn",
+          swarm: sw,
+          summary: `自动开窗「${nextName}」超时 (${res.code || "LAUNCHER_TIMEOUT"})，已登记幽灵追踪防双开与重名`,
+        });
+      } else {
+        ops.lastRespawnAt = doneAt;
+        ctx.store.writeBoardOps(proj, sw, ops);
+        ctx.store.appendTimeline({
+          kind: "warn",
+          swarm: sw,
+          summary: `自动开窗「${nextName}」失败 (${res.code || "FAILED"})，进入冷却`,
+        });
+      }
+    } finally {
+      ctx.setLaunchBusyFn(false);
+    }
+  }
+
+  return { acted: uiActionsTaken > 0, uiActionsTaken, wantedForegroundLaunch };
+}

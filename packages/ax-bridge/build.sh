@@ -58,9 +58,7 @@ swiftc -O \
   -framework ApplicationServices \
   -framework CoreAudio \
   -framework Security \
-  "${PROJECT_DIR}/src/main.swift" \
-  "${PROJECT_DIR}/src/SwarmAutoResume.swift" \
-  "${PROJECT_DIR}/src/LocalBridgeServer.swift" \
+  "${PROJECT_DIR}"/src/*.swift \
   -o "${BIN_PATH}"
 
 echo "[2/3] 应用本地 ad-hoc 代码签名 (com.gemini-forge.ax-bridge)"

@@ -265,7 +265,7 @@ Commands:
   lock      --agent <name> <file1> [file2 ...] [--task <id>]
   unlock    --agent <name> [file1 ...]
   progress  --agent <name> --task <id> --pct <0-100> [--eta "..."] [--note "..."]
-  done      --agent <name> --task <id> --summary "..." [--status done|review|blocked|todo] [--review PASS|PASS_WITH_MINOR_FIXES --review-ref <subagent_id>] [--broadcast "..."]
+  done      --agent <name> --task <id> --summary "..." [--status done|review|blocked|todo] [--review PASS|PASS_WITH_MINOR_FIXES --review-ref <subagent_id>] [--broadcast "..."] [--force]
   note-set  --agent <name> --key <k> (--value <v> | --file <p> | stdin)
   note-get  [--key <k>]
   msg       --agent <name> --to <agent|*> --text "..." [--needs-reply] [--reply-to <id>]
@@ -677,11 +677,22 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           ? String(flags.reviewer)
           : "";
     const broadcastText = flags.broadcast != null && flags.broadcast !== true ? String(flags.broadcast).trim() : "";
+    const force = Boolean(flags.force);
 
     const res = await store.update((state) => {
-      const a = ensureAgent(state, agent, "worker");
+      if (!agent) throw new Error("--agent <name> is required");
       const t = state.tasks.find((x) => x.id === taskId);
       if (!t) throw new Error(`No task #${taskId}`);
+      if (t.status === "done" && !force) {
+        return {
+          ok: false,
+          code: "ALREADY_DONE",
+          id: t.id,
+          assignee: t.assignee || null,
+          status: t.status,
+        };
+      }
+      const a = ensureAgent(state, agent, "worker");
       const policy = reviewPolicy(state);
       const needsReviewGate = nextStatus === "done" && policy.required && String(a.role || "worker").toLowerCase() !== "reviewer";
       let validatedReview = null;
@@ -712,7 +723,10 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         else t.notes.push({ by: agent, at: now(), text: summary });
       }
       if (nextStatus === "done" || nextStatus === "review") {
-        t.files = changedFiles(state, t);
+        const detected = changedFiles(state, t);
+        if (detected.length > 0 || !Array.isArray(t.files) || t.files.length === 0) {
+          t.files = detected;
+        }
       }
       // Auto-release agent's locks on completion / block / return
       const released = [];
@@ -772,6 +786,14 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         totals: snapshot(state).totals,
       };
     });
+
+    if (!res.ok && res.code === "ALREADY_DONE") {
+      emit(
+        res,
+        `[SWARM_ALREADY_DONE] Task #${res.id} is already done (by ${res.assignee || "unknown"}); pass --force to overwrite`,
+      );
+      return 1;
+    }
 
     if (!res.ok && res.code === "REVIEW_REQUIRED") {
       emit(

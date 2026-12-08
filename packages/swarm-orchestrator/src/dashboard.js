@@ -21,7 +21,7 @@ import {
   launchManagerCloseoutWindow,
   probeDesktopLauncher,
 } from "./launcher.js";
-import { SwarmSupervisor } from "./supervisor.js";
+import { SwarmSupervisor, getKnownWorkers } from "./supervisor.js";
 import {
   pickNextWorkerNames,
   readRecentReservations,
@@ -101,7 +101,8 @@ function readBoardProgress(project, swarm, supervisor = null) {
   }
   const total = live.length;
   const percent = total ? Math.round((done / total) * 100) : 0;
-  return { done, total, percent, inProgress: inProgTasks.length, activeRunning, stalledInProgress, liveSource, finished: Boolean(data.finishedAt) };
+  const unstarted = total > 0 && !data.finishedAt && getKnownWorkers(data).size === 0;
+  return { done, total, percent, inProgress: inProgTasks.length, activeRunning, stalledInProgress, unstarted, liveSource, finished: Boolean(data.finishedAt) };
 }
 
 function formatBoardOptionLabel(baseLabel, prog) {
@@ -115,6 +116,8 @@ function formatBoardOptionLabel(baseLabel, prog) {
     badge = `${prog.percent}% · ${prog.activeRunning}跑`;
   } else if (prog.stalledInProgress > 0) {
     badge = `${prog.percent}% · ${prog.stalledInProgress}停`;
+  } else if (prog.unstarted) {
+    badge = `${prog.percent}% · 待启动（0 Worker）`;
   }
   return `[${badge}] ${baseLabel} (${prog.done}/${prog.total})`;
 }
@@ -1347,7 +1350,7 @@ function renderSupervisor(b) {
     sidebar_agent_streaming: "对话运行中",
     historical_stale_board: "历史已忽略",
     temp_or_demo_project: "演示目录跳过",
-    unstarted_board: "未启动",
+    unstarted_board: "待启动（0 Worker）",
     unmanaged: "仅观测(已暂停自动调度)",
     empty_board: "空看板",
   };

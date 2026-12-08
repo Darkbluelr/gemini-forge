@@ -629,7 +629,7 @@ try {
       assert.equal(hoRes.unlockedCount, 1, "handover must release old worker file lock");
       const postHoState = await regStore.view();
       assert.equal(postHoState.tasks[1].status, "todo");
-      assert.equal(postHoState.tasks[1].assignee, null);
+      assert.equal(postHoState.tasks[1].assignee, hoRes.workerName, "handover reserves task for replacement worker to prevent TOCTOU claim steal");
       assert.equal(postHoState.locks["src/foo.ts"], undefined);
 
       // Business Closure 2: mark_done_and_clear nudges worker 1st time, escalates card 2nd time!
@@ -1177,7 +1177,7 @@ try {
           assert.equal(cbLaunchCalls, 0, "must not handover when callbackRecoveryCount < 6 even if resumeCount == maxResumesPerTask");
           assert.equal(cbSent.length, 1, "must send deterministic continue reply immediately");
           assert.match(cbSent[0].text, /swarmctl done --task 7/);
-          assert.match(cbSent[0].text, /不要重复调用同一子代理/);
+          assert.match(cbSent[0].text, /不要重复调用审查子代理/);
 
           const savedCase = cbStore.readTaskCase(cbProj, "回调恢复验证", 7);
           assert.equal(savedCase.resumeCount, 3, "callback recovery must NOT burn abnormal resumeCount");

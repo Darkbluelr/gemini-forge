@@ -308,61 +308,214 @@ func findNewChatButton(_ win: AXUIElement) -> AXUIElement? {
     }
 }
 
-func collectSidebarConversationButtons(_ win: AXUIElement, limit: Int = 55) -> [AXUIElement] {
+struct SidebarButtonInfo {
+    let element: AXUIElement
+    let id: String
+    let rawDesc: String
+    let cleanTitle: String
+    let isSelected: Bool
+    let isInProgress: Bool
+    let isPinned: Bool
+    let index: Int
+}
+
+func cleanSidebarConversationTitle(_ rawText: String) -> String {
+    var s = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefixPatterns = [
+        #"(?i)^(?:selected|已选中|已选择)\s*[:：]\s*"#,
+        #"(?i)^(?:needs\s+input|需要输入内容)\s*[:：]\s*"#
+    ]
+    for p in prefixPatterns {
+        s = s.replacingOccurrences(of: p, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let suffixPatterns = [
+        #"(?i)\s*[，,]\s*(?:needs\s+(?:your\s+)?attention|requires\s+attention|attention\s+needed|awaiting\s+approval|needs\s+input)(?:\s*[，,].*)?$"#,
+        #"\s*[，,]\s*(?:需要注意|需要您的注意|需要你处理|等待批准|等待输入|需要输入内容)(?:\s*[，,].*)?$"#,
+        #"(?i)\s*[，,]\s*(?:pinned|on\s+this\s+mac|in\s+progress|ready|unread)$"#,
+        #"\s*[，,]\s*(?:已固定|进行中|正在进行|准备就绪|已就绪|未读)$"#
+    ]
+    let quotePairs: [(Character, Character)] = [("“", "”"), ("\"", "\""), ("「", "」")]
+    var changed = true
+    var guardLoop = 0
+    while changed && guardLoop < 6 {
+        changed = false
+        guardLoop += 1
+        for p in suffixPatterns {
+            let next = s.replacingOccurrences(of: p, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+            if next != s {
+                s = next
+                changed = true
+            }
+        }
+        for (l, r) in quotePairs {
+            if s.first == l && s.last == r && s.count >= 2 {
+                s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+            }
+        }
+    }
+    return s
+}
+
+func looksLikeHistoricalWorkerTitle(_ cleanTitle: String, currentWorkerName: String) -> Bool {
+    let t = cleanTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !t.isEmpty else { return false }
+    let cur = currentWorkerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if t == cur { return false }
+    // A brand-new un-renamed Gemini chat auto-titles from the prompt prose, never as another worker's "<board>-w<N>" name.
+    if t.range(of: #"^.+-(?:w|worker)\d{1,3}$"#, options: .regularExpression) != nil {
+        return true
+    }
+    return false
+}
+
+func collectSidebarButtonInfos(_ win: AXUIElement, limit: Int = 55) -> [SidebarButtonInfo] {
     // Sidebar conversations live inside AXOutline -> AXRow -> AXCell -> AXButton("sidebar.conversation.*").
-    // Explicitly descend through AXOutline/AXList while still skipping the chat message AXTable.
+    // Explicitly descend through AXOutline/AXList while tracking row-level selection from AXOutline.AXSelectedRows.
     let skipForSidebar: Set<String> = [
         "AXStaticText", "AXImage", "AXButton", "AXTextArea", "AXTextField",
         "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
         "AXScrollBar", "AXWebArea", "AXMenu", "AXMenuBar", "AXTable"
     ]
-    var out: [AXUIElement] = []
-    var stack: [(AXUIElement, Int)] = [(win, 0)]
+    var out: [SidebarButtonInfo] = []
+    var seenIds: Set<String> = []
+    var selectedRows: [AXUIElement] = []
+    var stack: [(AXUIElement, Int, Bool)] = [(win, 0, false)]
     var visited = 0
-    while let (node, depth) = stack.popLast() {
+    let maxVisited = max(950, limit * 16)
+    let outlineCap = max(limit + 15, 70)
+
+    while let (node, depth, insideSelectedRow) = stack.popLast() {
         visited += 1
-        if visited > 750 || out.count >= limit { break }
+        if visited > maxVisited || out.count >= limit { break }
         let id = axString(node, "AXIdentifier")
         if id.hasPrefix("sidebar.conversation.") {
-            out.append(node)
+            if !seenIds.contains(id) {
+                seenIds.insert(id)
+                let desc = axString(node, kAXDescriptionAttribute)
+                let title = axString(node, kAXTitleAttribute)
+                let rawText = desc.isEmpty ? title : desc
+                let rawLow = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isSelected = insideSelectedRow ||
+                    axBool(node, kAXSelectedAttribute) ||
+                    rawLow.hasPrefix("selected:") ||
+                    rawLow.hasPrefix("已选中") ||
+                    rawLow.hasPrefix("已选择")
+                let isInProgress = rawText.range(
+                    of: #"(?i)[，,]\s*(?:进行中|正在进行|in\s+progress)(?:$|[，,:：])"#,
+                    options: .regularExpression
+                ) != nil
+                let isPinned = rawText.range(
+                    of: #"(?i)[，,]\s*(?:pinned|已固定)(?:$|[，,:：])"#,
+                    options: .regularExpression
+                ) != nil
+                let clean = cleanSidebarConversationTitle(rawText)
+                out.append(SidebarButtonInfo(
+                    element: node,
+                    id: id,
+                    rawDesc: rawText,
+                    cleanTitle: clean,
+                    isSelected: isSelected,
+                    isInProgress: isInProgress,
+                    isPinned: isPinned,
+                    index: out.count
+                ))
+            }
             continue
         }
         if depth >= 10 { continue }
         let role = axString(node, kAXRoleAttribute)
         if depth > 0 && skipForSidebar.contains(role) { continue }
+        if role == "AXOutline" {
+            if let sel = axAttr(node, kAXSelectedRowsAttribute) as? [AXUIElement] {
+                selectedRows = sel
+            }
+        }
+        let nextSelectedRow: Bool = {
+            if insideSelectedRow { return true }
+            if role == "AXRow" {
+                if selectedRows.contains(where: { CFEqual($0, node) }) { return true }
+                if selectedRows.isEmpty && axBool(node, kAXSelectedAttribute) { return true }
+            }
+            return false
+        }()
         let children = axChildren(node)
-        let cap = (role == "AXOutline" || role == "AXList") ? 55 : 25
+        let cap = (role == "AXOutline" || role == "AXList") ? outlineCap : 25
         for c in children.prefix(cap).reversed() {
-            stack.append((c, depth + 1))
+            stack.append((c, depth + 1, nextSelectedRow))
         }
     }
     return out
 }
 
+func collectSidebarConversationButtons(_ win: AXUIElement, limit: Int = 55) -> [AXUIElement] {
+    return collectSidebarButtonInfos(win, limit: limit).map { $0.element }
+}
+
 func listSidebarConversationIds(_ win: AXUIElement) -> [String] {
-    return collectSidebarConversationButtons(win).map { axString($0, "AXIdentifier") }
+    return collectSidebarButtonInfos(win, limit: 80).map { $0.id }
 }
 
 func findSidebarConversationButton(_ win: AXUIElement, id targetId: String) -> AXUIElement? {
-    return collectSidebarConversationButtons(win).first { axString($0, "AXIdentifier") == targetId }
+    return collectSidebarButtonInfos(win, limit: 80).first { $0.id == targetId }?.element
 }
 
 func findSelectedSidebarConversationId(_ win: AXUIElement) -> String? {
-    let el = collectSidebarConversationButtons(win).first { axBool($0, kAXSelectedAttribute) }
-    return el.map { axString($0, "AXIdentifier") }
+    return collectSidebarButtonInfos(win, limit: 60).first { $0.isSelected }?.id
 }
 
-func findNewSidebarConversationId(_ axApp: AXUIElement, excluding existing: Set<String>) -> String? {
+func findNewSidebarConversationId(
+    _ axApp: AXUIElement,
+    excluding existing: Set<String>,
+    knownTitles: Set<String> = [],
+    workerName: String = ""
+) -> String? {
     guard let win = findMainStandardWindow(axApp) else { return nil }
-    let buttons = collectSidebarConversationButtons(win, limit: 40)
-    if let sel = buttons.first(where: { axBool($0, kAXSelectedAttribute) }) {
-        let id = axString(sel, "AXIdentifier")
-        if !id.isEmpty && !existing.contains(id) { return id }
+    let items = collectSidebarButtonInfos(win, limit: 40)
+    guard !items.isEmpty else { return nil }
+
+    // 1) Highest confidence: explicitly selected new row (not in pre-submit knownSidebarIds, not an old unrelated worker)
+    if let sel = items.first(where: { item in
+        item.isSelected &&
+        !item.id.isEmpty &&
+        !existing.contains(item.id) &&
+        !item.isPinned &&
+        !looksLikeHistoricalWorkerTitle(item.cleanTitle, currentWorkerName: workerName)
+    }) {
+        return sel.id
     }
-    for btn in buttons {
-        let id = axString(btn, "AXIdentifier")
-        if !id.isEmpty && !existing.contains(id) { return id }
+
+    // 1b) Top-most selected row (index <= 3) when streaming/selected and genuinely new
+    if let topSel = items.prefix(4).first(where: { item in
+        !item.id.isEmpty &&
+        !existing.contains(item.id) &&
+        !item.isPinned &&
+        (item.isSelected || item.isInProgress) &&
+        !looksLikeHistoricalWorkerTitle(item.cleanTitle, currentWorkerName: workerName)
+    }) {
+        return topSel.id
     }
+
+    // 2) Fallback when SwiftUI doesn't expose isSelected on the freshly created row:
+    //    ONLY accept a candidate at the very top of the sidebar (index <= 2 or first unpinned row)
+    //    AND (isInProgress == true OR its title is non-empty, not in knownTitles, and not another board's worker title).
+    //    NEVER bind an arbitrary unselected historical conversation deeper in the sidebar!
+    var unpinnedRank = 0
+    for item in items {
+        if item.isPinned { continue }
+        let curRank = unpinnedRank
+        unpinnedRank += 1
+        guard item.index <= 2 || curRank == 0 else { break }
+        guard !item.id.isEmpty, !existing.contains(item.id) else { continue }
+        guard !looksLikeHistoricalWorkerTitle(item.cleanTitle, currentWorkerName: workerName) else { continue }
+        let titleLow = item.cleanTitle.lowercased()
+        let titleIsNovel = !titleLow.isEmpty && !knownTitles.contains(titleLow)
+        if item.isInProgress || titleIsNovel {
+            return item.id
+        }
+    }
+
+    // 3) Fail-closed: return nil instead of poisoning conversationIdByAgent with an unrelated historical chat!
     return nil
 }
 
@@ -1082,81 +1235,81 @@ func performLaunch() -> (LaunchResponse, Int32) {
         ), 1)
     }
 
-    func isAnyMicrophoneInputRunningForLaunch() -> Bool {
-        var devicesAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
+func isAnyMicrophoneInputRunningForLaunch() -> Bool {
+    var devicesAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &devicesAddr, 0, nil, &size) == noErr,
+          size > 0 else {
+        return false
+    }
+    let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+    var devices = [AudioDeviceID](repeating: 0, count: count)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devicesAddr, 0, nil, &size, &devices) == noErr else {
+        return false
+    }
+    for dev in devices {
+        var inStreamAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var inSize: UInt32 = 0
+        if AudioObjectGetPropertyDataSize(dev, &inStreamAddr, 0, nil, &inSize) != noErr || inSize == 0 { continue }
+        var runAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &devicesAddr, 0, nil, &size) == noErr,
-              size > 0 else {
-            return false
+        var running: UInt32 = 0
+        var runSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(dev, &runAddr, 0, nil, &runSize, &running) == noErr && running != 0 {
+            return true
         }
-        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
-        var devices = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devicesAddr, 0, nil, &size, &devices) == noErr else {
-            return false
+    }
+    return false
+}
+
+func isKeyboardActiveForLaunch(graceSeconds: TimeInterval = 5.0) -> Bool {
+    if isAnyMicrophoneInputRunningForLaunch() {
+        return true
+    }
+    let modifierMask: CGEventFlags = [
+        .maskShift,
+        .maskControl,
+        .maskAlternate,
+        .maskCommand,
+        .maskSecondaryFn
+    ]
+    let flags = CGEventSource.flagsState(.hidSystemState)
+    if !flags.intersection(modifierMask).isEmpty {
+        return true
+    }
+    let kbEvents: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
+    for ev in kbEvents {
+        let s = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: ev)
+        if s >= 0 && s < graceSeconds {
+            return true
         }
-        for dev in devices {
-            var inStreamAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreams,
-                mScope: kAudioObjectPropertyScopeInput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var inSize: UInt32 = 0
-            if AudioObjectGetPropertyDataSize(dev, &inStreamAddr, 0, nil, &inSize) != noErr || inSize == 0 { continue }
-            var runAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var running: UInt32 = 0
-            var runSize = UInt32(MemoryLayout<UInt32>.size)
-            if AudioObjectGetPropertyData(dev, &runAddr, 0, nil, &runSize, &running) == noErr && running != 0 {
+    }
+    // Scan full 0..<128 raw HID keyState (including Fn=63, CapsLock=57, modifiers) when caller daemon supplies calibrated SWARM_STUCK_KEYCODES
+    if let stuckRaw = ProcessInfo.processInfo.environment["SWARM_STUCK_KEYCODES"] {
+        let stuck = Set(stuckRaw.split(separator: ",").compactMap { UInt16($0.trimmingCharacters(in: .whitespaces)) }.map { CGKeyCode($0) })
+        for raw in 0..<128 {
+            let code = CGKeyCode(raw)
+            if stuck.contains(code) { continue }
+            if CGEventSource.keyState(.hidSystemState, key: code) {
                 return true
             }
         }
-        return false
     }
+    return false
+}
 
-    func isKeyboardActiveForLaunch(graceSeconds: TimeInterval = 5.0) -> Bool {
-        if isAnyMicrophoneInputRunningForLaunch() {
-            return true
-        }
-        let modifierMask: CGEventFlags = [
-            .maskShift,
-            .maskControl,
-            .maskAlternate,
-            .maskCommand,
-            .maskSecondaryFn
-        ]
-        let flags = CGEventSource.flagsState(.hidSystemState)
-        if !flags.intersection(modifierMask).isEmpty {
-            return true
-        }
-        let kbEvents: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
-        for ev in kbEvents {
-            let s = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: ev)
-            if s >= 0 && s < graceSeconds {
-                return true
-            }
-        }
-        // Scan full 0..<128 raw HID keyState (including Fn=63, CapsLock=57, modifiers) when caller daemon supplies calibrated SWARM_STUCK_KEYCODES
-        if let stuckRaw = ProcessInfo.processInfo.environment["SWARM_STUCK_KEYCODES"] {
-            let stuck = Set(stuckRaw.split(separator: ",").compactMap { UInt16($0.trimmingCharacters(in: .whitespaces)) }.map { CGKeyCode($0) })
-            for raw in 0..<128 {
-                let code = CGKeyCode(raw)
-                if stuck.contains(code) { continue }
-                if CGEventSource.keyState(.hidSystemState, key: code) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    // Acquire cross-process UI lockfile so GeminiAXBridge pauses background sidebar switches / RETURN while launching.
+// Acquire cross-process UI lockfile so GeminiAXBridge pauses background sidebar switches / RETURN while launching.
     let launcherLockPath = "/tmp/swarm-window-launcher.lock"
     func touchLauncherLock() {
         let payload = "{\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"at\":\(Int(Date().timeIntervalSince1970))}"
@@ -1220,8 +1373,10 @@ func performLaunch() -> (LaunchResponse, Int32) {
         ), 1)
     }
 
-    let previousSidebarId = returnToPrev ? findSelectedSidebarConversationId(initialWin) : nil
-    var knownSidebarIds = Set(listSidebarConversationIds(initialWin))
+    let initialSidebarInfos = collectSidebarButtonInfos(initialWin, limit: 80)
+    let previousSidebarId = returnToPrev ? initialSidebarInfos.first(where: { $0.isSelected })?.id : nil
+    var knownSidebarIds = Set(initialSidebarInfos.map { $0.id })
+    var knownSidebarTitles = Set(initialSidebarInfos.map { $0.cleanTitle.lowercased() }.filter { !$0.isEmpty })
 
     // Preserve the user's existing clipboard string and always restore when performLaunch() returns.
     let pasteboard = NSPasteboard.general
@@ -1491,7 +1646,9 @@ func performLaunch() -> (LaunchResponse, Int32) {
         var note: String? = nil
         if autoSend {
             if let w = findMainStandardWindow(axApp) {
-                knownSidebarIds.formUnion(listSidebarConversationIds(w))
+                let curInfos = collectSidebarButtonInfos(w, limit: 80)
+                knownSidebarIds.formUnion(curInfos.map { $0.id })
+                knownSidebarTitles.formUnion(curInfos.map { $0.cleanTitle.lowercased() }.filter { !$0.isEmpty })
             }
             usleep(120_000)
             if isGeminiFrontmost(app.processIdentifier) {
@@ -1518,7 +1675,12 @@ func performLaunch() -> (LaunchResponse, Int32) {
                         // so AI Supervisor tracks it by immutable ID without ever needing right-click autoRename!
                         var foundNewId: String? = nil
                         _ = waitUntil(timeoutSec: 2.2, intervalMs: 80) {
-                            if let cid = findNewSidebarConversationId(axApp, excluding: knownSidebarIds) {
+                            if let cid = findNewSidebarConversationId(
+                                axApp,
+                                excluding: knownSidebarIds,
+                                knownTitles: knownSidebarTitles,
+                                workerName: worker.name
+                            ) {
                                 foundNewId = cid
                                 return true
                             }
