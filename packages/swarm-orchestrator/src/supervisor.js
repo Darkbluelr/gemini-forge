@@ -665,16 +665,16 @@ export function isSubagentCallbackChannelDrop(text) {
   if (asksHumanDecision) return false;
 
   if (
-    /未随回调挂载|回调(?:回合)?未挂载本机|未挂载本机(?:命令|工具)通道|恢复本机(?:命令|工具)通道|本机(?:命令|工具)通道[^。\n]{0,24}(?:未挂载|暂不可用|丢失|断开)/.test(raw) ||
+    /未随回调挂载|回调(?:回合)?未挂载本[机地]|未挂载本[机地](?:命令|工具|执行){1,2}通道|恢复本[机地](?:命令|工具|执行){1,2}通道|本[机地](?:命令|工具|执行){1,2}通道[^。\n]{0,24}(?:未挂载|暂不可用|不可用|丢失|断开)/.test(raw) ||
     /client:run_command[^\n]{0,40}未随回调/.test(lower)
   ) {
     return true;
   }
 
   const hasCallbackCue =
-    /automated subagent execution update|云端子代理回调|子代理回调|subagent[^\n]{0,24}(?:callback|wakeup|update)/.test(lower);
+    /automated subagent execution update|云端子代理回调|子代理(?:唤醒)?回调|subagent[^\n]{0,24}(?:callback|wakeup|update)/.test(lower);
   const hasLocalToolDropCue =
-    /client:run_command|本机(?:命令|工具)通道|run_command[^\n]{0,30}(?:未挂载|不可用|not attached|unavail|missing)|local[^\n]{0,24}(?:tool|command)[^\n]{0,24}(?:unavail|missing|not attached|drop)/.test(lower);
+    /client:run_command|本[机地](?:命令|工具|执行){1,2}通道|run_command[^\n]{0,30}(?:未挂载|不可用|not attached|unavail|missing)|local[^\n]{0,24}(?:tool|command)[^\n]{0,24}(?:unavail|missing|not attached|drop)/.test(lower);
 
   return hasCallbackCue && hasLocalToolDropCue;
 }
@@ -735,8 +735,8 @@ export function deterministicTaskFallback({ task, chatSnap, caseFile }) {
     }
     return {
       action: "reply_current",
-      reply: `继续：本机命令通道已恢复。请直接基于刚刚收到的子代理返回结果继续完成 #${task.id} 剩余步骤与验证，完成后执行 swarmctl done --task ${task.id}，不要重复调用同一子代理。`,
-      reason: "检测到云端子代理回调未挂载本机命令通道，确定性秒回恢复通道（不计入异常续跑上限）",
+      reply: `继续：本地命令通道已恢复。请直接基于刚刚收到的子代理返回结果继续完成 #${task.id} 剩余步骤与验证，完成后执行 swarmctl done --task ${task.id}（若看板开启必审请附带 --review 与 --review-ref），不要重复调用同一子代理。`,
+      reason: "检测到云端子代理回调未挂载本地命令通道，确定性秒回恢复通道（不计入异常续跑上限）",
       source: "rules_subagent_callback",
       skipLlm: true,
       preserveResumeBudget: true,

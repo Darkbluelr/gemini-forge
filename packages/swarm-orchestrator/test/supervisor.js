@@ -1056,6 +1056,10 @@ try {
 
         assert.equal(isSubagentCallbackChannelDrop(cbReply), true);
         assert.equal(
+          isSubagentCallbackChannelDrop("由于当前子代理唤醒回调回合未挂载本地命令执行通道，任务保持 in_progress 等待续跑。请回复「继续」以恢复本地命令通道。"),
+          true,
+        );
+        assert.equal(
           isSubagentCallbackChannelDrop("Automated subagent execution update received, but local tool client:run_command is not attached."),
           true,
         );
