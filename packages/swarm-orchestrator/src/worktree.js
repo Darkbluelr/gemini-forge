@@ -110,6 +110,31 @@ function checkedOutBranches(root) {
   return map;
 }
 
+const EPHEMERAL_DIRTY_RE = /(?:^|\/)(?:\.swarm|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)(?:\/|$)|\.py[co]$/;
+
+export function isEphemeralDirtyPath(relPath) {
+  const norm = String(relPath || "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "");
+  if (!norm) return true;
+  if (norm === ".DS_Store" || norm.endsWith("/.DS_Store") || norm === ".devbox/.lock") return true;
+  return EPHEMERAL_DIRTY_RE.test(norm);
+}
+
+export function normalizeRepoRelPath(relPath, root) {
+  let s = String(relPath || "").trim().replace(/\\/g, "/");
+  if (!s) return "";
+  if (root && path.isAbsolute(s)) {
+    const cleanRoot = resolveMainRepoRoot(root) || path.resolve(root);
+    const rel = path.relative(cleanRoot, s).replace(/\\/g, "/");
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) s = rel;
+  }
+  const wtMatch = s.match(/(?:^|\/)\.swarm\/worktrees\/[^/]+\/(.+)$/);
+  if (wtMatch) s = wtMatch[1];
+  return s.replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
 function parsePorcelainPaths(raw) {
   const files = new Set();
   for (const line of String(raw || "").split(/\r?\n/)) {
@@ -125,7 +150,7 @@ function parsePorcelainPaths(raw) {
   return files;
 }
 
-function pathsOverlap(a, b) {
+export function pathsOverlap(a, b) {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
@@ -176,6 +201,183 @@ export function resolveMainRepoRoot(p) {
     return resolved.slice(0, m.index);
   }
   return resolved;
+}
+
+export function listMainDirtyFiles(project) {
+  const root = resolveMainRepoRoot(project);
+  if (!root || !isGitRepoWithHead(root).ok) return [];
+  const res = runGit(root, ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]);
+  if (!res.ok) return [];
+  return [...parsePorcelainPaths(res.stdout)].filter((f) => !isEphemeralDirtyPath(f)).sort();
+}
+
+export function collectTransitiveDepIds(tasks, task) {
+  const byId = new Map((tasks || []).map((t) => [t.id, t]));
+  const visited = new Set();
+  const queue = [...(task?.dependsOn || [])];
+  while (queue.length > 0) {
+    const id = queue.shift();
+    if (id == null || visited.has(id)) continue;
+    visited.add(id);
+    const up = byId.get(id);
+    if (up && Array.isArray(up.dependsOn)) {
+      for (const nextId of up.dependsOn) {
+        if (!visited.has(nextId)) queue.push(nextId);
+      }
+    }
+  }
+  return [...visited].sort((a, b) => a - b);
+}
+
+/**
+ * Fail-closed gate verifying all transitive `done` upstream dependencies of `task`
+ * have safely landed in main git HEAD (no unmerged worktrees, non-ancestor mergeCommits,
+ * or uncommitted upstream shared edits left in the main working tree).
+ */
+export function verifyUpstreamLanded(project, state, task, opts = {}) {
+  const root = resolveMainRepoRoot(project || state?.project);
+  const gitInfo = opts.gitInfo || isGitRepoWithHead(root);
+  if (!gitInfo.ok) {
+    return { ok: true, skipped: true, code: null, blockers: [], detail: "" };
+  }
+  const ancestorIds = collectTransitiveDepIds(state?.tasks || [], task);
+  if (ancestorIds.length === 0) {
+    return { ok: true, skipped: false, code: null, blockers: [], detail: "" };
+  }
+
+  let dirtyCache = Array.isArray(opts.dirtyMain) ? opts.dirtyMain : null;
+  const getDirtyMain = () => {
+    if (dirtyCache === null) dirtyCache = listMainDirtyFiles(root);
+    return dirtyCache;
+  };
+
+  const byId = new Map((state?.tasks || []).map((t) => [t.id, t]));
+  const blockers = [];
+
+  for (const depId of ancestorIds) {
+    const up = byId.get(depId);
+    if (!up || up.status !== "done") continue;
+
+    const wt = up.worktree || null;
+    const mergeCommit = up.mergeCommit || wt?.mergeCommit || null;
+
+    if (wt && wt.status !== "merged" && wt.status !== "cancelled") {
+      blockers.push({
+        depId: up.id,
+        title: up.title || "",
+        code: "UPSTREAM_WORKTREE_UNMERGED",
+        branch: wt.branch || null,
+        path: wt.path || null,
+        status: wt.status || "active",
+        detail: `前置任务 #${up.id}（「${up.title || ""}」）处于 worktree (${wt.branch || wt.path || wt.status || "active"}) 未合入 main（status=${wt.status || "active"}），禁止基于陈旧 HEAD 切分下游 worktree。请先在原 worktree 收尾并执行 swarmctl done --task ${up.id} 合入 main。`,
+      });
+      continue;
+    }
+
+    if (mergeCommit && !wt?.noChanges) {
+      const ancRes = runGit(root, ["merge-base", "--is-ancestor", mergeCommit, "HEAD"]);
+      if (!ancRes.ok) {
+        blockers.push({
+          depId: up.id,
+          title: up.title || "",
+          code: "UPSTREAM_COMMIT_NOT_IN_HEAD",
+          mergeCommit,
+          head: gitInfo.head,
+          detail: `前置任务 #${up.id}（「${up.title || ""}」）的合入提交 ${mergeCommit.slice(0, 8)} 不在当前 main HEAD (${gitInfo.head.slice(0, 8)}) 祖先链上，请先合并至当前分支后再继续。`,
+        });
+      }
+      continue;
+    }
+
+    if (!mergeCommit && !wt?.noChanges) {
+      const dirty = getDirtyMain();
+      if (dirty.length === 0) continue;
+      const upLocks = Object.entries(state?.locks || {})
+        .filter(([, l]) => l?.taskId === up.id)
+        .map(([p]) => p);
+      const upFiles = [
+        ...new Set([
+          ...(Array.isArray(up.files) ? up.files : []),
+          ...(Array.isArray(up.uncommittedFiles) ? up.uncommittedFiles : []),
+          ...upLocks,
+        ]),
+      ]
+        .map((f) => normalizeRepoRelPath(f, root))
+        .filter((f) => f && !isEphemeralDirtyPath(f));
+
+      const dirtyGovernance =
+        up.landedInHead === true ? [] : dirty.filter((f) => f === ".devbox" || f.startsWith(".devbox/"));
+      let overlapDirty = dirty.filter((mf) => upFiles.some((uf) => pathsOverlap(mf, uf)));
+      if (dirtyGovernance.length > 0) {
+        overlapDirty = [...new Set([...overlapDirty, ...dirtyGovernance])].sort();
+      }
+      if (up.landedInHead === false && upFiles.length === 0 && overlapDirty.length === 0) {
+        overlapDirty = dirty;
+      }
+
+      if (overlapDirty.length > 0) {
+        blockers.push({
+          depId: up.id,
+          title: up.title || "",
+          code: "UPSTREAM_UNCOMMITTED_IN_MAIN",
+          files: overlapDirty,
+          detail: `前置任务 #${up.id}（「${up.title || ""}」）未将改动提交至 main HEAD，主工作区仍滞留未提交文件: ${overlapDirty.join(", ")}。请先在主仓核验并 git commit 后再切分下游 worktree。`,
+        });
+      }
+    }
+  }
+
+  return {
+    ok: blockers.length === 0,
+    skipped: false,
+    code: blockers.length ? "UPSTREAM_NOT_IN_HEAD" : null,
+    blockers,
+    head: gitInfo.head,
+    branch: gitInfo.branch,
+    detail: blockers.map((b) => b.detail).join(" | "),
+  };
+}
+
+/**
+ * Guard against switching a board from `shared` -> `worktree` while shared tasks are in_progress
+ * or uncommitted non-ephemeral edits remain in main repo working tree.
+ */
+export function checkWorktreeSwitchSafety(project, state, { force = false } = {}) {
+  if (force) {
+    return { ok: true, skipped: false, code: null, dirtyFiles: [], activeSharedTaskIds: [], detail: "" };
+  }
+  const root = resolveMainRepoRoot(project || state?.project);
+  const gitInfo = isGitRepoWithHead(root);
+  if (!gitInfo.ok) {
+    return { ok: true, skipped: true, code: null, dirtyFiles: [], activeSharedTaskIds: [], detail: "" };
+  }
+  const activeSharedTaskIds = (state?.tasks || [])
+    .filter((t) => t.status === "in_progress" && (!t.worktree || t.worktree.status === "merged" || t.worktree.status === "cancelled"))
+    .map((t) => t.id);
+  const dirtyFiles = listMainDirtyFiles(root);
+  if (activeSharedTaskIds.length > 0) {
+    const ids = activeSharedTaskIds.map((id) => `#${id}`).join(", ");
+    return {
+      ok: false,
+      skipped: false,
+      code: "ACTIVE_SHARED_TASKS",
+      dirtyFiles,
+      activeSharedTaskIds,
+      detail: `仍有共享模式（shared）进行中任务 ${ids}，暂禁止切换为 worktree 模式；请先让它们收尾并提交主仓改动（或显式传 --force）。`,
+    };
+  }
+  if (dirtyFiles.length > 0) {
+    const preview = dirtyFiles.slice(0, 10).join(", ") + (dirtyFiles.length > 10 ? ` 等共 ${dirtyFiles.length} 个文件` : "");
+    return {
+      ok: false,
+      skipped: false,
+      code: "MAIN_TREE_DIRTY",
+      dirtyFiles,
+      activeSharedTaskIds: [],
+      detail: `主工作区仍有未提交改动（${preview}），禁止在未合入提交前切换至 worktree 模式（否则后续 worktree 将从缺少这些改动的旧 HEAD 切出）。请先在主仓 git add & git commit 提交（或清理工作区）后再切换（或显式传 --force / force:true）。`,
+    };
+  }
+  return { ok: true, skipped: false, code: null, dirtyFiles: [], activeSharedTaskIds: [], detail: "" };
 }
 
 /**
@@ -634,7 +836,20 @@ export function cleanupTaskWorktree({ project, worktree, deleteBranch = false })
  * 4. Runs `git merge --no-ff` into main; on success removes worktree + safe-deletes branch.
  * 5. On conflict immediately aborts merge (`git merge --abort`), preserving worktree & branch.
  */
-export async function mergeAndCleanupTaskWorktree({ project, swarm, taskId, agent, title = "", worktree }) {
+export async function mergeAndCleanupTaskWorktree({
+  project,
+  swarm,
+  taskId,
+  agent,
+  title = "",
+  worktree,
+  lockedFiles = [],
+  otherLockedFiles = [],
+  taskClaimedAt = null,
+  hasActiveSharedPeer = false,
+  taskFiles = [],
+  allowMainDirtyNoop = false,
+}) {
   const root = resolveMainRepoRoot(project);
   if (!root || !fs.existsSync(root)) {
     return {
@@ -794,6 +1009,43 @@ export async function mergeAndCleanupTaskWorktree({ project, swarm, taskId, agen
     const aheadRes = runGit(root, ["rev-list", "--count", `HEAD..${branch}`]);
     const commitsAhead = aheadRes.ok ? Number(aheadRes.stdout.trim()) || 0 : 0;
     if (commitsAhead === 0) {
+      if (!allowMainDirtyNoop) {
+        const dirtyMain = listMainDirtyFiles(root);
+        if (dirtyMain.length > 0) {
+          const ownPaths = [...new Set([...(lockedFiles || []), ...(taskFiles || [])])]
+            .map((p) => normalizeRepoRelPath(p, root))
+            .filter((p) => p && !isEphemeralDirtyPath(p));
+          const lockedOverlap = dirtyMain.filter((mf) => ownPaths.some((lf) => pathsOverlap(mf, lf)));
+          const recentMainDirty = [];
+          const claimedMs = taskClaimedAt ? Date.parse(taskClaimedAt) || 0 : 0;
+          if (!hasActiveSharedPeer && claimedMs > 0) {
+            const otherNorm = (otherLockedFiles || []).map((p) => normalizeRepoRelPath(p, root)).filter(Boolean);
+            for (const mf of dirtyMain) {
+              if (otherNorm.some((of) => pathsOverlap(mf, of))) continue;
+              try {
+                const st = fs.lstatSync(path.join(root, mf));
+                if (st.mtimeMs >= claimedMs - 500) recentMainDirty.push(mf);
+              } catch {
+                // ignore deleted files unless explicitly locked
+              }
+            }
+          }
+          const suspect = [...new Set([...lockedOverlap, ...recentMainDirty])].sort();
+          if (suspect.length > 0) {
+            return {
+              ok: false,
+              code: "WORKTREE_EMPTY_MAIN_DIRTY",
+              merged: false,
+              mergeCommit: null,
+              files: [],
+              conflicts: suspect,
+              baseBranch: targetBase,
+              detail: `Worktree ${wtDir} (${branch}) has 0 commits ahead of HEAD, while main working tree has uncommitted changes (${suspect.join(", ")}). It looks like edits were written to main repo instead of WorktreePath (${wtDir}). Copy/apply your changes into ${wtDir}, re-run tests there, and re-run swarmctl done.`,
+              worktree: { ...worktree, branch, status: "blocked", lastConflicts: suspect },
+            };
+          }
+        }
+      }
       cleanupTaskWorktree({ project: root, worktree: { ...worktree, branch }, deleteBranch: true });
       return {
         ok: true,

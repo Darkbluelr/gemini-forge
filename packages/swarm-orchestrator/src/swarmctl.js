@@ -25,10 +25,17 @@ import {
 } from "./store.js";
 import {
   checkpointHandoverWorktree,
+  checkWorktreeSwitchSafety,
   cleanupTaskWorktree,
+  isEphemeralDirtyPath,
+  isGitRepoWithHead,
+  listMainDirtyFiles,
   mergeAndCleanupTaskWorktree,
+  normalizeRepoRelPath,
+  pathsOverlap,
   prepareTaskWorktree,
   resolveMainRepoRoot,
+  verifyUpstreamLanded,
 } from "./worktree.js";
 
 const PRIORITY_ORDER = { high: 0, normal: 1, low: 2 };
@@ -40,26 +47,67 @@ function depsDone(state, task) {
   );
 }
 
-export function runnableTasks(state, agent = null) {
-  return state.tasks
-    .filter(
+function sortClaimable(list, agent) {
+  return list.sort((a, b) => {
+    const mine = agent ? Number(b.assignee === agent) - Number(a.assignee === agent) : 0;
+    return (
+      mine ||
+      (PRIORITY_ORDER[a.priority || "normal"] ?? 1) - (PRIORITY_ORDER[b.priority || "normal"] ?? 1) ||
+      a.id - b.id
+    );
+  });
+}
+
+function makeUpstreamVerifyCache(state) {
+  let loaded = false;
+  let gitInfo = null;
+  let dirtyMain = null;
+  return {
+    check(task, isolationOverride = null) {
+      const boardIso = isolationPolicy(state).mode;
+      const effIso = isolationOverride || task.isolation || boardIso;
+      if (effIso !== "worktree" || !(task.dependsOn?.length > 0) || !state?.project) {
+        return { ok: true, skipped: true, blockers: [] };
+      }
+      if (!loaded) {
+        loaded = true;
+        gitInfo = isGitRepoWithHead(state.project);
+        dirtyMain = gitInfo.ok ? listMainDirtyFiles(state.project) : [];
+      }
+      if (!gitInfo.ok) return { ok: true, skipped: true, blockers: [] };
+      return verifyUpstreamLanded(state.project, state, task, { gitInfo, dirtyMain });
+    },
+  };
+}
+
+export function partitionRunnableTasks(state, agent = null, { isolationOverride = null } = {}) {
+  const candidates = sortClaimable(
+    (state.tasks || []).filter(
       (t) =>
         t.status === "todo" &&
         (!t.assignee || (agent && t.assignee === agent)) &&
         depsDone(state, t),
-    )
-    .sort((a, b) => {
-      const mine = agent ? Number(b.assignee === agent) - Number(a.assignee === agent) : 0;
-      return (
-        mine ||
-        (PRIORITY_ORDER[a.priority || "normal"] ?? 1) - (PRIORITY_ORDER[b.priority || "normal"] ?? 1) ||
-        a.id - b.id
-      );
-    });
+    ),
+    agent,
+  );
+  const cache = makeUpstreamVerifyCache(state);
+  const runnable = [];
+  const upstreamBlocked = [];
+  for (const t of candidates) {
+    const up = cache.check(t, isolationOverride);
+    if (up.ok) runnable.push(t);
+    else upstreamBlocked.push({ task: t, upstream: up });
+  }
+  return { runnable, upstreamBlocked };
+}
+
+export function runnableTasks(state, agent = null, opts = {}) {
+  return partitionRunnableTasks(state, agent, opts).runnable;
 }
 
 export function countWaveRunnable(state) {
-  return state.tasks.filter((t) => t.status === "todo" && depsDone(state, t)).length;
+  const cache = makeUpstreamVerifyCache(state);
+  return (state.tasks || []).filter((t) => t.status === "todo" && depsDone(state, t) && cache.check(t).ok).length;
 }
 
 function ensureAgent(state, name, role = "worker") {
@@ -340,6 +388,29 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
   if (cmd === "config") {
     const reqRev = parseRequireReviewFlag(flags);
     const iso = parseIsolationFlag(flags, { allowAuto: true });
+    const force = Boolean(flags.force);
+    if (iso !== undefined && !force) {
+      const preState = await store.view();
+      const prevIso = isolationPolicy(preState);
+      const targetMode = iso === null ? "worktree" : iso;
+      const isSwitchingToWorktree = targetMode === "worktree" && (prevIso.mode === "shared" || iso === "worktree");
+      if (isSwitchingToWorktree) {
+        const safety = checkWorktreeSwitchSafety(preState.project || project, preState, { force: false });
+        if (!safety.ok) {
+          emit(
+            {
+              ok: false,
+              code: safety.code,
+              dirtyFiles: safety.dirtyFiles,
+              activeSharedTaskIds: safety.activeSharedTaskIds,
+              detail: safety.detail,
+            },
+            `[SWARM_WORKTREE_SWITCH_BLOCKED] (${safety.code}) ${safety.detail}`,
+          );
+          return 1;
+        }
+      }
+    }
     const res = await store.update((state) => {
       if (project && !state.project) state.project = project;
       if (reqRev !== undefined) {
@@ -379,6 +450,24 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const goal = flags.goal ? String(flags.goal) : null;
     const reqRev = parseRequireReviewFlag(flags);
     const iso = parseIsolationFlag(flags, { allowAuto: true });
+    const force = Boolean(flags.force);
+    if (iso === "worktree" && !force) {
+      const preState = await store.view();
+      const safety = checkWorktreeSwitchSafety(preState.project || project, preState, { force: false });
+      if (!safety.ok) {
+        emit(
+          {
+            ok: false,
+            code: safety.code,
+            dirtyFiles: safety.dirtyFiles,
+            activeSharedTaskIds: safety.activeSharedTaskIds,
+            detail: safety.detail,
+          },
+          `[SWARM_WORKTREE_SWITCH_BLOCKED] (${safety.code}) ${safety.detail}`,
+        );
+        return 1;
+      }
+    }
     const res = await store.update((state) => {
       if (project && !state.project) state.project = project;
       if (reqRev !== undefined) {
@@ -436,6 +525,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       `Goal: ${snap.goal || "(none)"}`,
     ];
     if (snap.tasks.length) {
+      const upCache = makeUpstreamVerifyCache(state);
       lines.push("Tasks:");
       for (const t of snap.tasks) {
         if (t.status === "cancelled") continue;
@@ -443,13 +533,15 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         const depStr = t.dependsOn.length ? ` deps:${t.dependsOn.map((d) => `#${d}`).join(",")}` : "";
         const own = t.assignee ? ` @${t.assignee}` : "";
         const wait = t.waitingOnDeps ? " (waiting deps)" : "";
+        const upCheck = rawTask && t.status === "todo" && !t.waitingOnDeps ? upCache.check(rawTask) : { ok: true };
+        const upWait = !upCheck.ok ? " (BLOCKED: upstream not landed in HEAD)" : "";
         const rev = t.review ? ` [review:${t.review.verdict}]` : "";
         const wt = rawTask?.worktree;
         const wtTag =
           wt?.branch && wt.status && !["merged", "cancelled"].includes(wt.status)
             ? ` [wt: ${wt.branch}]${wt.status === "conflict" ? " [CONFLICT]" : wt.status === "handover" ? " [handover]" : ""}`
             : "";
-        lines.push(`  #${t.id} [${t.status}${t.status === "in_progress" ? ` ${t.progress}%` : ""}] ${t.title}${own}${depStr}${wait}${rev}${wtTag}`);
+        lines.push(`  #${t.id} [${t.status}${t.status === "in_progress" ? ` ${t.progress}%` : ""}] ${t.title}${own}${depStr}${wait}${upWait}${rev}${wtTag}`);
       }
     }
     if (snap.locks.length) {
@@ -601,6 +693,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       }
 
       let task = null;
+      let blockedTasks = [];
       if (wantedId) {
         task = state.tasks.find((t) => t.id === wantedId);
         if (!task) throw new Error(`No task #${wantedId}`);
@@ -613,19 +706,57 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         if (!depsDone(state, task)) {
           throw new Error(`Task #${wantedId} is waiting on dependencies`);
         }
+        const effectiveIso = claimIsolationOverride || task.isolation || boardIso.mode;
+        if (effectiveIso === "worktree") {
+          const upCheck = verifyUpstreamLanded(state.project || project, state, task);
+          if (!upCheck.ok) {
+            state.agents[agent].status = "offline";
+            state.agents[agent].waitingUntil = null;
+            return {
+              status: "UPSTREAM_BLOCKED",
+              blockedTasks: [{ task: structuredClone(task), upstream: upCheck }],
+              upstream: upCheck,
+              messages: msgs,
+              project: state.project || project,
+              swarm: state.swarm || swarm,
+            };
+          }
+        }
       } else {
-        task = runnableTasks(state, agent)[0] || null;
+        const part = partitionRunnableTasks(state, agent, { isolationOverride: claimIsolationOverride });
+        task = part.runnable[0] || null;
+        blockedTasks = part.upstreamBlocked;
       }
 
       if (!task) {
         // Park agent cleanly as offline/idle so dashboard doesn't treat it as stalled
         state.agents[agent].status = "offline";
         state.agents[agent].waitingUntil = null;
+        if (blockedTasks.length > 0) {
+          return {
+            status: "UPSTREAM_BLOCKED",
+            blockedTasks: blockedTasks.map((b) => ({ task: structuredClone(b.task), upstream: b.upstream })),
+            upstream: blockedTasks[0].upstream,
+            messages: msgs,
+            project: state.project || project,
+            swarm: state.swarm || swarm,
+          };
+        }
         const totals = snapshot(state).totals;
         const waitingDeps = state.tasks.filter((t) => t.status === "todo" && !depsDone(state, t)).length;
         return { status: "IDLE", totals, waitingDeps, messages: msgs };
       }
 
+      const prevTaskState = {
+        status: task.status,
+        assignee: task.assignee ?? null,
+        claimedAt: task.claimedAt ?? null,
+        progressAt: task.progressAt ?? null,
+        updatedAt: task.updatedAt ?? null,
+        progress: task.progress ?? 0,
+        eta: task.eta ?? null,
+        baseCommit: task.baseCommit ?? null,
+      };
       task.status = "in_progress";
       task.assignee = agent;
       task.updatedAt = task.claimedAt = task.progressAt = now();
@@ -637,6 +768,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       return {
         status: "CLAIMED",
         task: structuredClone(task),
+        prevTaskState,
         notes: state.notes,
         locks: state.locks,
         messages: msgs,
@@ -648,6 +780,33 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         swarm: state.swarm || swarm,
       };
     });
+
+    if (res.status === "UPSTREAM_BLOCKED") {
+      const msgBlock = formatUnreadBlock(res.messages);
+      const blockerLines = [];
+      for (const item of res.blockedTasks || []) {
+        blockerLines.push(`  - Downstream task #${item.task.id} "${item.task.title}":`);
+        for (const b of item.upstream?.blockers || []) {
+          blockerLines.push(`      * [${b.code}] ${b.detail}`);
+        }
+      }
+      emit(
+        {
+          ok: false,
+          code: "SWARM_UPSTREAM_NOT_IN_HEAD",
+          blockers: res.upstream?.blockers || [],
+          blockedTaskIds: (res.blockedTasks || []).map((b) => b.task.id),
+          detail: res.upstream?.detail || "Upstream dependencies have not landed in main HEAD.",
+        },
+        [
+          `[SWARM_UPSTREAM_NOT_IN_HEAD] Refused to claim/cut worktree because upstream dependencies have NOT landed in main git HEAD:`,
+          ...blockerLines,
+          `Required remediation: land/commit the listed upstream edits on main (or finish merging upstream worktree branches) before re-claiming.${msgBlock}`,
+          `ACTION REQUIRED: STOP THIS TURN IMMEDIATELY until upstream changes land in main HEAD.`,
+        ].join("\n"),
+      );
+      return 1;
+    }
 
     if (res.status === "IDLE") {
       const msgBlock = formatUnreadBlock(res.messages);
@@ -670,6 +829,14 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         existingWorktree: res.task.worktree || null,
       });
       if (!prep.ok) {
+        if (res.status === "CLAIMED" && res.prevTaskState) {
+          await store.update((state) => {
+            const t = state.tasks.find((x) => x.id === res.task.id);
+            if (t && t.status === "in_progress" && t.assignee === agent) {
+              Object.assign(t, res.prevTaskState);
+            }
+          });
+        }
         emit(
           { ok: false, code: "WORKTREE_PREPARE_FAILED", taskId: res.task.id, reason: prep.reason, detail: prep.detail },
           `[SWARM_WORKTREE_ERROR] Failed to prepare worktree for #${res.task.id}: ${prep.detail || prep.reason}`,
@@ -882,11 +1049,25 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           };
         }
       }
+      const lockedFiles = [];
+      const otherLockedFiles = [];
+      for (const [k, l] of Object.entries(state.locks || {})) {
+        if (l.taskId === taskId || (l.by === agent && !l.taskId)) lockedFiles.push(k);
+        else otherLockedFiles.push(k);
+      }
+      const hasActiveSharedPeer = (state.tasks || []).some(
+        (x) => x.id !== taskId && x.status === "in_progress" && !x.worktree,
+      );
       return {
         ok: true,
         id: t.id,
         title: t.title,
         worktree: t.worktree ? structuredClone(t.worktree) : null,
+        lockedFiles,
+        otherLockedFiles,
+        hasActiveSharedPeer,
+        taskClaimedAt: t.claimedAt || t.createdAt || null,
+        taskFiles: Array.isArray(t.files) ? [...t.files] : [],
         project: state.project || project,
         swarm: state.swarm || swarm,
       };
@@ -932,6 +1113,12 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         agent,
         title: preflight.title,
         worktree: activeWorktree,
+        lockedFiles: preflight.lockedFiles,
+        otherLockedFiles: preflight.otherLockedFiles,
+        taskClaimedAt: preflight.taskClaimedAt,
+        hasActiveSharedPeer: preflight.hasActiveSharedPeer,
+        taskFiles: preflight.taskFiles,
+        allowMainDirtyNoop: force,
       });
       if (!mergeRes.ok) {
         await store.update((state) => {
@@ -1064,6 +1251,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       if (mergeRes?.ok) {
         t.mergeCommit = mergeRes.mergeCommit || null;
         t.worktree = mergeRes.worktree;
+        delete t.landedInHead;
+        delete t.uncommittedFiles;
         if (Array.isArray(mergeRes.files) && mergeRes.files.length > 0) {
           t.files = mergeRes.files;
         } else if (!Array.isArray(t.files)) {
@@ -1081,9 +1270,22 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       } else if (cancelRes) {
         t.worktree = { ...(t.worktree || {}), status: "cancelled", cleanedAt: now() };
       } else if (nextStatus === "done" || nextStatus === "review") {
-        const detected = changedFiles(state, t);
+        const detected = changedFiles(state, t).filter((f) => !isEphemeralDirtyPath(f));
         if (detected.length > 0 || !Array.isArray(t.files) || t.files.length === 0) {
           t.files = detected;
+        }
+        const projRoot = state.project || project;
+        if (nextStatus === "done" && isGitRepoWithHead(projRoot).ok) {
+          const dirtyMain = listMainDirtyFiles(projRoot);
+          const ownNorm = (t.files || []).map((f) => normalizeRepoRelPath(f, projRoot)).filter(Boolean);
+          const taskDirty = dirtyMain.filter((mf) => ownNorm.some((tf) => pathsOverlap(mf, tf)));
+          if (taskDirty.length > 0) {
+            t.landedInHead = false;
+            t.uncommittedFiles = taskDirty;
+          } else {
+            t.landedInHead = true;
+            delete t.uncommittedFiles;
+          }
         }
       }
       // Auto-release agent's locks on completion / block / return
@@ -1140,6 +1342,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         review: validatedReview,
         mergeCommit: mergeRes?.mergeCommit || null,
         files: t.files || [],
+        uncommittedFiles: Array.isArray(t.uncommittedFiles) ? t.uncommittedFiles : [],
         worktree: t.worktree || null,
         handoverCommit: handoverRes?.commitSha || null,
         broadcastedId,
@@ -1182,9 +1385,13 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const revTag = res.review ? ` [review:${res.review.verdict} ref=${res.review.ref}]` : "";
     const mergeTag = res.mergeCommit ? ` [merged=${res.mergeCommit.slice(0, 8)}]` : "";
     const msgTag = res.broadcastedId ? ` [broadcast:#${res.broadcastedId}]` : "";
+    const uncommittedWarn =
+      res.uncommittedFiles?.length > 0
+        ? `\n[UNCOMMITTED_IN_MAIN] Shared task #${res.id} left uncommitted file(s) in main repo: ${res.uncommittedFiles.join(", ")}. Downstream worktree tasks depending on #${res.id} remain blocked until committed to main HEAD.`
+        : "";
     emit(
       res,
-      `[SWARM_${res.status.toUpperCase()}] #${res.id}${revTag}${mergeTag}${msgTag} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}\n${nextHint}${formatUnreadBlock(res.messages)}`,
+      `[SWARM_${res.status.toUpperCase()}] #${res.id}${revTag}${mergeTag}${msgTag} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}${uncommittedWarn}\n${nextHint}${formatUnreadBlock(res.messages)}`,
     );
     return 0;
   }

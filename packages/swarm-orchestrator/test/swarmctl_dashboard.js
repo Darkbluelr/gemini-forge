@@ -2,6 +2,7 @@
 // CSRF-protected Dashboard POST /api/launch, and wave-completion notifications.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -696,6 +697,41 @@ try {
       assert.equal(apiSnap.requireReview, true);
       assert.equal(apiSnap.tasks.find((t) => t.id === 1).review?.verdict, "PASS");
       assert.equal(apiSnap.tasks.find((t) => t.id === 1).review?.ref, "subagent-conv-99ab12");
+
+      // 8) Git repo shared -> worktree switch guard returns 409 MAIN_TREE_DIRTY until committed (or force:true)
+      const gitProj = path.join(tmp, "git-switch-guard");
+      fs.mkdirSync(gitProj, { recursive: true });
+      execFileSync("git", ["-C", gitProj, "init", "-q"]);
+      execFileSync("git", ["-C", gitProj, "config", "user.name", "Test"]);
+      execFileSync("git", ["-C", gitProj, "config", "user.email", "test@example.com"]);
+      fs.writeFileSync(path.join(gitProj, "init.txt"), "v1\n");
+      execFileSync("git", ["-C", gitProj, "add", "-A"]);
+      execFileSync("git", ["-C", gitProj, "commit", "-qm", "init"]);
+
+      await ctl(["join", "--project", gitProj, "--swarm", "switch-guard", "--agent", "mgr", "--role", "manager", "--isolation", "shared"]);
+      fs.writeFileSync(path.join(gitProj, "uncommitted.py"), "dirty = True\n");
+
+      const dirtyRes = await fetch(`${baseUrl}/api/board/isolation`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "origin": baseUrl, "x-swarm-token": csrf },
+        body: JSON.stringify({ swarm: "switch-guard", project: gitProj, mode: "worktree" }),
+      });
+      assert.equal(dirtyRes.status, 409, "dirty shared->worktree switch must fail closed with HTTP 409");
+      const dirtyBody = await dirtyRes.json();
+      assert.equal(dirtyBody.ok, false);
+      assert.equal(dirtyBody.code, "MAIN_TREE_DIRTY");
+      assert.ok(dirtyBody.dirtyFiles.includes("uncommitted.py"));
+
+      // After committing in main repo, switching to worktree succeeds cleanly (HTTP 200)
+      execFileSync("git", ["-C", gitProj, "add", "-A"]);
+      execFileSync("git", ["-C", gitProj, "commit", "-qm", "commit uncommitted.py"]);
+      const cleanRes = await fetch(`${baseUrl}/api/board/isolation`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "origin": baseUrl, "x-swarm-token": csrf },
+        body: JSON.stringify({ swarm: "switch-guard", project: gitProj, mode: "worktree" }),
+      });
+      assert.equal(cleanRes.status, 200);
+      assert.equal((await cleanRes.json()).isolationMode, "worktree");
     } finally {
       srvInfo2.server.close();
     }

@@ -28,6 +28,7 @@ import {
   recordRecentReservations,
 } from "./launch_cli.js";
 import { countWaveRunnable } from "./swarmctl.js";
+import { checkWorktreeSwitchSafety } from "./worktree.js";
 
 export const DASHBOARD_PORT = Number(process.env.SWARM_DASHBOARD_PORT) || 56432;
 const ENTRY = path.join(path.dirname(fileURLToPath(import.meta.url)), "index.js");
@@ -474,6 +475,30 @@ export async function createDashboardServer({
         const targetSwarm = String(body.swarm || "default").trim() || "default";
         const targetProject = body.project ? String(body.project) : null;
         const store = await followMove(new SwarmStore(targetSwarm, { project: targetProject }));
+        const force = Boolean(body.force);
+        if (!force) {
+          const preState = await store.view();
+          const prevMode = isolationPolicy(preState).mode;
+          const targetMode = isAuto ? "worktree" : normMode;
+          const switchingToWorktree = targetMode === "worktree" && (prevMode === "shared" || normMode === "worktree");
+          if (switchingToWorktree) {
+            const safety = checkWorktreeSwitchSafety(preState.project || targetProject, preState, { force: false });
+            if (!safety.ok) {
+              return send(
+                res,
+                409,
+                "application/json",
+                JSON.stringify({
+                  ok: false,
+                  code: safety.code,
+                  error: safety.detail,
+                  dirtyFiles: safety.dirtyFiles,
+                  activeSharedTaskIds: safety.activeSharedTaskIds,
+                }),
+              );
+            }
+          }
+        }
         const policy = await store.update((state) => {
           if (isAuto) delete state.isolationMode;
           else state.isolationMode = normMode;
@@ -1062,6 +1087,9 @@ $("isolationModeBtn").onclick = async () => {
     })).json();
     if (r.ok) {
       renderIsolationBtn(r.isolationMode, r.isolationSource);
+      load();
+    } else {
+      window.alert("切换 Worktree 模式被拦截：" + (r.error || r.code || "主仓仍有未提交改动或进行中的 shared 任务"));
       load();
     }
   } catch {} finally { btn.disabled = false; }

@@ -11,15 +11,21 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ISOLATION_MODES, changedFiles, isWorktreeIsolation, isolationPolicy } from "../src/board.js";
-import { detectProject, projectRoot } from "../src/store.js";
+import { runWaveRelayPhase } from "../src/supervisor/phases/wave_relay.js";
+import { SupervisorCaseStore } from "../src/supervisor/case_store.js";
+import { detectProject, openBoard, projectRoot } from "../src/store.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { runSwarmCtl } from "../src/swarmctl.js";
 import {
   ensureWorktreeExcluded,
+  isEphemeralDirtyPath,
   isGitRepoWithHead,
   resolveMainRepoRoot,
   sanitizeRefSegment,
   taskBranchName,
   taskWorktreeDir,
+  verifyUpstreamLanded,
 } from "../src/worktree.js";
 
 const SWARMCTL_BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "swarmctl.js");
@@ -582,6 +588,322 @@ try {
       .split(/\r?\n/)
       .filter((l) => l.trim() === ".swarm/worktrees/");
     assert.equal(excludeLines.length, 1, "ensureWorktreeExcluded must be idempotent");
+  }
+
+  // -------------------------------------------------------------------------
+  // 10. Shared upstream uncommitted edits -> Block switch & Block downstream worktree claim (direct + transitive)
+  // -------------------------------------------------------------------------
+  {
+    const { dir } = initTempGitRepo("repo-uncommitted-upstream", {
+      "src/dom_features.py": "def base_fn(): return 1\n",
+      ".devbox/devbox.py": "def check(): return 0\n",
+    });
+    const base = ["--project", dir, "--swarm", "upstream-landing-repro"];
+    assert.equal((await ctl(["join", ...base, "--agent", "mgr", "--role", "manager", "--goal", "Upstream gate"])).code, 0);
+    assert.equal(
+      (
+        await ctl(
+          ["create", ...base, "--agent", "mgr"],
+          JSON.stringify([
+            { title: "Layer 0 shared prep", isolation: "shared" },
+            { title: "Layer 1A shared dom_features", isolation: "shared", depends_on: ["$1"] },
+            { title: "Layer 2 scorer integration", depends_on: ["$2"] },
+            { title: "Layer 3 test-owner verification", depends_on: ["$3"] },
+          ]),
+        )
+      ).code,
+      0,
+    );
+
+    // #1 finishes cleanly (no dirty edits)
+    assert.equal((await ctl(["claim", ...base, "--agent", "w1", "--task", "1"])).code, 0);
+    assert.equal((await ctl(["done", ...base, "--agent", "w1", "--task", "1", "--summary", "prep done"])).code, 0);
+
+    // Board toggles to shared, #2 modifies dom_features.py & .devbox/devbox.py and closes done WITHOUT git commit
+    assert.equal((await ctl(["config", ...base, "--isolation", "shared"])).code, 0);
+    assert.equal((await ctl(["claim", ...base, "--agent", "w2", "--task", "2"])).code, 0);
+    await new Promise((r) => setTimeout(r, 30));
+    fs.writeFileSync(path.join(dir, "src/dom_features.py"), "def base_fn(): return 1\ndef extract_v2(): return 42\n");
+    fs.writeFileSync(path.join(dir, ".devbox/devbox.py"), "def check(): return 0\ndef lint_files(): return 0\n");
+    const done2 = await ctl(["done", ...base, "--agent", "w2", "--task", "2", "--summary", "added extract_v2 without commit"]);
+    assert.equal(done2.code, 0);
+    assert.match(done2.out, /\[UNCOMMITTED_IN_MAIN\]/);
+
+    // Switching shared -> worktree while main has uncommitted edits MUST fail closed
+    const swBlocked = await ctl(["config", ...base, "--isolation", "worktree"]);
+    assert.equal(swBlocked.code, 1, "switching shared -> worktree with dirty main must fail");
+    assert.match(swBlocked.out, /\[SWARM_WORKTREE_SWITCH_BLOCKED\]/);
+    assert.match(swBlocked.out, /dom_features\.py/);
+    assert.equal(JSON.parse((await ctl(["config", ...base, "--json"])).out).isolationMode, "shared");
+
+    // Force-switch to worktree -> downstream #3 & transitive #4 MUST STILL BE BLOCKED until main commits!
+    assert.equal((await ctl(["config", ...base, "--isolation", "worktree", "--force"])).code, 0);
+    const stBlocked = await ctl(["status", ...base]);
+    assert.match(stBlocked.out, /, 0 runnable,/);
+    assert.match(stBlocked.out, /BLOCKED: upstream not landed in HEAD/);
+
+    const cl3Anon = await ctl(["claim", ...base, "--agent", "w3"]);
+    assert.equal(cl3Anon.code, 1, "anonymous claim must block when all todo tasks wait on uncommitted upstream");
+    assert.match(cl3Anon.out, /\[SWARM_UPSTREAM_NOT_IN_HEAD\]/);
+    assert.match(cl3Anon.out, /#2/);
+    assert.match(cl3Anon.out, /dom_features\.py/);
+    assert.equal(fs.existsSync(taskWorktreeDir(dir, 3)), false, "blocked claim must never create worktree");
+
+    const cl3Explicit = await ctl(["claim", ...base, "--agent", "w3", "--task", "3"]);
+    assert.equal(cl3Explicit.code, 1);
+    assert.match(cl3Explicit.out, /\[SWARM_UPSTREAM_NOT_IN_HEAD\]/);
+
+    // Verify task #3 stayed cleanly in `todo` with no assignee
+    const store = await openBoard("upstream-landing-repro", dir);
+    const midState = await store.view();
+    assert.equal(midState.tasks.find((t) => t.id === 3).status, "todo");
+    assert.equal(midState.tasks.find((t) => t.id === 3).assignee, null);
+
+    // Transitive ancestor check (#4 -> #3 -> #2): even if #3 somehow marked done on stale HEAD, #4 catches #2!
+    const fakeState = structuredClone(midState);
+    fakeState.tasks.find((t) => t.id === 3).status = "done";
+    fakeState.tasks.find((t) => t.id === 3).mergeCommit = git(dir, "rev-parse", "HEAD").trim();
+    const transCheck = verifyUpstreamLanded(dir, fakeState, fakeState.tasks.find((t) => t.id === 4));
+    assert.equal(transCheck.ok, false);
+    assert.equal(transCheck.blockers[0].depId, 2);
+
+    // Ephemeral Python cache must NOT falsely trigger dirty-main blocks after committing real files
+    assert.equal(isEphemeralDirtyPath("src/__pycache__/dom_features.cpython-311.pyc"), true);
+    assert.equal(isEphemeralDirtyPath(".devbox/devbox.py"), false);
+    fs.mkdirSync(path.join(dir, "src/__pycache__"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src/__pycache__/dom_features.cpython-311.pyc"), "bytecode");
+    git(dir, "add", "src/dom_features.py", ".devbox/devbox.py");
+    git(dir, "commit", "-qm", "land task 2 and devbox lint-files");
+
+    // Now claim #3 succeeds cleanly (despite __pycache__/*.pyc) and wt3 has extract_v2!
+    const cl3Ok = await ctl(["claim", ...base, "--agent", "w3"]);
+    assert.equal(cl3Ok.code, 0, `claim #3 after main commit should pass: ${cl3Ok.out}`);
+    const wt3 = taskWorktreeDir(dir, 3);
+    assert.match(fs.readFileSync(path.join(wt3, "src/dom_features.py"), "utf8"), /extract_v2/);
+  }
+
+  // -------------------------------------------------------------------------
+  // 11. Unmerged worktree upstream, non-ancestor mergeCommit, & MCP task_update worktree bypass block
+  // -------------------------------------------------------------------------
+  {
+    const { dir, branch } = initTempGitRepo("repo-unmerged-wt-and-mcp", { "src/app.js": "export const x = 1;\n" });
+    const base = ["--project", dir, "--swarm", "unmerged-wt-guard"];
+    assert.equal((await ctl(["join", ...base, "--agent", "mgr", "--role", "manager", "--goal", "Unmerged guard"])).code, 0);
+    assert.equal(
+      (
+        await ctl(
+          ["create", ...base, "--agent", "mgr"],
+          JSON.stringify([
+            { title: "Upstream wt task" },
+            { title: "Downstream wt task", depends_on: ["$1"] },
+          ]),
+        )
+      ).code,
+      0,
+    );
+
+    assert.equal((await ctl(["claim", ...base, "--agent", "w1", "--task", "1"])).code, 0);
+    const wt1 = taskWorktreeDir(dir, 1);
+    fs.writeFileSync(path.join(wt1, "src/app.js"), "export const x = 2;\n");
+
+    // Verify MCP server refuses `task_update(status="done")` while t1 holds unmerged worktree!
+    const mcpEntry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js");
+    const mcpClient = new Client({ name: "mcp-guard-tester", version: "1.0.0" });
+    const mcpTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [mcpEntry],
+      env: { ...process.env, SWARM_NO_UPDATE_CHECK: "1", SWARM_NO_DASHBOARD: "1" },
+      cwd: dir,
+    });
+    await mcpClient.connect(mcpTransport);
+    try {
+      const joinMcp = await mcpClient.callTool({
+        name: "swarm_join",
+        arguments: { name: "mcp-w", role: "worker", swarm: "unmerged-wt-guard", project: dir },
+      });
+      assert.equal(Boolean(joinMcp.isError), false);
+      const bypassDone = await mcpClient.callTool({
+        name: "task_update",
+        arguments: { task_id: 1, status: "done", result: "try bypassing worktree merge" },
+      });
+      assert.equal(bypassDone.isError, true, "MCP task_update(done) MUST refuse closing unmerged worktree task");
+      assert.match(bypassDone.content.map((c) => c.text).join("\n"), /WORKTREE_UNMERGED/);
+    } finally {
+      await mcpClient.close().catch(() => {});
+    }
+
+    const store = await openBoard("unmerged-wt-guard", dir);
+    await store.update((st) => {
+      st.tasks.find((t) => t.id === 1).status = "done";
+    });
+    const blk1 = await ctl(["claim", ...base, "--agent", "w2", "--task", "2"]);
+    assert.equal(blk1.code, 1);
+    assert.match(blk1.out, /UPSTREAM_WORKTREE_UNMERGED/);
+
+    const mcpClaimClient = new Client({ name: "mcp-claim-tester", version: "1.0.0" });
+    await mcpClaimClient.connect(new StdioClientTransport({
+      command: process.execPath,
+      args: [mcpEntry],
+      env: { ...process.env, SWARM_NO_UPDATE_CHECK: "1", SWARM_NO_DASHBOARD: "1" },
+      cwd: dir,
+    }));
+    try {
+      await mcpClaimClient.callTool({
+        name: "swarm_join",
+        arguments: { name: "w2", role: "worker", swarm: "unmerged-wt-guard", project: dir },
+      });
+      const mcpBlk = await mcpClaimClient.callTool({
+        name: "task_claim",
+        arguments: { task_id: 2, wait_seconds: 0 },
+      });
+      assert.equal(mcpBlk.isError, true);
+      assert.match(mcpBlk.content.map((c) => c.text).join("\n"), /SWARM_UPSTREAM_NOT_IN_HEAD/);
+    } finally {
+      await mcpClaimClient.close().catch(() => {});
+    }
+
+    git(wt1, "add", "-A");
+    git(wt1, "commit", "-qm", "unmerged branch commit");
+    const sideSha = git(wt1, "rev-parse", "HEAD").trim();
+    await store.update((st) => {
+      const t1 = st.tasks.find((t) => t.id === 1);
+      t1.worktree.status = "merged";
+      t1.worktree.mergeCommit = sideSha;
+      t1.mergeCommit = sideSha;
+    });
+    const blk2 = await ctl(["claim", ...base, "--agent", "w2", "--task", "2"]);
+    assert.equal(blk2.code, 1);
+    assert.match(blk2.out, /UPSTREAM_COMMIT_NOT_IN_HEAD/);
+
+    await store.update((st) => {
+      const t1 = st.tasks.find((t) => t.id === 1);
+      t1.status = "in_progress";
+      t1.worktree.status = "active";
+      t1.mergeCommit = null;
+      delete t1.worktree.mergeCommit;
+    });
+    assert.equal((await ctl(["done", ...base, "--agent", "w1", "--task", "1", "--summary", "merged"])).code, 0);
+    assert.equal((await ctl(["claim", ...base, "--agent", "w2", "--task", "2"])).code, 0);
+    assert.equal(fs.readFileSync(path.join(taskWorktreeDir(dir, 2), "src/app.js"), "utf8"), "export const x = 2;\n");
+    void branch;
+  }
+
+  // -------------------------------------------------------------------------
+  // 12. WORKTREE_EMPTY_MAIN_DIRTY: worker accidentally edits main repo instead of WorktreePath
+  // -------------------------------------------------------------------------
+  {
+    const { dir } = initTempGitRepo("repo-wrong-cwd", {
+      "src/oops.py": "v = 1\n",
+      "src/unlocked_oops.py": "u = 1\n",
+    });
+    const base = ["--project", dir, "--swarm", "wrong-cwd"];
+    assert.equal((await ctl(["join", ...base, "--agent", "mgr", "--role", "manager", "--goal", "Wrong cwd guard"])).code, 0);
+    assert.equal(
+      (
+        await ctl(
+          ["create", ...base, "--agent", "mgr"],
+          JSON.stringify([
+            { title: "Locked accidental main edit" },
+            { title: "Unlocked accidental main edit" },
+          ]),
+        )
+      ).code,
+      0,
+    );
+
+    assert.equal((await ctl(["claim", ...base, "--agent", "w1", "--task", "1"])).code, 0);
+    assert.equal((await ctl(["lock", ...base, "--agent", "w1", "--task", "1", "src/oops.py"])).code, 0);
+    const wt1 = taskWorktreeDir(dir, 1);
+    fs.writeFileSync(path.join(dir, "src/oops.py"), "v = 999\n");
+
+    const badDone1 = await ctl(["done", ...base, "--agent", "w1", "--task", "1", "--summary", "oops edited main"]);
+    assert.equal(badDone1.code, 1, "must refuse NO_CHANGES when locked file is dirty in main");
+    assert.match(badDone1.out, /WORKTREE_EMPTY_MAIN_DIRTY/);
+    assert.equal(fs.existsSync(wt1), true, "worktree must be preserved so worker can apply edits there");
+
+    assert.equal((await ctl(["claim", ...base, "--agent", "w2", "--task", "2"])).code, 0);
+    const wt2 = taskWorktreeDir(dir, 2);
+    await new Promise((r) => setTimeout(r, 30));
+    fs.writeFileSync(path.join(dir, "src/unlocked_oops.py"), "u = 888\n");
+    const badDone2 = await ctl(["done", ...base, "--agent", "w2", "--task", "2", "--summary", "unlocked oops"]);
+    assert.equal(badDone2.code, 1, "must refuse NO_CHANGES when recent dirty file appears in main");
+    assert.match(badDone2.out, /WORKTREE_EMPTY_MAIN_DIRTY/);
+    assert.equal(fs.existsSync(wt2), true);
+  }
+
+  // -------------------------------------------------------------------------
+  // 13. Supervisor wave_relay skips upstream-blocked tasks & emits warning card without wasting worker launches
+  // -------------------------------------------------------------------------
+  {
+    const { dir } = initTempGitRepo("repo-supervisor-upstream-pause", {
+      "src/feature.py": "val = 0\n",
+    });
+    const base = ["--project", dir, "--swarm", "sup-up-gate"];
+    assert.equal((await ctl(["join", ...base, "--agent", "mgr", "--role", "manager", "--goal", "Supervisor upstream"])).code, 0);
+    assert.equal(
+      (
+        await ctl(
+          ["create", ...base, "--agent", "mgr"],
+          JSON.stringify([
+            { title: "Shared prep", isolation: "shared" },
+            { title: "Downstream worktree", depends_on: ["$1"] },
+          ]),
+        )
+      ).code,
+      0,
+    );
+    assert.equal((await ctl(["claim", ...base, "--agent", "w1", "--task", "1"])).code, 0);
+    await new Promise((r) => setTimeout(r, 30));
+    fs.writeFileSync(path.join(dir, "src/feature.py"), "val = 123\n");
+    assert.equal((await ctl(["done", ...base, "--agent", "w1", "--task", "1", "--summary", "shared dirty"])).code, 0);
+
+    const store = await openBoard("sup-up-gate", dir);
+    const state = await store.view();
+    const caseStore = new SupervisorCaseStore(path.join(tmp, ".sup-up-case"));
+    let launchCount = 0;
+    const fakeCtx = {
+      config: { maxBoardAgeHours: 6, maxPerBoardWorkers: 4, maxGlobalWorkers: 8, maxRespawnsPerBoard: 16, respawnCooldownSec: 0 },
+      store: caseStore,
+      ignoreTempProjects: false,
+      isBoardManaged: () => true,
+      isLaunchBusyFn: () => false,
+      setLaunchBusyFn: () => {},
+      launchFn: async () => {
+        launchCount++;
+        return { ok: true, results: [{ conversationId: "c-new" }] };
+      },
+    };
+
+    await runWaveRelayPhase(fakeCtx, {
+      loadedBoards: [{ store, state }],
+      sidebarEntries: [],
+      perBoardActive: {},
+      perBoardPending: {},
+      nowMs: Date.now(),
+      force: true,
+      canLaunchForeground: true,
+      globalActive: 0,
+      maxUiActionsRemaining: 2,
+    });
+    assert.equal(launchCount, 0, "Supervisor MUST NOT spawn downstream worker while upstream #1 is uncommitted in main");
+    const cardsBefore = caseStore.readCards();
+    assert.ok(cardsBefore.some((c) => String(c.dedupKey || "").startsWith("upstream_unmerged:") && c.summary.includes("feature.py")));
+
+    git(dir, "add", "src/feature.py");
+    git(dir, "commit", "-qm", "commit feature.py");
+    await runWaveRelayPhase(fakeCtx, {
+      loadedBoards: [{ store, state: await store.view() }],
+      sidebarEntries: [],
+      perBoardActive: {},
+      perBoardPending: {},
+      nowMs: Date.now(),
+      force: true,
+      canLaunchForeground: true,
+      globalActive: 0,
+      maxUiActionsRemaining: 2,
+    });
+    assert.equal(launchCount, 1, "Supervisor launches downstream worker once main commits upstream changes");
+    assert.equal(caseStore.readCards().some((c) => String(c.dedupKey || "").startsWith("upstream_unmerged:")), false);
   }
 
   console.log("worktree test passed");

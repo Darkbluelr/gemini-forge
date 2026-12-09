@@ -2,6 +2,7 @@
 
 import { isReviewRequired, isolationPolicy } from "../../board.js";
 import { readRecentReservations, recordRecentReservations } from "../../launch_cli.js";
+import { isGitRepoWithHead, listMainDirtyFiles, verifyUpstreamLanded } from "../../worktree.js";
 import { boardKey } from "../case_store.js";
 import * as sidebarMatcher from "../sidebar_matcher.js";
 import * as boardPolicy from "../board_policy.js";
@@ -106,12 +107,58 @@ export async function runWaveRelayPhase(
       }
     }
 
-    const runnableTodoTasks = allTasks.filter((t) => {
+    const candidateTodos = allTasks.filter((t) => {
       if (t.status !== "todo") return false;
       const a = String(t.assignee || "").trim().toLowerCase();
       if (a === "manager") return false;
       return (t.dependsOn || []).every((id) => allTasks.find((x) => x.id === id)?.status === "done");
     });
+    const boardIsoMode = isolationPolicy(state).mode;
+    const needsUpCheck = proj && candidateTodos.some((t) => (t.isolation || boardIsoMode) === "worktree" && (t.dependsOn?.length > 0));
+    const gitInfo = needsUpCheck ? isGitRepoWithHead(proj) : null;
+    const dirtyMain = gitInfo?.ok ? listMainDirtyFiles(proj) : [];
+    const runnableTodoTasks = [];
+    const upstreamBlockedTodos = [];
+    for (const t of candidateTodos) {
+      const effIso = t.isolation || boardIsoMode;
+      if (effIso === "worktree" && (t.dependsOn?.length > 0) && gitInfo?.ok) {
+        const up = verifyUpstreamLanded(proj, state, t, { gitInfo, dirtyMain });
+        if (!up.ok) {
+          upstreamBlockedTodos.push({ task: t, upstream: up });
+          continue;
+        }
+      }
+      runnableTodoTasks.push(t);
+    }
+    const upstreamCardKey = `upstream_unmerged:${bKey}`;
+    if (upstreamBlockedTodos.length > 0) {
+      const firstBlk = upstreamBlockedTodos[0];
+      const blockedNums = upstreamBlockedTodos.map((b) => `#${b.task.id}`).join("、");
+      const { isNew } = ctx.store.upsertCard({
+        dedupKey: upstreamCardKey,
+        severity: "warn",
+        swarm: sw,
+        project: proj,
+        taskId: firstBlk.task.id,
+        title: `看板「${sw}」暂停派发下游（前置未合入 main HEAD）`,
+        summary: `${blockedNums} 等下游任务被阻断，禁止从旧 HEAD 切分 worktree：${firstBlk.upstream.detail}`,
+        recommendation: "请先在主仓核验并提交未合入改动（或让前置 worktree 执行 swarmctl done 合流），随后即可自动解锁继续接力。",
+        actions: [{ id: "dismiss", label: "知道了" }],
+      });
+      if (isNew) {
+        ctx.store.appendTimeline({
+          kind: "warn",
+          swarm: sw,
+          taskId: firstBlk.task.id,
+          summary: `暂停派发 ${blockedNums}：${firstBlk.upstream.detail}`,
+        });
+      }
+    } else if (typeof ctx.store.readCards === "function") {
+      const staleCard = ctx.store.readCards().find((c) => c.dedupKey === upstreamCardKey);
+      if (staleCard && typeof ctx.store.dismissCard === "function") {
+        ctx.store.dismissCard(staleCard.id);
+      }
+    }
     if (!runnableTodoTasks.length) continue;
 
     // 2) P1-9: Unassign stale pre-assigned todo tasks REGARDLESS of claimableByFresh === 0,

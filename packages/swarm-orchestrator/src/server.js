@@ -28,6 +28,7 @@ import {
   changedFiles,
   heartbeatDue,
   heartbeatText,
+  isolationPolicy,
   progressOverdue,
   progressRequiredText,
   isWaiting,
@@ -37,6 +38,7 @@ import {
   sameProject,
   startRound,
 } from "./board.js";
+import { verifyUpstreamLanded } from "./worktree.js";
 
 const ACTIVE_WINDOW_MS = 10 * 60_000;
 // No task and not waiting for one for this long: the agent has most likely ended its turn.
@@ -222,9 +224,17 @@ function depsDone(state, task) {
 
 const PRIORITY_ORDER = { high: 0, normal: 1, low: 2 };
 
+function upstreamReadyForMcpTask(state, task) {
+  if (!(task?.dependsOn?.length > 0) || !state?.project) return { ok: true };
+  const explicitWt = state.isolationMode === "worktree" || task.isolation === "worktree";
+  const hasWtDep = task.dependsOn.some((id) => Boolean(state.tasks?.find((x) => x.id === id)?.worktree));
+  if (!explicitWt && !hasWtDep) return { ok: true };
+  return verifyUpstreamLanded(state.project, state, task);
+}
+
 function claimable(state, me) {
   return state.tasks
-    .filter((t) => t.status === "todo" && (!t.assignee || t.assignee === me) && depsDone(state, t))
+    .filter((t) => t.status === "todo" && (!t.assignee || t.assignee === me) && depsDone(state, t) && upstreamReadyForMcpTask(state, t).ok)
     .sort((a, b) => {
       // tasks assigned to me first, then priority, then age
       const mine = (b.assignee === me) - (a.assignee === me);
@@ -799,6 +809,10 @@ export function createServer() {
         throw new Error(`Task #${taskId} is ${task.status}${task.assignee ? ` (@${task.assignee})` : ""}, not claimable`);
       if (task.assignee && task.assignee !== me) throw new Error(`Task #${taskId} is assigned to ${task.assignee}`);
       if (!depsDone(state, task)) throw new Error(`Task #${taskId} is waiting on dependencies ${task.dependsOn.map((d) => `#${d}`).join(",")}`);
+      const upCheck = upstreamReadyForMcpTask(state, task);
+      if (!upCheck.ok) {
+        throw new Error(`[SWARM_UPSTREAM_NOT_IN_HEAD] Task #${taskId} cannot be claimed until upstream dependencies land in git HEAD: ${upCheck.detail}`);
+      }
     } else {
       returnStalledTasks(state); // work held by silent agents becomes claimable again
       task = claimable(state, me)[0];
@@ -1152,6 +1166,16 @@ export function createServer() {
         touch(state, s.name);
         const task = state.tasks.find((t) => t.id === task_id);
         if (!task) throw new Error(`No task #${task_id}`);
+        if (
+          status === "done" &&
+          task.worktree &&
+          task.worktree.status !== "merged" &&
+          task.worktree.status !== "cancelled"
+        ) {
+          throw new Error(
+            `[WORKTREE_UNMERGED] Task #${task_id} has an unmerged git worktree (${task.worktree.branch || task.worktree.path}). Close it with \`swarmctl done --task ${task_id}\` so its branch merges cleanly into main HEAD before marking done.`,
+          );
+        }
         const changes = [];
         if (title) task.title = title;
         if (description) task.description = description;
