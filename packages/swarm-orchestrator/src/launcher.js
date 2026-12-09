@@ -106,10 +106,20 @@ export function buildManagerCloseoutPrompt({ name = "manager-closeout", project,
   return lines.join("\n");
 }
 
-export function buildWorkerLaunchPrompt({ name, role = "worker", project, swarm = "default", focus, mode = "mcp", requireReview = false }) {
+export function buildWorkerLaunchPrompt({
+  name,
+  role = "worker",
+  project,
+  swarm = "default",
+  focus,
+  mode = "mcp",
+  requireReview = false,
+  isolationMode = "worktree",
+}) {
   const cleanName = normalizeWorkerName(name);
   const cleanRole = String(role || "worker").trim().toLowerCase() || "worker";
   const cleanSwarm = String(swarm || "default").trim() || "default";
+  const cleanIsolation = String(isolationMode || "worktree").trim().toLowerCase() === "shared" ? "shared" : "worktree";
 
   if (mode === "cli") {
     const baseFlags = `${project ? ` --project "${project}"` : ""} --swarm "${cleanSwarm}" --agent "${cleanName}"`;
@@ -124,9 +134,14 @@ export function buildWorkerLaunchPrompt({ name, role = "worker", project, swarm 
         `3. 若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
       );
     } else {
+      const isolationRule =
+        cleanIsolation === "worktree"
+          ? `   - 【Worktree 隔离与分层校验】若 \`swarmctl claim\` 输出 \`WORKTREE ISOLATION: ACTIVE\` 与 \`WorktreePath: <dir>\`，**所有**代码阅读、编辑（\`gbatch\` / \`run_command\`）与测试校验都必须在 \`WorktreePath\` 内执行（**禁止**修改主项目根目录中的文件！）。执行 \`swarmctl done\` 时你的任务分支会自动提交并串行合流回主干；若返回 \`[SWARM_MERGE_CONFLICT]\`，在你的 worktree 内运行 \`git -C "<WorktreePath>" merge <baseBranch>\` 解决冲突、复跑验证后再重新执行 \`swarmctl done\`。并行任务在 worktree 内运行完整局部/包测试（若仓库存在 \`.devbox/devbox.py\`，可运行 \`python3 .devbox/devbox.py lint-files <files>\`），将全仓严格门禁（如 \`devbox.py check <slice-id> --strict\` 与 \`archive --recheck\`）留给最终集成/归档任务。`
+          : `   - 【共享工作区与分层校验】当前看板为共享工作目录（shared）模式：**必须先用 \`swarmctl lock\` 严格锁定归属文件**再改码；仅运行归属文件范围内的局部单测/类型检查（若仓库存在 \`.devbox/devbox.py\`，仅运行 \`python3 .devbox/devbox.py lint-files <files>\`）；并发改码期间**严禁**运行全仓严格门禁（如 \`devbox.py check --strict\`），避免并发校验 TOCTOU 与队友编译冲突（将完整全仓校验与归档留给最终集成阶段）。`;
       lines.push(
         `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明；如果输出包含 \`[SWARM_IDLE]\`，说明当前暂无可领任务，直接回复结束本轮即可。`,
         `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> <文件路径...>\` 登记要修改的文件。`,
+        isolationRule,
         `3. 严禁调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`（避免云端上传与大仓检索超时）：代码阅读/检索/改码/校验全部统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / patch / check），查看截图或图片使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
         `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把读/搜/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
         `4. 结单与独立审查铁律：${
@@ -293,6 +308,7 @@ export async function launchDesktopWorkers({
   requireTaskMode = true,
   returnToPreviousChat = true,
   requireReview = false,
+  isolationMode = "worktree",
   ignoreKeyboardGuard = false,
   dryRun = false,
   binPath = process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN,
@@ -324,6 +340,7 @@ export async function launchDesktopWorkers({
       focus: w?.focus,
       mode: w?.mode || mode,
       requireReview: w?.requireReview ?? requireReview,
+      isolationMode: w?.isolationMode ?? isolationMode,
     });
     return { name, role, prompt };
   });

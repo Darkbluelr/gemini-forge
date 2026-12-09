@@ -13,7 +13,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SwarmStore, followMove, listProjects, listSwarms, pushEvent, registerProjectDir, swarmHome } from "./store.js";
-import { HEARTBEAT_MS, isReviewRequired, reviewPolicy } from "./board.js";
+import { HEARTBEAT_MS, isReviewRequired, isWorktreeIsolation, isolationPolicy, reviewPolicy } from "./board.js";
 import {
   HARD_MAX_WORKERS,
   buildManagerPrompt,
@@ -455,6 +455,48 @@ export async function createDashboardServer({
           }),
         );
       }
+      if (u.pathname === "/api/board/isolation" && req.method === "POST") {
+        if (!isLocalOriginHeader(req.headers.origin) || !tokensEqual(req.headers["x-swarm-token"], csrfToken)) {
+          return send(res, 403, "application/json", JSON.stringify({ ok: false, code: "FORBIDDEN", error: "Invalid CSRF token or origin" }));
+        }
+        const body = JSON.parse((await readBody(req)) || "{}");
+        const rawMode = body.mode;
+        const isAuto = rawMode === null || rawMode === undefined || rawMode === "" || String(rawMode).trim().toLowerCase() === "auto";
+        const normMode = isAuto ? null : String(rawMode).trim().toLowerCase();
+        if (!isAuto && normMode !== "worktree" && normMode !== "shared") {
+          return send(
+            res,
+            400,
+            "application/json",
+            JSON.stringify({ ok: false, code: "INVALID_ISOLATION_MODE", error: 'mode must be "worktree", "shared", or "auto"' }),
+          );
+        }
+        const targetSwarm = String(body.swarm || "default").trim() || "default";
+        const targetProject = body.project ? String(body.project) : null;
+        const store = await followMove(new SwarmStore(targetSwarm, { project: targetProject }));
+        const policy = await store.update((state) => {
+          if (isAuto) delete state.isolationMode;
+          else state.isolationMode = normMode;
+          pushEvent(
+            state,
+            "dashboard",
+            "config",
+            `dashboard set isolationMode=${isAuto ? "auto" : normMode}`,
+          );
+          return isolationPolicy(state);
+        });
+        return send(
+          res,
+          200,
+          "application/json",
+          JSON.stringify({
+            ok: true,
+            isolationMode: policy.mode,
+            isolationSource: policy.source,
+            isolationExplicit: policy.explicit,
+          }),
+        );
+      }
       if (u.pathname === "/api/launch" && req.method === "POST") {
         if (!isLocalOriginHeader(req.headers.origin) || !tokensEqual(req.headers["x-swarm-token"], csrfToken)) {
           return send(res, 403, "application/json", JSON.stringify({ ok: false, code: "FORBIDDEN", message: "Invalid CSRF token or origin." }));
@@ -498,6 +540,7 @@ export async function createDashboardServer({
             requireTaskMode: true,
             returnToPreviousChat: body.returnToPreviousChat !== false,
             requireReview: isReviewRequired(state),
+            isolationMode: isolationPolicy(state).mode,
             ignoreKeyboardGuard: body.ignoreKeyboardGuard !== false,
             dryRun: Boolean(body.dryRun),
           });
@@ -549,12 +592,22 @@ export async function createDashboardServer({
         const live = supervisor && typeof supervisor.getBoardLiveAgents === "function"
           ? supervisor.getBoardLiveAgents(state.project || rawProject || null, state.swarm || "default", state)
           : null;
+        const isoPolicy = isolationPolicy(state);
+        const snap = snapshot(state, live);
+        const wtById = new Map((state.tasks || []).map((t) => [t.id, t.worktree || null]));
+        const tasksWithWorktree = Array.isArray(snap.tasks)
+          ? snap.tasks.map((t) => (t.worktree !== undefined ? t : { ...t, worktree: wtById.get(t.id) || null }))
+          : snap.tasks;
         return send(
           res,
           200,
           "application/json",
           JSON.stringify({
-            ...snapshot(state, live),
+            ...snap,
+            tasks: tasksWithWorktree,
+            isolationMode: isoPolicy.mode,
+            isolationSource: isoPolicy.source,
+            isolationExplicit: isoPolicy.explicit,
             wave,
             managerPrompt: buildManagerPrompt({
               project: state.project || u.searchParams.get("project") || null,
@@ -825,6 +878,7 @@ footer{margin-top:40px;padding-top:12px;border-top:1px solid var(--rule);display
   <div class="dispatch" id="dispatchBar">
     <span class="cap" id="waveBadge">本波可执行 0 项 · 零 MCP Stop-on-Idle</span>
     <button class="btn" id="requireReviewBtn" type="button" aria-pressed="false" title="开启后，Worker 结单前必须先调用独立只读子代理审查并提供 --review PASS 与 --review-ref，否则 swarmctl done 会直接拦截拒单">🛡️ 必审: 关</button>
+    <button class="btn" id="isolationModeBtn" type="button" aria-pressed="true" title="开启后（默认），每个并行 Worker 在 .swarm/worktrees/t<id> 独立 git worktree 内编写和测试，结单时自动串行合流回主干并清理；关闭则退回共享工作区模式">🌿 Worktree: 开</button>
     <select class="sel" id="launchCount" aria-label="Count">
       <option value="auto">自动匹配</option>
       <option value="1">1 个窗口</option>
@@ -982,6 +1036,32 @@ $("requireReviewBtn").onclick = async () => {
     if (r.ok) {
       btn.setAttribute("aria-pressed", String(Boolean(r.requireReview)));
       btn.textContent = r.requireReview ? "🛡️ 必审: 开" : "🛡️ 必审: 关";
+      load();
+    }
+  } catch {} finally { btn.disabled = false; }
+};
+function renderIsolationBtn(mode, source) {
+  const btn = $("isolationModeBtn");
+  if (!btn) return;
+  const isWt = mode !== "shared";
+  btn.setAttribute("aria-pressed", String(isWt));
+  btn.textContent = isWt
+    ? (source === "default" ? "🌿 Worktree: 开(默认)" : "🌿 Worktree: 开")
+    : "🌿 Worktree: 关";
+}
+$("isolationModeBtn").onclick = async () => {
+  const btn = $("isolationModeBtn");
+  const cur = btn.getAttribute("aria-pressed") === "true";
+  const nextMode = cur ? "shared" : "worktree";
+  btn.disabled = true;
+  try {
+    const r = await (await fetch("/api/board/isolation", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-swarm-token": CSRF },
+      body: JSON.stringify({ swarm: board.swarm, project: board.project, mode: nextMode }),
+    })).json();
+    if (r.ok) {
+      renderIsolationBtn(r.isolationMode, r.isolationSource);
       load();
     }
   } catch {} finally { btn.disabled = false; }
@@ -1146,6 +1226,9 @@ function render(d) {
       ? (d.requireReviewSource === "notes" ? "🛡️ 必审: 开(自动)" : "🛡️ 必审: 开")
       : "🛡️ 必审: 关";
   }
+  if (typeof d.isolationMode === "string") {
+    renderIsolationBtn(d.isolationMode, d.isolationSource);
+  }
   if (d.system && typeof d.system.notifyEnabled === "boolean") {
     $("notifyBtn").setAttribute("aria-pressed", String(d.system.notifyEnabled));
     $("notifyBtn").textContent = d.system.notifyEnabled ? "🔔 通知: 开" : "🔕 通知: 关";
@@ -1183,11 +1266,18 @@ function ledger(d) {
   $("ledger").innerHTML = rows.map((x) => {
     const progress = x.status === "in_progress" ? '<div class="rule" style="margin-top:7px"><i style="width:' + x.progress + '%"></i></div><div class="tiny num">' + x.progress + "%" + (x.eta ? " · " + esc(x.eta) : "") + "</div>" : '<span class="tiny num">' + (x.status === "done" ? "100%" : x.status === "todo" && x.waitingOnDeps ? "waits on " + x.dependsOn.map((n) => "#" + n).join(", ") : "—") + "</span>";
     const revBadge = x.review ? ' <span class="tiny" style="color:var(--go)">✓ ' + esc(x.review.verdict) + "</span>" : "";
-    let html = '<tr class="row ' + x.status + '" data-id="' + x.id + '"><td class="n num">#' + x.id + "</td><td>" + esc(x.title) + (x.priority === "high" ? ' <span class="tiny" style="color:var(--signal)">high</span>' : "") + revBadge + (x.files.length ? '<div class="tiny">' + x.files.length + " file" + (x.files.length > 1 ? "s" : "") + " changed</div>" : "") + '</td><td class="w mono">' + (x.assignee ? '<span class="sw" style="background:' + colorOf(x.assignee) + '"></span>' + esc(x.assignee) : '<span class="tiny">open</span>') + '</td><td class="s"><span class="st ' + x.status + '">' + x.status.replace("_", " ") + '</span></td><td class="p">' + progress + '</td><td class="u num">' + rel(x.updatedAt) + "</td></tr>";
+    const wt = x.worktree && x.worktree.branch ? x.worktree : null;
+    const wtActive = Boolean(wt && !["merged", "removed", "cleaned"].includes(String(wt.status || "").toLowerCase()));
+    const wtConflict = Boolean(wt && String(wt.status || "").toLowerCase() === "conflict");
+    const wtBadge = wtActive
+      ? ' <span class="tiny mono" style="color:' + (wtConflict ? "var(--stop)" : "var(--go)") + '" title="' + esc(wt.path || wt.branch) + '">🌿 ' + esc(wt.branch) + (wtConflict ? " ⚠ conflict" : wt.status === "handover" ? " (handover)" : "") + "</span>"
+      : "";
+    let html = '<tr class="row ' + x.status + '" data-id="' + x.id + '"><td class="n num">#' + x.id + "</td><td>" + esc(x.title) + (x.priority === "high" ? ' <span class="tiny" style="color:var(--signal)">high</span>' : "") + revBadge + wtBadge + (x.files.length ? '<div class="tiny">' + x.files.length + " file" + (x.files.length > 1 ? "s" : "") + " changed</div>" : "") + '</td><td class="w mono">' + (x.assignee ? '<span class="sw" style="background:' + colorOf(x.assignee) + '"></span>' + esc(x.assignee) : '<span class="tiny">open</span>') + '</td><td class="s"><span class="st ' + x.status + '">' + x.status.replace("_", " ") + '</span></td><td class="p">' + progress + '</td><td class="u num">' + rel(x.updatedAt) + "</td></tr>";
     if (open.has(x.id)) html += '<tr class="more"><td></td><td colspan="5"><dl class="detail">' +
       (x.description ? "<dt>Brief</dt><dd>" + esc(x.description) + "</dd>" : "") +
       "<dt>Created</dt><dd>" + rel(x.createdAt) + " ago by " + esc(x.createdBy) + (x.claimedAt ? " · claimed " + rel(x.claimedAt) + " ago" : "") + "</dd>" +
       (x.dependsOn.length ? "<dt>Depends on</dt><dd class=mono>" + x.dependsOn.map((n) => "#" + n).join(", ") + "</dd>" : "") +
+      (wt ? "<dt>Worktree</dt><dd class=mono>🌿 " + esc(wt.branch) + (wt.status ? " [" + esc(wt.status) + "]" : "") + (wt.path ? " · " + esc(wt.path) : "") + (wt.lastCheckpointSha ? " · " + esc(String(wt.lastCheckpointSha).slice(0, 8)) : "") + "</dd>" : "") +
       (x.review ? "<dt>Review</dt><dd class=mono>" + esc(x.review.verdict) + " · ref=" + esc(x.review.ref) + (x.review.by ? " · by " + esc(x.review.by) : "") + "</dd>" : "") +
       (x.result ? "<dt>Result</dt><dd>" + esc(x.result) + "</dd>" : "") +
       (x.files.length ? "<dt>Files</dt><dd><ul>" + x.files.map((f) => "<li><code>" + esc(f) + "</code></li>").join("") + "</ul></dd>" : "") +
@@ -1249,7 +1339,7 @@ function side(d) {
   $("notes").innerHTML = d.notes.map((n) => '<details class="note"><summary>' + esc(n.key) + ' <span class="tiny">· ' + esc(n.by) + " · " + rel(n.at) + " ago</span></summary><pre>" + esc(n.value) + "</pre></details>").join("") || '<div class="empty">No shared notes.</div>';
   const s = d.system, up = s.update;
   const rows = [
-    ["board revision", d.rev], ["events / messages / tasks", d.seq.event + " / " + d.seq.message + " / " + d.seq.task],
+    ["board revision", d.rev], ["workspace isolation", (d.isolationMode || "worktree") + (d.isolationSource ? " (" + d.isolationSource + ")" : "")], ["events / messages / tasks", d.seq.event + " / " + d.seq.message + " / " + d.seq.task],
     ["archived rounds", d.archivedRounds], ["agents waiting in a call", d.agents.filter((a) => a.waitingUntil).length],
     ["replies owed", d.agents.reduce((n, a) => n + a.owes.length, 0)], ["unread messages", d.agents.reduce((n, a) => n + a.unread, 0)],
     ["swarm-mcp", up ? (up.behind ? up.behind + " update(s) available" : "up to date") + " · checked " + rel(up.checkedAt) + " ago" : "not checked yet"],

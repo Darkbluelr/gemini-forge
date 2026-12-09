@@ -90,14 +90,45 @@ try {
     assert.match(d2.out, /NEXT_RUNNABLE=1/);
   }
 
-  // 4. Zero-MCP cli launch prompts contain swarmctl + gbatch + Stop-on-Idle and NO MCP polling
+  // 4. Zero-MCP cli launch prompts contain swarmctl + gbatch + Stop-on-Idle, worktree/shared isolation rules, and NO MCP polling
   {
     const wp = buildWorkerLaunchPrompt({ name: "w1", role: "worker", project: proj, swarm: "wave-demo", mode: "cli" });
     assert.match(wp, /swarmctl claim/);
     assert.match(wp, /\[SWARM_IDLE\]/);
     assert.match(wp, /gbatch/);
+    assert.match(wp, /WORKTREE ISOLATION: ACTIVE/);
+    assert.match(wp, /WorktreePath/);
+    assert.match(wp, /\[SWARM_MERGE_CONFLICT\]/);
+    assert.match(wp, /devbox\.py lint-files/);
+    assert.match(wp, /devbox\.py check <slice-id> --strict/);
     assert.doesNotMatch(wp, /swarm_join\(/);
     assert.doesNotMatch(wp, /swarm_inbox/);
+
+    const wpWt = buildWorkerLaunchPrompt({
+      name: "w1",
+      role: "worker",
+      project: proj,
+      swarm: "wave-demo",
+      mode: "cli",
+      isolationMode: "worktree",
+    });
+    assert.match(wpWt, /WORKTREE ISOLATION: ACTIVE/);
+    assert.match(wpWt, /git -C "<WorktreePath>" merge <baseBranch>/);
+
+    const wpShared = buildWorkerLaunchPrompt({
+      name: "w2",
+      role: "worker",
+      project: proj,
+      swarm: "wave-demo",
+      mode: "cli",
+      isolationMode: "shared",
+    });
+    assert.doesNotMatch(wpShared, /WORKTREE ISOLATION: ACTIVE/);
+    assert.match(wpShared, /shared/);
+    assert.match(wpShared, /swarmctl lock/);
+    assert.match(wpShared, /devbox\.py lint-files/);
+    assert.match(wpShared, /devbox\.py check --strict/);
+    assert.match(wpShared, /TOCTOU/);
 
     const mp = buildManagerPrompt({ project: proj, swarm: "wave-demo", goal: "Refactor" });
     assert.match(mp, /swarmctl create/);
@@ -145,9 +176,12 @@ try {
       assert.match(html, /启动本波/);
       assert.doesNotMatch(html, /copyMgrBtn/);
 
-      // GET /api returns wave.runnable=1 (#3 is unlocked!) and managerPrompt
+      // GET /api returns wave.runnable=1 (#3 is unlocked!), default isolationMode="worktree", and managerPrompt
       const api = await (await fetch(`${baseUrl}/api?swarm=wave-demo&project=${encodeURIComponent(proj)}`)).json();
       assert.equal(api.wave.runnable, 1);
+      assert.equal(api.isolationMode, "worktree");
+      assert.equal(api.isolationSource, "default");
+      assert.equal(api.isolationExplicit, null);
       assert.match(api.managerPrompt, /swarmctl create/);
 
       // POST /api/launch WITHOUT CSRF token -> 403
@@ -186,6 +220,69 @@ try {
       assert.equal(okBody.mode, "cli");
       assert.equal(capturedLaunch.workers.length, 1);
       assert.equal(capturedLaunch.mode, "cli");
+      assert.equal(capturedLaunch.isolationMode, "worktree");
+
+      // POST /api/board/isolation CSRF + validation + toggle worktree <-> shared + reset via auto
+      const isoNoCsrf = await fetch(`${baseUrl}/api/board/isolation`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, mode: "shared" }),
+      });
+      assert.equal(isoNoCsrf.status, 403);
+
+      const isoInvalid = await fetch(`${baseUrl}/api/board/isolation`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, mode: "bogus" }),
+      });
+      assert.equal(isoInvalid.status, 400);
+
+      const isoShared = await (await fetch(`${baseUrl}/api/board/isolation`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, mode: "shared" }),
+      })).json();
+      assert.equal(isoShared.ok, true);
+      assert.equal(isoShared.isolationMode, "shared");
+      assert.equal(isoShared.isolationSource, "explicit");
+      assert.equal(isoShared.isolationExplicit, "shared");
+
+      const apiShared = await (await fetch(`${baseUrl}/api?swarm=wave-demo&project=${encodeURIComponent(proj)}`)).json();
+      assert.equal(apiShared.isolationMode, "shared");
+      assert.equal(apiShared.isolationSource, "explicit");
+
+      // Launch after switching to shared must forward isolationMode="shared"
+      const sharedLaunch = await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, count: 1, role: "worker" }),
+      });
+      assert.equal(sharedLaunch.status, 200);
+      assert.equal(capturedLaunch.isolationMode, "shared");
+
+      const isoExplicitWt = await (await fetch(`${baseUrl}/api/board/isolation`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, mode: "worktree" }),
+      })).json();
+      assert.equal(isoExplicitWt.ok, true);
+      assert.equal(isoExplicitWt.isolationMode, "worktree");
+      assert.equal(isoExplicitWt.isolationSource, "explicit");
+      assert.equal(isoExplicitWt.isolationExplicit, "worktree");
+
+      const isoAuto = await (await fetch(`${baseUrl}/api/board/isolation`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, mode: "auto" }),
+      })).json();
+      assert.equal(isoAuto.ok, true);
+      assert.equal(isoAuto.isolationMode, "worktree");
+      assert.equal(isoAuto.isolationSource, "default");
+      assert.equal(isoAuto.isolationExplicit, null);
+
+      const apiReset = await (await fetch(`${baseUrl}/api?swarm=wave-demo&project=${encodeURIComponent(proj)}`)).json();
+      assert.equal(apiReset.isolationMode, "worktree");
+      assert.equal(apiReset.isolationSource, "default");
 
       // 7. Native Chinese board name end-to-end (never stripped back to "default")
       assert.equal(sanitizeSwarmName("支付模块重构"), "支付模块重构");
@@ -568,6 +665,7 @@ try {
       const baseUrl = `http://127.0.0.1:${addr.port}`;
       const html = await (await fetch(baseUrl + "/")).text();
       assert.match(html, /id="requireReviewBtn"/, "Dashboard must expose Require Review toggle");
+      assert.match(html, /id="isolationModeBtn"/, "Dashboard must expose Worktree Isolation toggle");
       assert.ok(!html.includes('id="launchRole"'), "Obsolete Worker/Reviewer role dropdown must be removed");
       const csrf = html.match(/const CSRF = "([^"]+)"/)?.[1];
       assert.ok(csrf);

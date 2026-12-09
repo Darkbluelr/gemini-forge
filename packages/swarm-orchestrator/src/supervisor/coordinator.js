@@ -2,6 +2,7 @@
 
 import path from "node:path";
 import { SwarmStore, followMove, listProjects, listSwarms, swarmHome } from "../store.js";
+import { isolationPolicy } from "../board.js";
 import {
   launchDesktopWorkers,
   launchManagerCloseoutWindow,
@@ -768,11 +769,14 @@ export class SwarmSupervisor {
         maxManagerWakeupsPerBoard: this.config.maxManagerWakeupsPerBoard,
         ignoreTempProjects: this.ignoreTempProjects,
       });
+      const isoPolicy = isolationPolicy(state);
       return {
         swarm: sw,
         project: proj,
         label: meta.label || sw,
         managed,
+        isolationMode: isoPolicy.mode,
+        isolationSource: isoPolicy.source,
         finished: Boolean(state.finishedAt),
         percent: live.length ? Math.round((done / live.length) * 100) : 0,
         done,

@@ -144,12 +144,40 @@ export function baseCommit(project) {
  * agent holds a lock on. Several agents share one working tree, so git alone can't attribute changes.
  */
 export function changedFiles(state, task) {
+  if (task?.worktree?.status === "merged") {
+    if (Array.isArray(task.worktree.files) && task.worktree.files.length > 0) {
+      return [...new Set(task.worktree.files)].filter(Boolean).sort().slice(0, 100);
+    }
+    if (task.worktree.noChanges) {
+      return [];
+    }
+    const project = state?.project;
+    if (project && task.mergeCommit && task.mergeCommit !== task.baseCommit && fs.existsSync(path.join(project, ".git"))) {
+      try {
+        const diffOut = git(project, "-c", "core.quotepath=false", "diff", "--name-only", `${task.mergeCommit}^1`, task.mergeCommit);
+        const merged = diffOut.split("\n").map((s) => s.trim()).filter(Boolean);
+        if (merged.length > 0) return [...new Set(merged)].sort().slice(0, 100);
+      } catch {
+        // fall through to standard detection
+      }
+    }
+  } else if (Array.isArray(task?.worktree?.files) && task.worktree.files.length > 0) {
+    return [...new Set(task.worktree.files)].filter(Boolean).sort().slice(0, 100);
+  }
   const own = Object.entries(state.locks).filter(([, l]) => l.taskId === task.id).map(([p]) => p);
   const found = [];
   const project = state.project;
   if (project && fs.existsSync(path.join(project, ".git"))) {
     try {
-      if (task.baseCommit) found.push(...git(project, "diff", "--name-only", task.baseCommit, "HEAD").split("\n"));
+      if (task.mergeCommit && task.mergeCommit !== task.baseCommit) {
+        try {
+          found.push(...git(project, "-c", "core.quotepath=false", "diff", "--name-only", `${task.mergeCommit}^1`, task.mergeCommit).split("\n"));
+        } catch {
+          if (task.baseCommit) found.push(...git(project, "diff", "--name-only", task.baseCommit, task.mergeCommit).split("\n"));
+        }
+      } else if (task.baseCommit) {
+        found.push(...git(project, "diff", "--name-only", task.baseCommit, "HEAD").split("\n"));
+      }
       const since = Date.parse(task.claimedAt || task.createdAt) - 1000;
       for (const line of git(project, "status", "--porcelain", "-uall").split("\n")) {
         const file = line.slice(3).split(" -> ").pop()?.replace(/^"|"$/g, "");
@@ -171,6 +199,26 @@ export function changedFiles(state, task) {
     .map(([p]) => p);
   const covered = (f) => othersLocked.some((p) => f === p || f.startsWith(`${p}/`));
   return [...new Set([...own, ...found])].filter((f) => f && !covered(f)).sort().slice(0, 100);
+}
+
+export const ISOLATION_MODES = ["worktree", "shared"];
+
+/**
+ * Resolve board workspace isolation mode.
+ * Default (when state.isolationMode is unset): "worktree" (git repos get per-task worktree isolation;
+ * non-git directories fall back gracefully to shared).
+ * Returns { mode: "worktree" | "shared", source: "explicit" | "default", explicit: "worktree" | "shared" | null }.
+ */
+export function isolationPolicy(state) {
+  const raw = typeof state?.isolationMode === "string" ? state.isolationMode.trim().toLowerCase() : "";
+  if (raw === "worktree" || raw === "shared") {
+    return { mode: raw, source: "explicit", explicit: raw };
+  }
+  return { mode: "worktree", source: "default", explicit: null };
+}
+
+export function isWorktreeIsolation(state) {
+  return isolationPolicy(state).mode === "worktree";
 }
 
 export const REVIEW_VERDICTS = ["PASS", "PASS_WITH_MINOR_FIXES"];

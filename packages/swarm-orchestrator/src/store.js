@@ -78,13 +78,21 @@ function emptyState(swarm, project = null) {
 
 export const BOARD_DIR = ".swarm";
 
+/** If p is inside <repo>/.swarm/worktrees/<...>, strip everything from /.swarm/worktrees onward. */
+function stripWorktreeSubpath(p) {
+  const resolved = path.resolve(String(p));
+  const m = resolved.match(/[\\/]\.swarm[\\/]worktrees(?:[\\/].*)?$/);
+  if (m && m.index > 0) return resolved.slice(0, m.index);
+  return resolved;
+}
+
 /**
  * The root a path belongs to: the nearest folder above it (or itself) that already has a board, else the
  * nearest git root, else the path itself. So an agent opened in a subfolder still finds the project's board.
  */
 export function projectRoot(p) {
   if (!p) return null;
-  const start = path.resolve(String(p));
+  const start = stripWorktreeSubpath(p);
   let gitRoot = null;
   for (let dir = start; ; dir = path.dirname(dir)) {
     if (fs.existsSync(path.join(dir, BOARD_DIR))) return dir;
@@ -97,7 +105,7 @@ export function projectRoot(p) {
 /** The nearest folder at or above p that already has a board, or null. */
 export function existingBoardRoot(p) {
   if (!p) return null;
-  for (let dir = path.resolve(String(p)); ; dir = path.dirname(dir)) {
+  for (let dir = stripWorktreeSubpath(p); ; dir = path.dirname(dir)) {
     if (fs.existsSync(path.join(dir, BOARD_DIR))) return dir;
     if (path.dirname(dir) === dir) return null;
   }
@@ -142,9 +150,10 @@ export async function followMove(store) {
 /** For a shell's current folder: the board root above it, else its git root, else null (use the global board). */
 export function detectProject(p) {
   if (!p) return null;
-  const board = existingBoardRoot(p);
+  const start = stripWorktreeSubpath(p);
+  const board = existingBoardRoot(start);
   if (board) return board;
-  for (let dir = path.resolve(String(p)); ; dir = path.dirname(dir)) {
+  for (let dir = start; ; dir = path.dirname(dir)) {
     if (fs.existsSync(path.join(dir, ".git"))) return dir;
     if (path.dirname(dir) === dir) return null;
   }

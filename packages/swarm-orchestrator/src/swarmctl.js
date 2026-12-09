@@ -9,6 +9,7 @@ import {
   baseCommit,
   changedFiles,
   isReviewRequired,
+  isolationPolicy,
   projectPath,
   returnStalledTasks,
   reviewPolicy,
@@ -22,6 +23,13 @@ import {
   pushEvent,
   unreadMessages,
 } from "./store.js";
+import {
+  checkpointHandoverWorktree,
+  cleanupTaskWorktree,
+  mergeAndCleanupTaskWorktree,
+  prepareTaskWorktree,
+  resolveMainRepoRoot,
+} from "./worktree.js";
 
 const PRIORITY_ORDER = { high: 0, normal: 1, low: 2 };
 const now = () => new Date().toISOString();
@@ -87,14 +95,38 @@ function takeUnread(state, name) {
   return msgs;
 }
 
+function stripWorktreeRelPrefix(rel) {
+  return String(rel || "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/^\.swarm\/worktrees\/[^/]+\//, "");
+}
+
 function normalizePathKey(p, project) {
   const clean = String(p || "").trim();
   if (!clean) return "";
   if (project && path.isAbsolute(clean)) {
-    const rel = path.relative(path.resolve(project), path.resolve(clean));
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return rel.replace(/\\/g, "/");
+    const projAbs = path.resolve(project);
+    const cleanAbs = path.resolve(clean);
+    let rel = path.relative(projAbs, cleanAbs);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      try {
+        const projReal = fs.realpathSync(projAbs);
+        const cleanReal = fs.existsSync(cleanAbs) ? fs.realpathSync(cleanAbs) : cleanAbs;
+        const rel2 = path.relative(projReal, cleanReal);
+        if (rel2 && !rel2.startsWith("..") && !path.isAbsolute(rel2)) rel = rel2;
+      } catch {
+        // fall through
+      }
+    }
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return stripWorktreeRelPrefix(rel);
+    }
   }
-  return clean.replace(/^\.\//, "").replace(/\\/g, "/");
+  const normClean = clean.replace(/\\/g, "/");
+  const wtMatch = normClean.match(/(?:^|\/)\.swarm\/worktrees\/[^/]+\/(.+)$/);
+  if (wtMatch) return wtMatch[1].replace(/^\.\//, "");
+  return stripWorktreeRelPrefix(clean);
 }
 
 const CROSS_BOARD_LOCK_MAX_AGE_MS = 90 * 60_000;
@@ -168,7 +200,7 @@ function parseArgs(argv) {
     "project", "swarm", "agent", "role", "goal", "file", "title", "desc", "description",
     "assignee", "priority", "depends", "task", "id", "pct", "progress", "eta", "note",
     "summary", "result", "status", "key", "value", "to", "text", "reply-to",
-    "review", "review-ref", "reviewer", "broadcast",
+    "review", "review-ref", "reviewer", "broadcast", "isolation",
   ]);
   const OPTIONAL_VALUE_RE = /^(?:on|off|true|false|yes|no|1|0|auto|clear)$/i;
   for (let i = 0; i < argv.length; i++) {
@@ -210,6 +242,21 @@ function parseRequireReviewFlag(flags) {
   if (["off", "false", "no", "0"].includes(s)) return false;
   if (["on", "true", "yes", "1"].includes(s)) return true;
   throw new Error(`Invalid --require-review value "${raw}". Use on, off, or auto.`);
+}
+
+function parseIsolationFlag(flags, { allowAuto = true, allowShorthand = false } = {}) {
+  if (allowShorthand && (flags["no-worktree"] || flags.shared === true)) return "shared";
+  if (flags.isolation === undefined) return undefined;
+  const raw = flags.isolation;
+  if (raw === true) {
+    throw new Error(`Missing value for --isolation. Use ${allowAuto ? "worktree, shared, or auto" : "worktree or shared"}.`);
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (allowAuto && ["auto", "clear", "default"].includes(s)) return null;
+  if (s === "worktree" || s === "shared") return s;
+  throw new Error(
+    `Invalid --isolation value "${raw}". Use ${allowAuto ? "worktree, shared, or auto" : "worktree or shared"}.`,
+  );
 }
 
 function formatUnreadBlock(messages) {
@@ -257,11 +304,11 @@ Global flags: --project <dir>  --swarm <本次任务中文名>  --agent <name>  
 Naming rule : Always name new swarms with a concise task name (e.g. --swarm "用户认证重构"); avoid "default".
 
 Commands:
-  join      --agent <name> [--role worker|manager|reviewer] [--goal "..."] [--new-round] [--require-review [on|off|auto]]
-  config    [--require-review on|off|auto]   (Inspect or update board policy toggles)
+  join      --agent <name> [--role worker|manager|reviewer] [--goal "..."] [--new-round] [--require-review [on|off|auto]] [--isolation worktree|shared|auto]
+  config    [--require-review on|off|auto] [--isolation worktree|shared|auto]   (Inspect or update board policy toggles)
   status    Show board totals, runnable count, agents, tasks, locks, and notes
-  create    --agent <name> (--file <json> | stdin JSON | --title "..." [--desc "..."] [--depends 1,2])
-  claim     --agent <name> [--task <id>]   (Non-blocking! Prints [SWARM_IDLE] if nothing runnable -> STOP TURN)
+  create    --agent <name> (--file <json> | stdin JSON | --title "..." [--desc "..."] [--depends 1,2] [--isolation worktree|shared])
+  claim     --agent <name> [--task <id>] [--isolation worktree|shared | --shared | --no-worktree]   (Non-blocking! Prints [SWARM_IDLE] if nothing runnable -> STOP TURN)
   lock      --agent <name> <file1> [file2 ...] [--task <id>]
   unlock    --agent <name> [file1 ...]
   progress  --agent <name> --task <id> --pct <0-100> [--eta "..."] [--note "..."]
@@ -280,7 +327,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
   }
 
   const swarm = String(flags.swarm || process.env.SWARM_NAME || "default").trim() || "default";
-  const project = projectPath(flags.project || process.env.SWARM_PROJECT || detectProject(process.cwd()) || process.cwd());
+  const rawProject = flags.project || process.env.SWARM_PROJECT || detectProject(process.cwd()) || process.cwd();
+  const project = projectPath(resolveMainRepoRoot(rawProject));
   const agent = String(flags.agent || process.env.SWARM_AGENT || "").trim();
   const asJson = Boolean(flags.json);
   const emit = (obj, text) => {
@@ -291,6 +339,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
 
   if (cmd === "config") {
     const reqRev = parseRequireReviewFlag(flags);
+    const iso = parseIsolationFlag(flags, { allowAuto: true });
     const res = await store.update((state) => {
       if (project && !state.project) state.project = project;
       if (reqRev !== undefined) {
@@ -299,18 +348,28 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         const actor = agent || "config";
         pushEvent(state, actor, "config", `${actor} set requireReview=${reqRev === null ? "auto" : String(reqRev)}`);
       }
+      if (iso !== undefined) {
+        if (iso === null) delete state.isolationMode;
+        else state.isolationMode = iso;
+        const actor = agent || "config";
+        pushEvent(state, actor, "config", `${actor} set isolationMode=${iso === null ? "auto" : iso}`);
+      }
       const policy = reviewPolicy(state);
+      const isoPolicy = isolationPolicy(state);
       return {
         swarm: state.swarm,
         project: state.project || null,
         requireReview: policy.required,
         requireReviewSource: policy.source,
         requireReviewExplicit: policy.explicit,
+        isolationMode: isoPolicy.mode,
+        isolationSource: isoPolicy.source,
+        isolationExplicit: isoPolicy.explicit,
       };
     });
     emit(
       res,
-      `[SWARM_CONFIG] swarm=${res.swarm} requireReview=${res.requireReview ? "ON" : "OFF"} (source=${res.requireReviewSource})`,
+      `[SWARM_CONFIG] swarm=${res.swarm} requireReview=${res.requireReview ? "ON" : "OFF"} (source=${res.requireReviewSource}) isolation=${res.isolationMode} (source=${res.isolationSource})`,
     );
     return 0;
   }
@@ -319,11 +378,16 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const role = String(flags.role || "worker").trim().toLowerCase();
     const goal = flags.goal ? String(flags.goal) : null;
     const reqRev = parseRequireReviewFlag(flags);
+    const iso = parseIsolationFlag(flags, { allowAuto: true });
     const res = await store.update((state) => {
       if (project && !state.project) state.project = project;
       if (reqRev !== undefined) {
         if (reqRev === null) delete state.requireReview;
         else state.requireReview = reqRev;
+      }
+      if (iso !== undefined) {
+        if (iso === null) delete state.isolationMode;
+        else state.isolationMode = iso;
       }
       if (goal && (flags["new-round"] || (!state.goal && role === "manager"))) {
         if (state.goal && flags["new-round"]) startRound(state, agent, goal, project);
@@ -335,6 +399,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       }
       ensureAgent(state, agent, role);
       const policy = reviewPolicy(state);
+      const isoPolicy = isolationPolicy(state);
       return {
         swarm: state.swarm,
         project: state.project,
@@ -343,6 +408,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         goal: state.goal,
         requireReview: policy.required,
         requireReviewSource: policy.source,
+        isolationMode: isoPolicy.mode,
+        isolationSource: isoPolicy.source,
         runnable: countWaveRunnable(state),
         totals: snapshot(state).totals,
       };
@@ -353,7 +420,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         : "";
     emit(
       res,
-      `[SWARM_JOINED] agent=${res.agent} role=${res.role} swarm=${res.swarm} project=${res.project || "-"}\nGoal: ${res.goal || "(none)"}\nRequireReview: ${res.requireReview ? `ON (${res.requireReviewSource})` : "OFF"}\nTasks: ${res.totals.done}/${res.totals.tasks} done, ${res.totals.inProgress} in_progress, ${res.runnable} runnable_todo${nameHint}`,
+      `[SWARM_JOINED] agent=${res.agent} role=${res.role} swarm=${res.swarm} project=${res.project || "-"}\nGoal: ${res.goal || "(none)"}\nRequireReview: ${res.requireReview ? `ON (${res.requireReviewSource})` : "OFF"}\nIsolation: ${res.isolationMode} (${res.isolationSource})\nTasks: ${res.totals.done}/${res.totals.tasks} done, ${res.totals.inProgress} in_progress, ${res.runnable} runnable_todo${nameHint}`,
     );
     return 0;
   }
@@ -361,20 +428,28 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
   if (cmd === "status" || cmd === "report") {
     const state = await store.view();
     const snap = snapshot(state);
+    const isoPolicy = isolationPolicy(state);
+    const rawById = new Map((state.tasks || []).map((t) => [t.id, t]));
     const runnable = countWaveRunnable(state);
     const lines = [
-      `Swarm "${snap.swarm}" (${snap.project || "global"}) — ${snap.totals.percent}% (${snap.totals.done}/${snap.totals.tasks} done, ${snap.totals.inProgress} moving, ${snap.totals.review} review, ${runnable} runnable, ${snap.totals.blocked} blocked)${snap.requireReview ? ` [require-review: ON/${snap.requireReviewSource}]` : ""}`,
+      `Swarm "${snap.swarm}" (${snap.project || "global"}) — ${snap.totals.percent}% (${snap.totals.done}/${snap.totals.tasks} done, ${snap.totals.inProgress} moving, ${snap.totals.review} review, ${runnable} runnable, ${snap.totals.blocked} blocked) [isolation: ${isoPolicy.mode}]${snap.requireReview ? ` [require-review: ON/${snap.requireReviewSource}]` : ""}`,
       `Goal: ${snap.goal || "(none)"}`,
     ];
     if (snap.tasks.length) {
       lines.push("Tasks:");
       for (const t of snap.tasks) {
         if (t.status === "cancelled") continue;
+        const rawTask = rawById.get(t.id);
         const depStr = t.dependsOn.length ? ` deps:${t.dependsOn.map((d) => `#${d}`).join(",")}` : "";
         const own = t.assignee ? ` @${t.assignee}` : "";
         const wait = t.waitingOnDeps ? " (waiting deps)" : "";
         const rev = t.review ? ` [review:${t.review.verdict}]` : "";
-        lines.push(`  #${t.id} [${t.status}${t.status === "in_progress" ? ` ${t.progress}%` : ""}] ${t.title}${own}${depStr}${wait}${rev}`);
+        const wt = rawTask?.worktree;
+        const wtTag =
+          wt?.branch && wt.status && !["merged", "cancelled"].includes(wt.status)
+            ? ` [wt: ${wt.branch}]${wt.status === "conflict" ? " [CONFLICT]" : wt.status === "handover" ? " [handover]" : ""}`
+            : "";
+        lines.push(`  #${t.id} [${t.status}${t.status === "in_progress" ? ` ${t.progress}%` : ""}] ${t.title}${own}${depStr}${wait}${rev}${wtTag}`);
       }
     }
     if (snap.locks.length) {
@@ -383,11 +458,31 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     if (snap.notes.length) {
       lines.push("Notes: " + snap.notes.map((n) => n.key).join(", "));
     }
-    emit({ ...snap, runnable }, lines.join("\n"));
+    const enrichedTasks = snap.tasks.map((t) => {
+      const rawTask = rawById.get(t.id);
+      return {
+        ...t,
+        isolation: rawTask?.isolation || null,
+        worktree: rawTask?.worktree || null,
+        mergeCommit: rawTask?.mergeCommit || null,
+      };
+    });
+    emit(
+      {
+        ...snap,
+        tasks: enrichedTasks,
+        isolationMode: isoPolicy.mode,
+        isolationSource: isoPolicy.source,
+        isolationExplicit: isoPolicy.explicit,
+        runnable,
+      },
+      lines.join("\n"),
+    );
     return 0;
   }
 
   if (cmd === "create") {
+    const flagIsolation = parseIsolationFlag(flags, { allowAuto: false });
     let items;
     if (flags.title) {
       const deps = flags.depends
@@ -404,6 +499,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           assignee: flags.assignee ? String(flags.assignee) : null,
           priority: String(flags.priority || "normal"),
           depends_on: deps,
+          ...(flagIsolation ? { isolation: flagIsolation } : {}),
         },
       ];
     } else {
@@ -426,6 +522,14 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       const batchIds = [];
       for (const spec of items) {
         if (!spec?.title) throw new Error("Each task must include a non-empty 'title'");
+        let taskIso = flagIsolation || null;
+        if (spec.isolation != null && String(spec.isolation).trim() !== "") {
+          const cleanIso = String(spec.isolation).trim().toLowerCase();
+          if (cleanIso !== "worktree" && cleanIso !== "shared") {
+            throw new Error(`Invalid task isolation "${spec.isolation}". Use "worktree" or "shared".`);
+          }
+          taskIso = cleanIso;
+        }
         const id = ++state.seq.task;
         batchIds.push(id);
         const rawDeps = spec.depends_on || spec.dependsOn || [];
@@ -453,10 +557,11 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           notes: [],
           result: null,
           files: [],
+          ...(taskIso ? { isolation: taskIso } : {}),
         };
         state.tasks.push(task);
         pushEvent(state, agent || "manager", "task_created", `${agent || "manager"} created #${id} "${task.title}"`);
-        created.push({ id, title: task.title, dependsOn, assignee: task.assignee });
+        created.push({ id, title: task.title, dependsOn, assignee: task.assignee, isolation: task.isolation || null });
       }
       return { created, runnable: countWaveRunnable(state) };
     });
@@ -469,6 +574,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
 
   if (cmd === "claim") {
     const wantedId = flags.task || flags.id ? Number(flags.task || flags.id) : null;
+    const claimIsolationOverride = parseIsolationFlag(flags, { allowAuto: false, allowShorthand: true });
     const res = await store.update((state) => {
       ensureAgent(state, agent, "worker");
       returnStalledTasks(state);
@@ -476,15 +582,21 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
 
       const busy = state.tasks.find((t) => t.assignee === agent && t.status === "in_progress");
       const policy = reviewPolicy(state);
+      const boardIso = isolationPolicy(state);
       if (busy) {
+        const effectiveIsolation = claimIsolationOverride || busy.isolation || boardIso.mode;
         return {
           status: "ALREADY_IN_PROGRESS",
-          task: busy,
+          task: structuredClone(busy),
           notes: state.notes,
           locks: state.locks,
           messages: msgs,
           requireReview: policy.required,
           requireReviewSource: policy.source,
+          effectiveIsolation,
+          boardIsolation: boardIso,
+          project: state.project || project,
+          swarm: state.swarm || swarm,
         };
       }
 
@@ -521,14 +633,19 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       task.eta = null;
       task.baseCommit = baseCommit(state.project);
       pushEvent(state, agent, "task_claimed", `${agent} claimed #${task.id} "${task.title}"`);
+      const effectiveIsolation = claimIsolationOverride || task.isolation || boardIso.mode;
       return {
         status: "CLAIMED",
-        task,
+        task: structuredClone(task),
         notes: state.notes,
         locks: state.locks,
         messages: msgs,
         requireReview: policy.required,
         requireReviewSource: policy.source,
+        effectiveIsolation,
+        boardIsolation: boardIso,
+        project: state.project || project,
+        swarm: state.swarm || swarm,
       };
     });
 
@@ -541,13 +658,69 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       return 0;
     }
 
+    // Prepare worktree outside the board JSON file-lock critical section.
+    let activeMode = res.effectiveIsolation;
+    let worktreeInfo = null;
+    let worktreeSkippedReason = null;
+    if (activeMode === "worktree") {
+      const prep = prepareTaskWorktree({
+        project: res.project,
+        swarm: res.swarm,
+        taskId: res.task.id,
+        existingWorktree: res.task.worktree || null,
+      });
+      if (!prep.ok) {
+        emit(
+          { ok: false, code: "WORKTREE_PREPARE_FAILED", taskId: res.task.id, reason: prep.reason, detail: prep.detail },
+          `[SWARM_WORKTREE_ERROR] Failed to prepare worktree for #${res.task.id}: ${prep.detail || prep.reason}`,
+        );
+        return 1;
+      }
+      if (prep.skipped) {
+        activeMode = "shared";
+        worktreeSkippedReason = prep.reason;
+      } else if (prep.worktree) {
+        worktreeInfo = prep.worktree;
+        await store.update((state) => {
+          const t = state.tasks.find((x) => x.id === res.task.id);
+          if (t) {
+            t.worktree = worktreeInfo;
+            if (worktreeInfo.baseCommit) t.baseCommit = worktreeInfo.baseCommit;
+            t.updatedAt = now();
+          }
+        });
+        res.task.worktree = worktreeInfo;
+        if (worktreeInfo.baseCommit) res.task.baseCommit = worktreeInfo.baseCommit;
+      }
+    }
+
+    const outPayload = {
+      ...res,
+      isolationMode: activeMode,
+      worktree: worktreeInfo,
+      worktreeSkippedReason,
+    };
     const msgBlock = formatUnreadBlock(res.messages);
+    const workspaceBlock = worktreeInfo
+      ? [
+          ``,
+          `WORKTREE ISOLATION: ACTIVE`,
+          `  WorktreePath  : ${worktreeInfo.path}`,
+          `  WorktreeBranch: ${worktreeInfo.branch}`,
+          `  BaseCommit    : ${worktreeInfo.baseCommit || "-"}`,
+          `  Rule          : Edit, build, and run tests EXCLUSIVELY inside WorktreePath (pass WorktreePath as cwd / file prefix). Do NOT edit the main repo working tree; \`swarmctl done\` will automatically commit and merge your branch back into main.`,
+        ].join("\n")
+      : [
+          ``,
+          `WORKSPACE MODE: SHARED${worktreeSkippedReason ? ` (fallback: ${worktreeSkippedReason})` : ""}`,
+          `  Rule: You share the working tree with peer workers. Acquire \`swarmctl lock\` before editing shared files, and run only scoped checks (if \`.devbox/devbox.py\` exists, use \`devbox.py lint-files\` and do NOT run repo-wide \`devbox.py check --strict\` while peers are actively editing).`,
+        ].join("\n");
     const reviewBlock = res.requireReview
       ? `\nREVIEW GATE: REQUIRED (${res.requireReviewSource}) — Before \`swarmctl done --status done\`, you MUST invoke an independent read-only reviewer subagent and pass \`--review PASS --review-ref <subagent_conversation_id>\` (or \`PASS_WITH_MINOR_FIXES\` after fixing Minor items and re-running gates). Closeout without valid review credentials will be rejected (exit 1).`
       : "";
     emit(
-      res,
-      `[SWARM_${res.status}]\n${fmtTaskBlock(res.task, res.notes, res.locks)}${reviewBlock}${msgBlock}`,
+      outPayload,
+      `[SWARM_${res.status}]\n${fmtTaskBlock(res.task, res.notes, res.locks)}${workspaceBlock}${reviewBlock}${msgBlock}`,
     );
     return 0;
   }
@@ -679,6 +852,172 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const broadcastText = flags.broadcast != null && flags.broadcast !== true ? String(flags.broadcast).trim() : "";
     const force = Boolean(flags.force);
 
+    // Phase 1: Validate ALREADY_DONE and mandatory --review gate BEFORE touching git!
+    const preflight = await store.view((state) => {
+      if (!agent) throw new Error("--agent <name> is required");
+      const t = state.tasks.find((x) => x.id === taskId);
+      if (!t) throw new Error(`No task #${taskId}`);
+      if (t.status === "done" && !force) {
+        return {
+          ok: false,
+          code: "ALREADY_DONE",
+          id: t.id,
+          assignee: t.assignee || null,
+          status: t.status,
+        };
+      }
+      const existingRole = state.agents[agent]?.role || "worker";
+      const policy = reviewPolicy(state);
+      const needsReviewGate = nextStatus === "done" && policy.required && String(existingRole).toLowerCase() !== "reviewer";
+      if (reviewVerdictRaw || reviewRefRaw || needsReviewGate) {
+        const check = validateReviewSubmission(reviewVerdictRaw, reviewRefRaw);
+        if (!check.ok && needsReviewGate) {
+          return {
+            ok: false,
+            code: "REVIEW_REQUIRED",
+            reason: check.reason,
+            id: t.id,
+            title: t.title,
+            policy,
+          };
+        }
+      }
+      return {
+        ok: true,
+        id: t.id,
+        title: t.title,
+        worktree: t.worktree ? structuredClone(t.worktree) : null,
+        project: state.project || project,
+        swarm: state.swarm || swarm,
+      };
+    });
+
+    if (!preflight.ok && preflight.code === "ALREADY_DONE") {
+      emit(
+        preflight,
+        `[SWARM_ALREADY_DONE] Task #${preflight.id} is already done (by ${preflight.assignee || "unknown"}); pass --force to overwrite`,
+      );
+      return 1;
+    }
+
+    if (!preflight.ok && preflight.code === "REVIEW_REQUIRED") {
+      emit(
+        preflight,
+        [
+          `[SWARM_REVIEW_REQUIRED] Refused to mark #${preflight.id} "${preflight.title}" done (${preflight.reason}).`,
+          `This board enforces independent read-only subagent review before closeout (source=${preflight.policy.source}).`,
+          `Required steps BEFORE re-running \`swarmctl done\`:`,
+          `  1. Invoke an independent read-only reviewer subagent with task AC, scoped diff/files, and Gate A/B exit codes.`,
+          `  2. Obtain VERDICT: PASS (or if PASS_WITH_MINOR_FIXES, fix Minor items locally and re-run Gate A/B).`,
+          `  3. Re-run with --review PASS --review-ref <subagent_conversation_id> (placeholders like self/none/inline are rejected).`,
+        ].join("\n"),
+      );
+      return 1;
+    }
+
+    // Phase 2: Worktree lifecycle outside the board JSON file lock (merges use .swarm/.merge.lock).
+    let mergeRes = null;
+    let handoverRes = null;
+    let cancelRes = null;
+    const activeWorktree =
+      preflight.worktree?.path && preflight.worktree.status !== "merged" && preflight.worktree.status !== "cancelled"
+        ? preflight.worktree
+        : null;
+
+    if (nextStatus === "done" && activeWorktree) {
+      mergeRes = await mergeAndCleanupTaskWorktree({
+        project: preflight.project,
+        swarm: preflight.swarm,
+        taskId,
+        agent,
+        title: preflight.title,
+        worktree: activeWorktree,
+      });
+      if (!mergeRes.ok) {
+        await store.update((state) => {
+          ensureAgent(state, agent, "worker");
+          const t = state.tasks.find((x) => x.id === taskId);
+          if (t) {
+            t.worktree = mergeRes.worktree || { ...(t.worktree || {}), status: mergeRes.code === "MERGE_CONFLICT" ? "conflict" : "blocked" };
+            t.updatedAt = t.progressAt = now();
+            t.notes.push({
+              by: agent,
+              at: now(),
+              text: `[${mergeRes.code}] ${mergeRes.detail}`,
+            });
+            pushEvent(
+              state,
+              agent,
+              "merge_blocked",
+              `${agent} merge blocked on #${t.id} (${mergeRes.code})${mergeRes.conflicts?.length ? `: ${mergeRes.conflicts.join(", ")}` : ""}`,
+            );
+          }
+        });
+        const tag = mergeRes.code === "MERGE_CONFLICT" ? "SWARM_MERGE_CONFLICT" : "SWARM_MERGE_BLOCKED";
+        const conflictLines = mergeRes.conflicts?.length
+          ? [`Conflicting / overlapping files:`, ...mergeRes.conflicts.map((f) => `  - ${f}`)]
+          : [];
+        const baseBranch = mergeRes.baseBranch || activeWorktree.baseBranch || "main";
+        const steps =
+          mergeRes.code === "MERGE_CONFLICT"
+            ? [
+                `Remediation steps (inside your preserved worktree ${activeWorktree.path}):`,
+                `  1. git -C "${activeWorktree.path}" merge ${baseBranch}`,
+                `  2. Resolve conflicts in the listed files and re-run your scoped tests.`,
+                `  3. git -C "${activeWorktree.path}" add -A && git -C "${activeWorktree.path}" commit --no-edit`,
+                `  4. Re-run \`swarmctl done --agent ${agent} --task ${taskId} ...\`.`,
+              ]
+            : [`Detail: ${mergeRes.detail}`];
+        emit(
+          {
+            ok: false,
+            code: mergeRes.code,
+            id: taskId,
+            title: preflight.title,
+            conflicts: mergeRes.conflicts || [],
+            detail: mergeRes.detail,
+            worktree: mergeRes.worktree || activeWorktree,
+          },
+          [
+            `[${tag}] Refused to mark #${taskId} "${preflight.title}" done (${mergeRes.code}).`,
+            ...conflictLines,
+            ...steps,
+            `Main working tree was kept clean; task #${taskId} remains in_progress with worktree and file locks preserved.`,
+          ].join("\n"),
+        );
+        return 1;
+      }
+    } else if (nextStatus === "todo" && activeWorktree) {
+      handoverRes = checkpointHandoverWorktree({
+        project: preflight.project,
+        swarm: preflight.swarm,
+        taskId,
+        agent,
+        summary,
+        worktree: activeWorktree,
+      });
+      if (!handoverRes.ok) {
+        emit(
+          {
+            ok: false,
+            code: "HANDOVER_CHECKPOINT_FAILED",
+            id: taskId,
+            detail: handoverRes.detail,
+            worktree: handoverRes.worktree || activeWorktree,
+          },
+          `[SWARM_HANDOVER_FAILED] Could not checkpoint worktree for #${taskId}: ${handoverRes.detail}`,
+        );
+        return 1;
+      }
+    } else if (nextStatus === "cancelled" && preflight.worktree?.path && preflight.worktree.status !== "merged") {
+      cancelRes = cleanupTaskWorktree({
+        project: preflight.project,
+        worktree: preflight.worktree,
+        deleteBranch: false,
+      });
+    }
+
+    // Phase 3: Commit final board state atomically.
     const res = await store.update((state) => {
       if (!agent) throw new Error("--agent <name> is required");
       const t = state.tasks.find((x) => x.id === taskId);
@@ -722,7 +1061,26 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         if (nextStatus === "done" || nextStatus === "review") t.result = summary;
         else t.notes.push({ by: agent, at: now(), text: summary });
       }
-      if (nextStatus === "done" || nextStatus === "review") {
+      if (mergeRes?.ok) {
+        t.mergeCommit = mergeRes.mergeCommit || null;
+        t.worktree = mergeRes.worktree;
+        if (Array.isArray(mergeRes.files) && mergeRes.files.length > 0) {
+          t.files = mergeRes.files;
+        } else if (!Array.isArray(t.files)) {
+          t.files = [];
+        }
+      } else if (handoverRes?.worktree) {
+        t.worktree = handoverRes.worktree;
+        if (handoverRes.committed && handoverRes.commitSha) {
+          t.notes.push({
+            by: agent,
+            at: now(),
+            text: `WIP handover committed on ${handoverRes.worktree.branch} (${handoverRes.commitSha.slice(0, 8)}).`,
+          });
+        }
+      } else if (cancelRes) {
+        t.worktree = { ...(t.worktree || {}), status: "cancelled", cleanedAt: now() };
+      } else if (nextStatus === "done" || nextStatus === "review") {
         const detected = changedFiles(state, t);
         if (detected.length > 0 || !Array.isArray(t.files) || t.files.length === 0) {
           t.files = detected;
@@ -737,11 +1095,12 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         }
       }
       const evType = nextStatus === "done" ? "task_done" : nextStatus === "review" ? "task_review" : nextStatus === "blocked" ? "task_blocked" : "task_todo";
+      const mergeEv = mergeRes?.mergeCommit ? ` [merged=${mergeRes.mergeCommit.slice(0, 8)}]` : "";
       pushEvent(
         state,
         agent,
         evType,
-        `${agent} marked #${t.id} ${nextStatus}${validatedReview ? ` [${validatedReview.verdict}]` : ""}${summary ? `: ${summary.slice(0, 120)}` : ""}`,
+        `${agent} marked #${t.id} ${nextStatus}${validatedReview ? ` [${validatedReview.verdict}]` : ""}${mergeEv}${summary ? `: ${summary.slice(0, 120)}` : ""}`,
       );
 
       // Post explicit peer broadcast (--broadcast) or automatic handoff/blocker message into Conversations
@@ -779,6 +1138,10 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         id: t.id,
         status: nextStatus,
         review: validatedReview,
+        mergeCommit: mergeRes?.mergeCommit || null,
+        files: t.files || [],
+        worktree: t.worktree || null,
+        handoverCommit: handoverRes?.commitSha || null,
         broadcastedId,
         messages: msgs,
         releasedLocks: released,
@@ -817,10 +1180,11 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           ? `NEXT_RUNNABLE=${res.nextRunnable} (you may call 'swarmctl claim --agent ${agent}' for the next task)`
           : `NEXT_RUNNABLE=0 -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll or call \`swarmctl finish\` (manager only).`;
     const revTag = res.review ? ` [review:${res.review.verdict} ref=${res.review.ref}]` : "";
+    const mergeTag = res.mergeCommit ? ` [merged=${res.mergeCommit.slice(0, 8)}]` : "";
     const msgTag = res.broadcastedId ? ` [broadcast:#${res.broadcastedId}]` : "";
     emit(
       res,
-      `[SWARM_${res.status.toUpperCase()}] #${res.id}${revTag}${msgTag} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}\n${nextHint}${formatUnreadBlock(res.messages)}`,
+      `[SWARM_${res.status.toUpperCase()}] #${res.id}${revTag}${mergeTag}${msgTag} (${res.totals.done}/${res.totals.tasks} done) | unlocked=${res.releasedLocks.length}\n${nextHint}${formatUnreadBlock(res.messages)}`,
     );
     return 0;
   }

@@ -1,6 +1,6 @@
 // Phase B: Wave relay spawning, step-cap blocked auto-requeue, and stale pre-assignment release.
 
-import { isReviewRequired } from "../../board.js";
+import { isReviewRequired, isolationPolicy } from "../../board.js";
 import { readRecentReservations, recordRecentReservations } from "../../launch_cli.js";
 import { boardKey } from "../case_store.js";
 import * as sidebarMatcher from "../sidebar_matcher.js";
@@ -251,6 +251,7 @@ export async function runWaveRelayPhase(
         autoRename: false,
         returnToPreviousChat: true,
         requireReview: isReviewRequired(state),
+        isolationMode: isolationPolicy(state).mode,
       });
       const doneAt = Date.now();
       if (res.ok) {

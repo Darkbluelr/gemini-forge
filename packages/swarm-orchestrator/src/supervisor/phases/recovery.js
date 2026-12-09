@@ -1,8 +1,10 @@
 // Phase A: Interrupted / stalled in_progress task recovery & fresh-window handover helpers.
 
+import fs from "node:fs";
 import path from "node:path";
 import { pushEvent } from "../../store.js";
-import { isReviewRequired } from "../../board.js";
+import { isReviewRequired, isolationPolicy } from "../../board.js";
+import { checkpointHandoverWorktree } from "../../worktree.js";
 import { readRecentReservations, recordRecentReservations } from "../../launch_cli.js";
 import * as supervisorConstants from "../constants.js";
 import { boardKey } from "../case_store.js";
@@ -89,7 +91,31 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
   let oldStatus = null;
   let oldProgressAt = null;
   let oldUpdatedAt = null;
+  let oldWorktree;
+  let checkpointRes = null;
+  let preCheckedWorktree = false;
   const unlockedLocks = [];
+
+  if (typeof store?.view === "function") {
+    try {
+      const preSnap = await store.view();
+      const preTask = (preSnap?.tasks || []).find((t) => t.id === taskId);
+      if (preTask && preTask.status === "in_progress" && preTask.worktree?.path && fs.existsSync(preTask.worktree.path)) {
+        preCheckedWorktree = true;
+        checkpointRes = checkpointHandoverWorktree({
+          project: preSnap.project || store.project || null,
+          swarm: preSnap.swarm || store.swarm || "default",
+          taskId,
+          agent: preTask.assignee || null,
+          summary: String(reason || ""),
+          worktree: preTask.worktree,
+        });
+      }
+    } catch {
+      // Best-effort WIP checkpoint: never block handover release
+    }
+  }
+
   try {
     await store.update((st) => {
       const task = (st.tasks || []).find((t) => t.id === taskId);
@@ -98,18 +124,53 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
       oldStatus = task.status;
       oldProgressAt = task.progressAt ?? null;
       oldUpdatedAt = task.updatedAt ?? null;
+      oldWorktree = task.worktree ? { ...task.worktree } : null;
       const nowIso = new Date().toISOString();
+
+      if (task.worktree) {
+        if (!preCheckedWorktree && task.worktree.path && fs.existsSync(task.worktree.path)) {
+          try {
+            checkpointRes = checkpointHandoverWorktree({
+              project: st.project || store.project || null,
+              swarm: st.swarm || store.swarm || "default",
+              taskId,
+              agent: oldAssignee,
+              summary: String(reason || ""),
+              worktree: task.worktree,
+            });
+          } catch {
+            // Best-effort WIP checkpoint: never break handover
+          }
+        }
+        const mergedWt =
+          checkpointRes?.worktree && typeof checkpointRes.worktree === "object"
+            ? { ...task.worktree, ...checkpointRes.worktree }
+            : { ...task.worktree };
+        task.worktree = {
+          ...mergedWt,
+          ...(checkpointRes?.commitSha ? { lastCheckpointSha: checkpointRes.commitSha } : {}),
+          status: "handover",
+          handoverAt: nowIso,
+        };
+      }
+
       task.status = "todo";
       task.assignee = reserveFor || null;
       task.progressAt = null;
       task.updatedAt = nowIso;
       if (!Array.isArray(task.notes)) task.notes = [];
+      const wtTag =
+        checkpointRes?.committed && checkpointRes?.commitSha
+          ? `（worktree WIP 已保存 checkpoint ${String(checkpointRes.commitSha).slice(0, 7)}）`
+          : task.worktree?.branch
+            ? `（已保留 worktree ${task.worktree.branch} 供接力继承）`
+            : "";
       task.notes.push({
         by: "supervisor",
         at: nowIso,
         text: reserveFor
-          ? `原窗口 ${oldAssignee || "unknown"} 已中断/失联，Supervisor 已释放旧锁并将 #${taskId} 预留给新窗 ${reserveFor} 接力：${String(reason || "").slice(0, 140)}`
-          : `原窗口 ${oldAssignee || "unknown"} 已中断/失联，Supervisor 已释放任务与文件锁交由新窗接力：${String(reason || "").slice(0, 140)}`,
+          ? `原窗口 ${oldAssignee || "unknown"} 已中断/失联，Supervisor 已释放旧锁并将 #${taskId} 预留给新窗 ${reserveFor} 接力${wtTag}：${String(reason || "").slice(0, 140)}`
+          : `原窗口 ${oldAssignee || "unknown"} 已中断/失联，Supervisor 已释放任务与文件锁交由新窗接力${wtTag}：${String(reason || "").slice(0, 140)}`,
       });
 
       // Release locks belonging to this task (or held exclusively by oldAssignee when it owns no other in_progress task)
@@ -126,7 +187,7 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
         st,
         "supervisor",
         "task_returned",
-        `supervisor returned #${taskId} from ${oldAssignee || "unknown"} to todo${reserveFor ? ` (reserved for ${reserveFor})` : ""} for handover (unlocked ${unlockedLocks.length})`,
+        `supervisor returned #${taskId} from ${oldAssignee || "unknown"} to todo${reserveFor ? ` (reserved for ${reserveFor})` : ""} for handover (unlocked ${unlockedLocks.length}${task.worktree?.branch ? `, worktree=${task.worktree.branch}` : ""})`,
       );
       released = true;
     });
@@ -139,6 +200,8 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
     oldStatus,
     oldProgressAt,
     oldUpdatedAt,
+    oldWorktree,
+    worktreeCheckpoint: checkpointRes,
     unlockedCount: unlockedLocks.length,
     unlockedLocks,
   };
@@ -155,6 +218,10 @@ async function rollbackHandoverReservation(store, taskId, reservedName, releaseR
       task.assignee = releaseRes.oldAssignee ?? null;
       task.progressAt = releaseRes.oldProgressAt ?? null;
       task.updatedAt = releaseRes.oldUpdatedAt || new Date().toISOString();
+      if (releaseRes.oldWorktree !== undefined) {
+        if (releaseRes.oldWorktree) task.worktree = { ...releaseRes.oldWorktree };
+        else delete task.worktree;
+      }
       if (!st.locks || typeof st.locks !== "object") st.locks = {};
       for (const [lockPath, lockInfo] of releaseRes.unlockedLocks || []) {
         if (!st.locks[lockPath]) {
@@ -249,6 +316,7 @@ export async function launchHandoverWorker(
       returnToPreviousChat: true,
       ignoreKeyboardGuard: Boolean(ignoreKeyboardGuard),
       requireReview: isReviewRequired(preState),
+      isolationMode: isolationPolicy(preState).mode,
     });
 
     const doneAt = Date.now();
