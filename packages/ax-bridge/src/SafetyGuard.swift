@@ -341,8 +341,11 @@ enum TextAnalyzer {
             for line in lines {
                 let low = line.lowercased()
                 if low == "run command" || line == "运行命令" ||
+                   low == "command" || line == "命令" ||
                    low == "details" || line == "详情" ||
                    low == "show details" || low == "hide details" ||
+                   low == "review risks" || line == "查看相关风险" || line == "了解相关风险" ||
+                   SafetyGuard.isCommandCardDisclaimerLine(line) ||
                    low.hasPrefix("allow gemini") || line.hasPrefix("允许 Gemini") || line.hasPrefix("要允许 Gemini") ||
                    low.hasPrefix("let gemini") || line.hasPrefix("要让 Gemini") ||
                    low.hasPrefix("working directory") || low.hasPrefix("cwd") || line.hasPrefix("工作目录") ||
@@ -594,17 +597,12 @@ final class SafetyGuard {
             }
         } else {
             // 命令执行工具 / 未知工具 / Gemini 系统提示卡：对整张卡片正文执行全量高危关键词 + 正则 + 敏感路径扫描
-            if let hit = matchDanger(in: context.decodedCardText) {
-                let allowProseOnlyKeychain =
-                    (hit.lowercased() == "keyword:keychain") &&
-                    isKeychainMentionOnlyInCommandProse(
-                        cardText: context.decodedCardText,
-                        toolName: context.toolName,
-                        appearsTruncated: context.appearsTruncated
-                    )
-                if !allowProseOnlyKeychain {
-                    return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
-                }
+            if let hit = evaluateCardDanger(
+                cardText: context.decodedCardText,
+                toolName: context.toolName,
+                appearsTruncated: context.appearsTruncated
+            ) {
+                return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
             }
             if let badPath = findSensitivePathViolation(in: context.decodedCardText) {
                 return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
@@ -1119,11 +1117,79 @@ final class SafetyGuard {
         return false
     }
 
+    private static let commandCardDisclaimerKeywords: Set<String> = [
+        "review actions and info you may consider sensitive",
+        "查看你可能认为敏感的操作和信息"
+    ]
+
+    /// 判断整行是否为 Gemini 确认卡片底部的固定通用风险提示脚注文案（绝不允许夹带 Shell 元字符或命令键名）
+    static func isCommandCardDisclaimerLine(_ rawLine: String) -> Bool {
+        let low = SecurityPolicy.normalizeQuotes(rawLine)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let allowedLines: Set<String> = [
+            "review actions and info you may consider sensitive",
+            "review actions and info you may consider sensitive.",
+            "review actions and info you may consider sensitive. review risks",
+            "review actions and info you may consider sensitive. review risks.",
+            "查看你可能认为敏感的操作和信息",
+            "查看你可能认为敏感的操作和信息。",
+            "查看你可能认为敏感的操作和信息。查看相关风险",
+            "查看你可能认为敏感的操作和信息。查看相关风险。",
+            "查看你可能认为敏感的操作和信息。了解相关风险",
+            "请审核你认为可能敏感的操作和信息。了解相关风险",
+            "请审核你认为可能敏感的操作和信息。了解相关风险。"
+        ]
+        return allowedLines.contains(low)
+    }
+
+    /// 仅当卡片属于未截断的已知命令执行工具、确实提取出有效命令、且固定提示词仅作为独立脚注行出现时，才豁免卡片底部固定警示语
+    func evaluateCardDanger(
+        cardText: String,
+        toolName: String?,
+        appearsTruncated: Bool
+    ) -> String? {
+        var baseExclusions: Set<String> = []
+        if let rawTool = toolName,
+           policy.commandExecTools.contains(SecurityPolicy.normalizeToolKey(rawTool)),
+           !appearsTruncated,
+           let cmd = TextAnalyzer.extractCommandPayload(from: cardText),
+           !cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let lines = SecurityPolicy.normalizeQuotes(cardText)
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let disclaimerLines = lines.filter { line in
+                let low = line.lowercased()
+                return SafetyGuard.commandCardDisclaimerKeywords.contains { low.contains($0) }
+            }
+            if !disclaimerLines.isEmpty && disclaimerLines.allSatisfy({ SafetyGuard.isCommandCardDisclaimerLine($0) }) {
+                baseExclusions = SafetyGuard.commandCardDisclaimerKeywords
+            }
+        }
+
+        if let hit = matchDanger(in: cardText, excludingKeywords: baseExclusions) {
+            let allowProseOnlyKeychain =
+                (hit.lowercased() == "keyword:keychain") &&
+                isKeychainMentionOnlyInCommandProse(
+                    cardText: cardText,
+                    toolName: toolName,
+                    appearsTruncated: appearsTruncated,
+                    extraExcludedKeywords: baseExclusions
+                )
+            if !allowProseOnlyKeychain {
+                return hit
+            }
+        }
+        return nil
+    }
+
     /// 仅当「命令执行卡片未截断 + 除 keyword:keychain 外无任何危险规则命中 + 提取出的真实命令和全部路径均不含 keychain/security CLI + 所有提及 keychain 的行均为纯说明文案」时，才豁免说明文案中的 keyword:keychain 误报
     func isKeychainMentionOnlyInCommandProse(
         cardText: String,
         toolName: String?,
-        appearsTruncated: Bool
+        appearsTruncated: Bool,
+        extraExcludedKeywords: Set<String> = []
     ) -> Bool {
         guard let rawTool = toolName,
               policy.commandExecTools.contains(SecurityPolicy.normalizeToolKey(rawTool)),
@@ -1131,7 +1197,7 @@ final class SafetyGuard {
             return false
         }
 
-        if matchDanger(in: cardText, excludingKeywords: ["keychain"]) != nil {
+        if matchDanger(in: cardText, excludingKeywords: extraExcludedKeywords.union(["keychain"])) != nil {
             return false
         }
 
@@ -1184,8 +1250,11 @@ final class SafetyGuard {
                 for line in lines {
                     let low = line.lowercased()
                     if low == "run command" || line == "运行命令" ||
+                       low == "command" || line == "命令" ||
                        low == "details" || line == "详情" ||
                        low == "show details" || low == "hide details" ||
+                       low == "review risks" || line == "查看相关风险" || line == "了解相关风险" ||
+                       SafetyGuard.isCommandCardDisclaimerLine(line) ||
                        low.hasPrefix("allow gemini") || line.hasPrefix("允许 Gemini") || line.hasPrefix("要允许 Gemini") ||
                        low.hasPrefix("let gemini") || line.hasPrefix("要让 Gemini") ||
                        low.hasPrefix("working directory") || low.hasPrefix("cwd") || line.hasPrefix("工作目录") ||
@@ -1216,7 +1285,7 @@ final class SafetyGuard {
         if SafetyGuard.containsKeychainCommandOrArtifact(cmd) {
             return false
         }
-        if matchDanger(in: cmd) != nil {
+        if matchDanger(in: cmd, excludingKeywords: extraExcludedKeywords) != nil {
             return false
         }
         return true
