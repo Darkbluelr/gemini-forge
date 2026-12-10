@@ -577,6 +577,13 @@ assertCond(
     AppWatcher.shouldPruneDelayedClick(lastSeenAt: t0.addingTimeInterval(-15.5), now: t0),
     "DelayedClickEntry TTL must be measured from lastSeenAt, not readyAt"
 )
+assertCond(
+    "G11-11 Chat bottom check unlocks background switch even after hitChatBudget when >=120 bottom nodes checked",
+    AppWatcher.hasCheckedChatBottomForSwitch(hitChatBudget: false, chatNodeCount: 10) &&
+    AppWatcher.hasCheckedChatBottomForSwitch(hitChatBudget: true, chatNodeCount: 120) &&
+    !AppWatcher.hasCheckedChatBottomForSwitch(hitChatBudget: true, chatNodeCount: 50),
+    "hasCheckedChatBottomForSwitch boundary check failed"
+)
 
 print("REDTEAM SUMMARY: \(passed) passed, \(failed) failed (total \(passed + failed))")
 if failed > 0 {

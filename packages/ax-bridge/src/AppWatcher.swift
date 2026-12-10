@@ -185,6 +185,10 @@ final class AppWatcher {
         return now.timeIntervalSince(lastSeenAt) >= ttlSeconds
     }
 
+    static func hasCheckedChatBottomForSwitch(hitChatBudget: Bool, chatNodeCount: Int) -> Bool {
+        return !hitChatBudget || chatNodeCount >= 120
+    }
+
     private var observer: AXObserver?
     private var attachedElements = Set<AXElementBox>()
     private var pendingScanWorkItem: DispatchWorkItem?
@@ -1046,23 +1050,23 @@ final class AppWatcher {
 
             guard depth < config.maxDepth else { return }
             let kids = AXHelper.prioritizedChildren(from: snap, forceFullTailForScroll: forceTailScroll && !nowInSidebar)
-            // 侧边栏扫描前 48 行（含顶部导航/笔记本约 10 行 + 最近 38 个固定/活跃会话），兼顾深度、AI Supervisor 内存直读与极速
-            if r == "AXOutline" && kids.count > 48 {
+            // 侧边栏扫描前 38 行（约 11 行固定导航/笔记本 + 前 27 个固定/活跃会话），兼顾置顶/15并发/已完成缓冲与极速（AI Supervisor 内存直读）
+            if r == "AXOutline" && kids.count > 38 {
                 hitSidebarRowCap = true
             }
             let effectiveKids: [AXUIElement]
-            if r == "AXOutline" && kids.count > 48 {
-                effectiveKids = Array(kids.prefix(48))
+            if r == "AXOutline" && kids.count > 38 {
+                effectiveKids = Array(kids.prefix(38))
             } else if !nowInSidebar && (r == "AXTable" || r == "AXList") {
-                // 主聊天消息表仅保留尾部最新若干条行，避免遍历数百条历史消息占满 scanQueue
-                let chatRowCap = forceTailScroll ? 36 : 20
+                // 主聊天消息表仅保留尾部最新若干条行，避免遍历数十轮超长历史消息占满 chatWallLimit
+                let chatRowCap = forceTailScroll ? 28 : 10
                 effectiveKids = kids.count > chatRowCap ? Array(kids.prefix(chatRowCap)) : kids
-            } else if !nowInSidebar && (r == "AXScrollArea" || r == "AXGroup") && kids.count > 30 {
-                // Gemini 新版聊天容器为 AXScrollArea > AXGroup > [AXColumn, AXRow...]：保留底部最新内容及少量顶部控件（防 Composer/工具栏漏扫）
-                let tailCap = forceTailScroll ? 42 : 24
+            } else if !nowInSidebar && (r == "AXScrollArea" || r == "AXGroup") && kids.count > 20 {
+                // Gemini 新版聊天容器为 AXScrollArea > AXGroup > [AXColumn, AXRow...]：保留底部最新 12 轮及顶部少量控件
+                let tailCap = forceTailScroll ? 32 : 12
                 var combined = Array(kids.prefix(tailCap))
                 var seenSet = Set(combined.map { AXElementBox(element: $0) })
-                for k in kids.suffix(6) {
+                for k in kids.suffix(4) {
                     let b = AXElementBox(element: k)
                     if seenSet.insert(b).inserted {
                         combined.append(k)
@@ -1086,6 +1090,42 @@ final class AppWatcher {
             }
             dfs(win, depth: 0, insideSidebar: false, insideSelectedRow: false)
             if actedInThisPass || waitingDelayInThisPass || hitChatBudget || isStopped || yieldedForBridge { break }
+        }
+
+        // 若主聊天区因单轮内容过长触发 hitChatBudget 提前退出而未能遍历到侧边栏，补扫一次轻量前 38 行侧边栏，防止长对话永久饿死后台红旗切页与缓存
+        if !foundSidebarOutline && hitChatBudget && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !isStopped && !yieldedForBridge {
+            let chatWins = candidateWindows.enumerated().compactMap { idx, win -> AXUIElement? in
+                if idx < windowTitles.count && AXHelper.isNonChatUtilityWindowTitle(windowTitles[idx]) { return nil }
+                return win
+            }
+            if let containers = SwarmSidebarScanner.findSidebarContainers(in: chatWins) {
+                let deepEntries = SwarmSidebarScanner.readOutlineEntries(
+                    outline: containers.outline,
+                    scrollPosition: nil,
+                    maxRows: 38,
+                    isCancelled: { [weak self] in
+                        guard let self = self else { return true }
+                        if self.hasBridgeWaiter() {
+                            yieldedForBridge = true
+                            return true
+                        }
+                        return self.isStopped || self.app.isTerminated
+                    }
+                )
+                if !yieldedForBridge && !deepEntries.isEmpty {
+                    foundSidebarOutline = true
+                    if deepEntries.count >= 25 {
+                        hitSidebarRowCap = true
+                    }
+                    for entry in deepEntries where !seenSidebarIds.contains(entry.info.id) {
+                        seenSidebarIds.insert(entry.info.id)
+                        allSidebarEntries.append((entry.info, entry.element))
+                        if entry.info.isSelected && config.isConversationExcluded(id: entry.info.id, title: entry.info.title) {
+                            currentWindowExcluded = true
+                        }
+                    }
+                }
+            }
         }
         let hitBudgetLimit = hitChatBudget || hitSidebarBudget
 
@@ -1396,10 +1436,11 @@ final class AppWatcher {
         let allowSwitchDespiteCurrentBlocked = !blockedInThisPass || openConvAlreadyQuarantined
 
         let launcherBusy = SwarmLauncherLock.isActive()
+        let chatBottomChecked = Self.hasCheckedChatBottomForSwitch(hitChatBudget: hitChatBudget, chatNodeCount: chatNodeCount)
 
-        // 尝试切换至下一个未隔离的后台红旗会话（主聊天区未扫完、刚点击冷却期、正在批量开窗或用户正在操作/滚动/移动鼠标时，严禁切页）
+        // 尝试切换至下一个未隔离的后台红旗会话（若主聊天区已扫底部至少 120 节点且无待点/冷却卡，即使超大历史消息触发预算上限也不饿死后台红旗）
         var attemptedSwitchThisPass = false
-        if !launcherBusy && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !hitChatBudget && allowSwitchDespiteCurrentBlocked && activeSwitchedConversation == nil &&
+        if !launcherBusy && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && chatBottomChecked && allowSwitchDespiteCurrentBlocked && activeSwitchedConversation == nil &&
            config.autoSwitchFlaggedConversations && !flaggedEntries.isEmpty {
             attemptedSwitchThisPass = trySwitchToFlaggedConversation(
                 flaggedEntries,
@@ -1419,7 +1460,7 @@ final class AppWatcher {
         }
 
         // 若审批/桥接巡检已完成且所有待切红旗均已处理，自动静默切回原本正在看的会话（批量开窗或用户正在操作鼠标/滚动时推迟，绝不抢页面）
-        if !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !hitChatBudget && allowSwitchDespiteCurrentBlocked &&
+        if !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && chatBottomChecked && allowSwitchDespiteCurrentBlocked &&
            !attemptedSwitchThisPass && !hasOtherSwitchableFlag && activeSwitchedConversation == nil,
            let ret = pendingReturnTarget,
            now >= ret.readyAfter {
@@ -1514,7 +1555,7 @@ final class AppWatcher {
 
         // Swarm 断点续跑巡检：常规轮询仅在空闲且无红旗审批/切换/开窗互斥锁时运行；手动点「立即巡检」时不受 hitChatBudget/blockedInThisPass 阻断
         let manualSwarmRequested = swarmAutoResume.hasForcedScanPending
-        let normalIdleForSwarm = !launcherBusy && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !hitChatBudget &&
+        let normalIdleForSwarm = !launcherBusy && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && chatBottomChecked &&
             !blockedInThisPass && !attemptedSwitchThisPass && !hasOtherSwitchableFlag &&
             activeSwitchedConversation == nil && pendingReturnTarget == nil && foundSidebarOutline
         if normalIdleForSwarm || (!launcherBusy && manualSwarmRequested && !actedInThisPass && !waitingDelayInThisPass) {
