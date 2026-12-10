@@ -247,6 +247,8 @@ gemini-forge/
 | **`read`** | `gbatch read a.ts:1-120 b.ts:40-140` | 多线程并发读多文件行段，带行号与总行数保护，自动跳过二进制，零网络上传 |
 | **`refs`** | `gbatch refs SymbolName --scope src,tests` | 封装 `rg`，默认屏蔽 `node_modules`/`target`/`.venv`/锁文件，消除大仓检索超时 |
 | **`tree`** | `gbatch tree --scope src --depth 3 --glob "*.tsx"` | 轻量目录树枚举，替代易超时的内置 `find_by_name` |
+| **`sym`** | `gbatch sym useFoo Store --scope src` | 基于 `ast-grep`（需 `brew install ast-grep`）的语法树级定义 + 调用点（py/ts/tsx/js/swift/rust/go），注释和字符串不误中；同名多定义时显式告警（按名字匹配，不做类型消歧） |
+| **`outline`** | `gbatch outline src/foo.ts src/bar.py` | 只返回函数/类/方法名 + 行号，不含函数体，用于先定位再按行范围精读 |
 | **`patch`** | `gbatch patch <<'JSON' ... JSON` | 两阶段跨文件原子补丁：内存全量预检，任一失配 0 写入，写盘异常整批回滚 |
 | **`check`** | `gbatch check -c "cmd1" -c "cmd2"` | 默认并发执行只读校验，尽量压在 `10s` 同步返回线内；有依赖时加 `--serial` |
 | **`batch`** | `gbatch batch <<'JSON' {"steps":[{"read":[...]},{"refs":{...}},{"run":"..."},{"patch":[...]},{"check":[...]}]} JSON` | 一次工具调用跑完「读→搜→改→测」：连续只读步骤并行，`patch` 原子屏障，失败后续步骤自动跳过；桌面 App 的 `run_command` 全局串行排队，合并调用直接省掉整轮模型往返 |

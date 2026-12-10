@@ -222,6 +222,91 @@ class TestGBatch(unittest.TestCase):
         self.assertEqual(r_miss.returncode, 1)
         self.assertIn("ERROR: file not found", r_miss.stdout)
 
+    def test_check_failure_keeps_early_root_cause_hint(self):
+        # 300-line failing output: root cause on line 25 does NOT match ERROR_LINE_RE,
+        # the assertion appears on line 220. The hint line must survive compaction.
+        script = (
+            "for i in $(seq 1 24); do echo setup-$i; done; "
+            "echo '[MockServer] port 56432 already in use, skipped mock server'; "
+            "for i in $(seq 26 219); do echo noise-$i; done; "
+            "echo 'AssertionError: expected 200, got 503'; "
+            "for i in $(seq 221 300); do echo teardown-$i; done; exit 1"
+        )
+        r = run_gb(["check", "-c", script], cwd=self.root)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("port 56432 already in use", r.stdout)
+        self.assertIn("AssertionError: expected 200, got 503", r.stdout)
+        self.assertIn("teardown-300", r.stdout, "tail must still be kept")
+        self.assertNotIn("noise-100\n", r.stdout)
+
+
+@unittest.skipUnless(
+    any(Path(p).is_file() for p in ("/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep")),
+    "ast-grep not installed",
+)
+class TestGBatchSym(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "svc.py").write_text(
+            "class Store:\n    def save(self, x):\n        return helper(x)\n\n\ndef helper(x):\n    return x\n",
+            encoding="utf-8",
+        )
+        (self.root / "use.py").write_text("from svc import helper, Store\nStore().save(helper(1))\n", encoding="utf-8")
+        (self.root / "lib.ts").write_text(
+            "export function compareVersions(a: string, b: string): number {\n  return a.localeCompare(b);\n}\n"
+            "export const toKey = (s: string) => s.trim();\n",
+            encoding="utf-8",
+        )
+        (self.root / "app.ts").write_text(
+            "import { compareVersions, toKey } from './lib';\n// compareVersions in a comment is not a call\n"
+            "const r = compareVersions('1', '2') + toKey(' a ').length;\n",
+            encoding="utf-8",
+        )
+        (self.root / "node_modules").mkdir()
+        (self.root / "node_modules" / "dep.ts").write_text("export function compareVersions() { return 0; }\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_sym_defs_and_calls_across_languages(self):
+        r = run_gb(["sym", "helper", "compareVersions", "toKey", "save"], cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertIn("[sym helper] defs=1 calls=2", out)
+        self.assertIn("svc.py:6", out)
+        self.assertIn("[sym compareVersions] defs=1 calls=1", out, "comment mention must not count as a call")
+        self.assertIn("lib.ts:1", out)
+        self.assertIn("app.ts:3", out)
+        self.assertIn("[sym toKey] defs=1 calls=1", out, "arrow-function const must count as a definition")
+        self.assertIn("[sym save] defs=1 calls=1", out, "method definition + member call")
+        self.assertNotIn("node_modules", out)
+
+    def test_sym_rejects_non_identifier_and_reports_no_match(self):
+        bad = run_gb(["sym", "a.b"], cwd=self.root)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("SYM_BAD_NAME", bad.stderr)
+        none = run_gb(["sym", "doesNotExistAnywhere"], cwd=self.root)
+        self.assertEqual(none.returncode, 0, none.stderr)
+        self.assertIn("NO_MATCH", none.stdout)
+
+    def test_outline_lists_symbols_without_bodies(self):
+        r = run_gb(["outline", "svc.py", "lib.ts"], cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("=== svc.py (3 symbols) ===", r.stdout)
+        self.assertIn("class     Store", r.stdout)
+        self.assertIn("fn        helper", r.stdout)
+        self.assertIn("fn        compareVersions", r.stdout)
+        self.assertNotIn("return x", r.stdout)
+
+    def test_batch_runs_sym_and_outline_steps(self):
+        steps = [{"sym": {"names": ["helper"], "scope": "."}}, {"outline": ["svc.py"]}]
+        r = run_gb(["batch"], cwd=self.root, stdin_text=json.dumps(steps))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[sym helper] defs=1 calls=2", r.stdout)
+        self.assertIn("=== svc.py (3 symbols) ===", r.stdout)
+        self.assertIn("ok=2 failed=0", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

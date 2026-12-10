@@ -40,6 +40,7 @@ DEFAULT_IGNORES = (
     "package-lock.json",
     "yarn.lock",
     "Cargo.lock",
+    ".kortex/runtime",
 )
 
 RG_BIN = "/opt/homebrew/bin/rg" if Path("/opt/homebrew/bin/rg").is_file() else shutil.which("rg")
@@ -420,17 +421,34 @@ ERROR_LINE_RE = re.compile(
 )
 
 
+# Early root-cause hints ("port in use", "connection refused", "WARN fallback"...) that do not match
+# ERROR_LINE_RE but often explain the later assertion. Only fills spare budget; never displaces lines.
+HINT_LINE_RE = re.compile(
+    r"\b(warn(ing)?|error|exception|refused|denied|in use|not found|no such file|timed? ?out|cannot|unable to|failed|fallback)\b",
+    re.I,
+)
+MAX_HINT_LINES = 12
+
+
 def _compact_failure(output: str, tail_lines: int, max_lines: int) -> str:
     lines = output.splitlines()
     if len(lines) <= max_lines:
         return output.strip()
     important_idx: set[int] = set()
+    first_err = len(lines)
     for i, ln in enumerate(lines):
         if ERROR_LINE_RE.search(ln):
+            first_err = min(first_err, i)
             for j in range(max(0, i - 1), min(len(lines), i + 3)):
                 important_idx.add(j)
-    for j in range(max(0, len(lines) - tail_lines), len(lines)):
+    tail_start = max(0, len(lines) - tail_lines)
+    for j in range(tail_start, len(lines)):
         important_idx.add(j)
+    spare = min(MAX_HINT_LINES, max(0, max_lines - len(important_idx)))
+    if spare:
+        hint_end = min(first_err, tail_start)
+        hints = [i for i in range(hint_end) if i not in important_idx and HINT_LINE_RE.search(lines[i])]
+        important_idx.update(hints[:spare])
     selected = sorted(important_idx)[:max_lines]
     out: list[str] = []
     if selected and selected[0] > 0:
@@ -664,7 +682,191 @@ def cmd_image(args: argparse.Namespace) -> int:
     return overall_rc
 
 
-BATCH_PARALLEL_KINDS = ("read", "refs", "tree", "run")
+# ---------------------------------------------------------------------------
+# sym / outline: AST-accurate (tree-sitter via ast-grep) definitions + call sites.
+# Name-based, NOT type-resolved: same-name symbols in different modules are not
+# disambiguated (check the import origin; use an LSP for type-resolved references).
+# ---------------------------------------------------------------------------
+SG_BIN = next(
+    (p for p in ("/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep") if Path(p).is_file()), None
+) or shutil.which("ast-grep")
+
+_TS_DEF_KINDS = (
+    "function_declaration",
+    "class_declaration",
+    "abstract_class_declaration",
+    "method_definition",
+    "interface_declaration",
+    "type_alias_declaration",
+    "enum_declaration",
+)
+SYM_DEF_KINDS: dict[str, tuple[str, ...]] = {
+    "python": ("function_definition", "class_definition"),
+    "typescript": _TS_DEF_KINDS,
+    "tsx": _TS_DEF_KINDS,
+    "javascript": ("function_declaration", "class_declaration", "method_definition"),
+    "swift": ("function_declaration", "class_declaration", "protocol_declaration"),
+    "rust": ("function_item", "struct_item", "enum_item", "trait_item"),
+    "go": ("function_declaration", "method_declaration", "type_spec"),
+}
+# `const foo = () => ...` style definitions; only used for exact-name `sym` lookups (too noisy for outline).
+SYM_VAR_KINDS: dict[str, tuple[str, ...]] = {
+    "typescript": ("variable_declarator",),
+    "tsx": ("variable_declarator",),
+    "javascript": ("variable_declarator",),
+}
+SYM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+SYM_KIND_SHORT = {
+    "function_definition": "fn", "function_declaration": "fn", "function_item": "fn",
+    "method_definition": "method", "method_declaration": "method",
+    "class_definition": "class", "class_declaration": "class", "abstract_class_declaration": "class",
+    "struct_item": "struct", "enum_item": "enum", "enum_declaration": "enum", "trait_item": "trait",
+    "interface_declaration": "interface", "protocol_declaration": "protocol",
+    "type_alias_declaration": "type", "type_spec": "type", "variable_declarator": "var",
+}
+_SG_IGNORE_GLOBS = [f"!**/{ig}/**" for ig in DEFAULT_IGNORES if "." not in ig or ig.startswith(".")]
+
+
+def _sg_rules(names: list[str] | None, include_calls: bool) -> str:
+    """Build ast-grep inline rules (JSON docs are valid YAML). names=None -> outline mode."""
+    docs: list[dict[str, Any]] = []
+    for lang, kinds in SYM_DEF_KINDS.items():
+        all_kinds = kinds + (SYM_VAR_KINDS.get(lang, ()) if names else ())
+        for kind in all_kinds:
+            doc: dict[str, Any] = {
+                "id": f"def:{lang}:{kind}",
+                "language": lang,
+                "rule": {"kind": kind, "has": {"field": "name", "pattern": "$N"}},
+            }
+            if names:
+                doc["constraints"] = {"N": {"regex": "^(" + "|".join(names) + ")$"}}
+            docs.append(doc)
+        if names and include_calls:
+            for n in names:
+                pats = [{"pattern": f"{n}($$$)"}, {"pattern": f"$OBJ.{n}($$$)"}]
+                docs.append({"id": f"call:{lang}:{n}", "language": lang, "rule": {"any": pats}})
+    return "\n---\n".join(json.dumps(d) for d in docs)
+
+
+def _sg_scan(rules_text: str, scopes: list[str], timeout: int) -> tuple[list[dict[str, Any]] | None, str | None]:
+    with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False, encoding="utf-8") as fh:
+        fh.write(rules_text)
+        rule_path = fh.name
+    cmd = [str(SG_BIN), "scan", "--rule", rule_path, "--json=compact"]
+    for g in _SG_IGNORE_GLOBS:
+        cmd += ["--globs", g]
+    try:
+        proc = subprocess.run([*cmd, *scopes], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"ast-grep timed out after {timeout}s; narrow --scope"
+    finally:
+        os.unlink(rule_path)
+    try:
+        data = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError:
+        return None, (proc.stderr or proc.stdout).strip()[:800]
+    if not isinstance(data, list):
+        return None, (proc.stderr or str(data))[:800]
+    return data, None
+
+
+def _sg_first_line(m: dict[str, Any]) -> str:
+    text = m.get("lines") or m.get("text") or ""
+    first = text.splitlines()[0].strip() if text else ""
+    return first[:160]
+
+
+def _sg_name(m: dict[str, Any]) -> str | None:
+    return (((m.get("metaVariables") or {}).get("single") or {}).get("N") or {}).get("text")
+
+
+def _sym_preflight(names: list[str] | None = None) -> int:
+    if not SG_BIN:
+        print("[SYM_UNAVAILABLE] ast-grep not found (brew install ast-grep); fall back to `refs`", file=sys.stderr)
+        return 127
+    bad = [n for n in (names or []) if not SYM_NAME_RE.match(n)]
+    if bad:
+        print(f"[SYM_BAD_NAME] {bad}: plain identifiers only; use `refs` for regex/text", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_sym(args: argparse.Namespace) -> int:
+    names = list(dict.fromkeys(args.names))
+    rc = _sym_preflight(names)
+    if rc:
+        return rc
+    scopes = [s.strip() for s in args.scope.split(",") if s.strip()] if args.scope else ["."]
+    matches, err = _sg_scan(_sg_rules(names, include_calls=not args.defs_only), scopes, args.timeout)
+    if matches is None:
+        print(f"[SYM_ERROR] {err}", file=sys.stderr)
+        return 2
+    per: dict[str, dict[str, list[str]]] = {n: {"def": [], "call": []} for n in names}
+    seen: set[tuple[str, str, int, str]] = set()
+    for m in sorted(matches, key=lambda x: (x.get("file", ""), x["range"]["start"]["line"])):
+        rule_id = m.get("ruleId", "")
+        kind = rule_id.split(":", 1)[0]
+        line_no = m["range"]["start"]["line"] + 1
+        if kind == "def":
+            name = _sg_name(m)
+            label = SYM_KIND_SHORT.get(rule_id.rsplit(":", 1)[-1], "def")
+        else:
+            name = rule_id.rsplit(":", 1)[-1]
+            label = "call"
+        if name not in per:
+            continue
+        key = (kind, m.get("file", ""), line_no, name)
+        if key in seen:
+            continue
+        seen.add(key)
+        per[name]["def" if kind == "def" else "call"].append(f"  {label:<9} {m.get('file')}:{line_no}  {_sg_first_line(m)}")
+    for n in names:
+        defs, calls = per[n]["def"], per[n]["call"]
+        if not defs and not calls:
+            print(f"[sym {n}] NO_MATCH in {scopes} (parsed: py/ts/tsx/js/swift/rust/go by extension; extension-less scripts are skipped -> use refs)")
+            continue
+        files = {ln.split()[1].rsplit(":", 1)[0] for ln in defs + calls}
+        print(f"[sym {n}] defs={len(defs)} calls={len(calls)} files={len(files)}" + ("" if len(defs) <= 1 else "  !! multiple same-name definitions: calls are NOT disambiguated, check imports"))
+        rows = defs + calls
+        for ln in rows[: args.max]:
+            print(ln)
+        if len(rows) > args.max:
+            print(f"  ... [{len(rows) - args.max} more omitted; narrow --scope or raise --max]")
+    return 0
+
+
+def cmd_outline(args: argparse.Namespace) -> int:
+    rc = _sym_preflight()
+    if rc:
+        return rc
+    matches, err = _sg_scan(_sg_rules(None, include_calls=False), list(args.paths), args.timeout)
+    if matches is None:
+        print(f"[OUTLINE_ERROR] {err}", file=sys.stderr)
+        return 2
+    by_file: dict[str, list[tuple[int, int, str, str]]] = {}
+    for m in matches:
+        start = m["range"]["start"]
+        kind = m.get("ruleId", "").rsplit(":", 1)[-1]
+        by_file.setdefault(m.get("file", "?"), []).append(
+            (start["line"] + 1, start.get("column", 0), SYM_KIND_SHORT.get(kind, kind), _sg_name(m) or "?")
+        )
+    if not by_file:
+        print(f"[OUTLINE] no definitions found in {list(args.paths)} (py/ts/tsx/js/swift/rust/go by extension)")
+        return 0
+    emitted = 0
+    for f in sorted(by_file):
+        rows = sorted(set(by_file[f]))
+        print(f"=== {f} ({len(rows)} symbols) ===")
+        for line_no, col, kind, name in rows:
+            if emitted >= args.max_lines:
+                print(f"... [outline capped at {args.max_lines} lines; pass fewer paths]")
+                return 0
+            print(f"  L{line_no:<5} {'  ' if col else ''}{kind:<9} {name}")
+            emitted += 1
+    return 0
+
+
+BATCH_PARALLEL_KINDS = ("read", "refs", "tree", "run", "sym", "outline")
 BATCH_BARRIER_KINDS = ("patch", "check")
 
 
@@ -701,6 +903,26 @@ def _batch_step_argv(kind: str, spec: Any) -> tuple[list[str] | None, str | None
         if opts.get("max_matches"):
             argv += ["--max-matches", str(int(opts["max_matches"]))]
         return _self_argv(argv), None, f"refs {pattern!r} @ {opts.get('scope', '.')}"
+    if kind == "sym":
+        opts = spec if isinstance(spec, dict) else {"names": spec}
+        names = opts.get("names") or opts.get("name")
+        if isinstance(names, str):
+            names = [names]
+        if not names:
+            return None, None, "sym: missing names"
+        argv = ["sym", *map(str, names), "--scope", str(opts.get("scope", "."))]
+        if opts.get("defs_only"):
+            argv.append("--defs-only")
+        if opts.get("max"):
+            argv += ["--max", str(int(opts["max"]))]
+        return _self_argv(argv), None, f"sym {' '.join(map(str, names))[:80]} @ {opts.get('scope', '.')}"
+    if kind == "outline":
+        paths = spec.get("paths") if isinstance(spec, dict) else spec
+        if isinstance(paths, str):
+            paths = [paths]
+        if not paths:
+            return None, None, "outline: empty paths"
+        return _self_argv(["outline", *map(str, paths)]), None, f"outline {' '.join(map(str, paths))[:100]}"
     if kind == "tree":
         opts = spec if isinstance(spec, dict) else {"scope": spec}
         argv = ["tree", "--scope", str(opts.get("scope", "."))]
@@ -849,6 +1071,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_refs.add_argument("--max-matches", type=int, default=80)
     p_refs.add_argument("--timeout", type=int, default=15)
     p_refs.set_defaults(func=cmd_refs)
+
+    p_sym = sub.add_parser("sym", help="AST definitions + call sites for identifiers (ast-grep; py/ts/tsx/js/swift/rust/go)")
+    p_sym.add_argument("names", nargs="+", help="Plain identifiers (function/class/method names)")
+    p_sym.add_argument("--scope", default=".", help="Comma-separated paths/dirs")
+    p_sym.add_argument("--defs-only", action="store_true", help="Only definitions, no call sites")
+    p_sym.add_argument("--max", type=int, default=60, help="Max rows per name")
+    p_sym.add_argument("--timeout", type=int, default=30)
+    p_sym.set_defaults(func=cmd_sym)
+
+    p_outline = sub.add_parser("outline", help="Symbol outline (fn/class/method/type + line) of files/dirs, no bodies")
+    p_outline.add_argument("paths", nargs="+")
+    p_outline.add_argument("--max-lines", type=int, default=200)
+    p_outline.add_argument("--timeout", type=int, default=30)
+    p_outline.set_defaults(func=cmd_outline)
 
     p_tree = sub.add_parser("tree", help="Fast file listing excluding heavy dirs")
     p_tree.add_argument("--scope", default=".")

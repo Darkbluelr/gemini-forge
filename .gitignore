@@ -28,3 +28,6 @@ packages/ax-bridge/logs/
 .swarm/
 *.bak
 *.bak.*
+
+# Serena per-project cache (local only)
+.serena/

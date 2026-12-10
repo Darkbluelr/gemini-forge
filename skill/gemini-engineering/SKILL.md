@@ -16,18 +16,23 @@ Execute ALL high-frequency local coding actions through built-in `run_command` c
 1. **Batch Read & Offline Image Inspection — NEVER call `view_file` on text/code files**:
    - Always batch multiple files and line ranges in 1 call: `gbatch read a.ts:1-120 b.ts:40-160 c.py:1-90` (concurrent local read, numbered output, auto-capped).
    - For screenshots/images (`.png/.jpg/.webp/.heic`), prefer offline `gbatch image a.png b.png` (local Apple Vision OCR + layout coordinates + blank-screen/theme/color diagnostics, 0 network upload); only fall back to `view_file` for complex pixel-level aesthetic review when Google Scotty uploads are healthy.
-2. **Fast Scoped Search — NEVER call `grep_search`, `list_dir`, or `find_by_name`**:
-   - Always use `gbatch refs <pattern> --scope <dir>` and `gbatch tree --scope <dir>` (automatically skips `node_modules`, `target`, `.venv`, `dist`, `.git`, and lockfiles).
-3. **Atomic Multi-File Patch — NEVER make piecemeal `replace_file_content` or `write_to_file` calls**:
-   - Group related multi-file or multi-hunk edits into 1 atomic `gbatch patch <<'JSON' ... JSON` call (full in-memory pre-flight validation, 0 files touched on any mismatch, auto-rollback on OS write error).
-   - Schema: `[{"path":"rel/a.ts","target":"...","replacement":"..."}, {"path":"rel/b.ts","edits":[{"target":"...","replacement":"..."}]}, {"path":"rel/new.ts","create":true,"content":"..."}]`.
+2. **Fast Scoped Search & Symbol Navigation — NEVER call `grep_search`, `list_dir`, or `find_by_name`**:
+   - Text: `gbatch refs <pattern> --scope <dir>`; files: `gbatch tree --scope <dir>` (automatically skips `node_modules`, `target`, `.venv`, `dist`, `.git`, and lockfiles).
+   - Symbols (AST-accurate via ast-grep; py/ts/tsx/js/swift/rust/go): `gbatch sym <Name> [<Name2> ...] --scope <dir>` returns every definition + call site (comments/strings never match); `gbatch outline <file|dir> ...` returns fn/class/method names + line numbers WITHOUT bodies — then `read` only the line ranges you need instead of whole files.
+   - If `sym` prints `!! multiple same-name definitions`, call sites are NOT disambiguated: check each caller's import line before editing. Extension-less scripts are not parsed — use `refs` for them.
+3. **Edits — pick the tool by shape (native edit tools are fast too: measured p50 0.08–0.12s)**:
+   - **One file, code with quotes / backslashes / template strings / regex, or several hunks in ONE file** → native `multi_replace_file_content` (or `replace_file_content` for a single hunk; `write_to_file` for one brand-new file). Arguments are structured, so you never hand-escape `\"` or `\n`. NEVER fall back to `python3 - <<'PY' ... .replace()`, `node -e`, or `sed -i` scripts for code edits.
+   - **Multi-file mechanical edits, or edits that must be atomic across files** → 1 `gbatch patch <<'JSON' ... JSON` call (full in-memory pre-flight validation, 0 files touched on any mismatch, auto-rollback on OS write error).
+     Schema: `[{"path":"rel/a.ts","target":"...","replacement":"..."}, {"path":"rel/b.ts","edits":[{"target":"...","replacement":"..."}]}, {"path":"rel/new.ts","create":true,"content":"..."}]`.
+   - After editing, the NEXT call is one `gbatch check` / `gbatch batch` that verifies everything — never one call per check.
 4. **Parallel Compact Verification — NEVER split checks across many turns or poll `command_status` unnecessarily**:
    - Run independent read-only checks together in 1 turn: `gbatch check -c "<cmd1>" -c "<cmd2>"` (runs in **parallel by default** to stay under the ~10–13s synchronous cutoff and returns a noise-free failure digest; pass `--serial` only when a later command depends on an earlier one).
-5. **Zero Dead MCP Probing — NEVER call `list_mcp`**:
-   - Do not probe or depend on disabled external MCP servers. All local reads, searches, atomic patches, image diagnostics, and checks go directly through `run_command` + `gbatch`.
+5. **MCP — at most ONE `list_mcp` per chat, and only for real browser/UI verification**:
+   - Serena / context7 / delivery_mcp / swarm_mcp are NOT available here: never probe for them. Code navigation = `gbatch sym` / `outline` / `refs`; reads, patches, image OCR and checks go through `run_command` + `gbatch`.
+   - Only when a task needs interaction-level UI proof (does it render, does the click navigate) and a Playwright MCP is connected: call `list_mcp` once, then drive it via `execute_mcp`. `gbatch image` OCR cannot verify interaction.
 6. **Mixed One-Call Batch — collapse read → search → edit → verify into ONE tool call**:
-   - `gbatch batch <<'JSON'` + `{"steps":[{"read":["a.ts:1-120","b.ts"]},{"refs":{"pattern":"useFoo","scope":"src"}},{"run":"git status --short"},{"patch":[{"path":"a.ts","target":"...","replacement":"..."}]},{"check":["<scoped test>","<typecheck>"]}]}` + `JSON`.
-   - Consecutive `read`/`refs`/`tree`/`run` steps execute **in parallel**; `patch` is an atomic barrier (0 files touched on mismatch); steps after a failed `patch`/`check` are skipped. Output stays in step order with `[BATCH_DONE ...]`.
+   - `gbatch batch <<'JSON'` + `{"steps":[{"read":["a.ts:1-120","b.ts"]},{"refs":{"pattern":"useFoo","scope":"src"}},{"sym":{"names":["useFoo"],"scope":"src"}},{"outline":["src/foo.ts"]},{"run":"git status --short"},{"patch":[{"path":"a.ts","target":"...","replacement":"..."}]},{"check":["<scoped test>","<typecheck>"]}]}` + `JSON`.
+   - Consecutive `read`/`refs`/`tree`/`run`/`sym`/`outline` steps execute **in parallel**; `patch` is an atomic barrier (0 files touched on mismatch); steps after a failed `patch`/`check` are skipped. Output stays in step order with `[BATCH_DONE ...]`.
    - Every tool call costs a full model round-trip (~15s of thinking). Fewer, fatter calls beat many small ones; plan the whole reconnaissance or the whole edit+verify in one batch whenever the inputs are known.
 7. **One `run_command` per turn — NEVER emit several `run_command` calls in the same turn**:
    - The desktop app runs every command through a serialized ~0.5s pre-spawn gate shared by ALL chats, so parallel `run_command` calls just queue one after another (plus extra gate cost each). Merge them into a single `gbatch batch` / `gbatch check` call instead.
