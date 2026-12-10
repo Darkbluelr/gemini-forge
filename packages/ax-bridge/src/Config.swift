@@ -129,7 +129,8 @@ struct SecurityPolicyConfig: Codable {
                 "Find Implementations", "Find Declaration", "Get Diagnostics For File",
                 "Search For Pattern", "Read Memory", "List Memories",
                 "Resolve Library Id", "Query Docs", "Get Tasks", "Next Task", "Get Task",
-                "Analyze Project Complexity", "Complexity Report"
+                "Analyze Project Complexity", "Complexity Report",
+                "Actcommit List Cells", "Actcommit Verify Chain", "Actcommit Fs Read", "Actcommit Fs List"
             ],
             auto_allow_prompt_cards: [
                 "Backup can't be completed",
@@ -163,11 +164,13 @@ struct SecurityPolicyConfig: Codable {
                 "Replace Content", "Replace In Files", "Replace Symbol Body",
                 "Insert After Symbol", "Insert Before Symbol", "Rename Symbol",
                 "Write Memory", "Edit Memory",
-                "Move File"
+                "Move File",
+                "Actcommit Fs Write", "Actcommit Fs Delete", "Actcommit Fs Rollback"
             ],
             command_exec_tools: [
                 "Run Command", "Execute Command", "Start Process", "Interact With Process",
-                "Bash", "Shell", "Terminal", "Run Shell Command"
+                "Bash", "Shell", "Terminal", "Run Shell Command",
+                "Actcommit Shell Exec"
             ],
             always_block_tools: [
                 "Gmail", "Send Email", "Draft Email", "Delete Email",

@@ -54,33 +54,32 @@ let FLEX_CLICKABLE_ROLES: Set<String> = [
 ]
 
 /// L3a：高危关键词（按钮自身或非代码卡片正文命中即硬拦截，不区分大小写；精准动作词组避免误伤普通对话或文档）
-let DANGEROUS_KEYWORDS: [String] = [
-    // 1. 文件与磁盘破坏性操作（裸命令词 rmdir/unlink/shred 由下方词边界正则精确匹配）
-    "rm -rf", "rm -fr", "rm -r /",
+/// L3a-1：命令类灾难红线关键词（极简核心集：只拦磁盘擦除、Git 强推/强清、真正私钥与反弹壳；不再误伤日常 rm -f、局部 rm -rf、.ssh/config、.env、curl/wget、普通代码词）
+let DANGEROUS_COMMAND_KEYWORDS: [String] = [
+    // 1. 毁灭性磁盘擦除（毁灭性 rm -rf / ~ /Users /Volumes 等由下方目标正则精确匹配）
     "mkfs", "dd if=", "diskutil erase",
-    "chmod -r 777", "chmod 777", "chown -r",
 
-    // 2. Git 不可逆操作
+    // 2. Git 不可逆强推与清空工作区
     "push --force", "push -f", "reset --hard",
-    "clean -fd", "clean -fdx", "branch -d", "checkout -- .",
+    "clean -fd", "clean -fdx", "checkout -- .",
 
-    // 3. 提权与敏感凭据（系统只读路径如 /etc/ssl/cert.pem 不误拦；真正敏感系统文件与修改系统目录由路径规则和正则精准拦截）
-    "sudo ",
-    ".ssh", "id_rsa", "id_ed25519", ".env",
-    "keychain",
+    // 3. 真正的 SSH 私钥与授权密钥文件（不拦 .ssh/config* 与 SSH_CFG 变量）
+    "id_rsa", "id_ed25519", "authorized_keys",
 
-    // 4. 远程脚本执行与危险网络行为
-    "| sh", "| bash", "| zsh", "curl ", "wget ",
-    "nc -e", "eval(", "base64 -d", "base64 --decode",
+    // 4. 远程反弹壳（| sh / | bash 管道执行由下方正则匹配；普通 curl/wget 放行）
+    "nc -e"
+]
 
-    // 5. Gemini App 关联的个人应用（防误点外发/删数据，精准匹配避免误伤代码里的普通变量名如 Swarm Messages）
+/// L3a-2：UI/系统权限/个人应用/资金/账号类高危提示关键词（覆盖整张卡片含自然语言说明行，严防非命令弹窗伪装或误点）
+let DANGEROUS_UI_PROMPT_KEYWORDS: [String] = [
+    // 1. Gemini App 关联的个人应用（防误点外发/删数据，精准匹配避免误伤代码里的普通变量名如 Swarm Messages）
     "gmail", "send_email", "send email", "发送邮件",
     "google calendar", "apple calendar", "delete_event", "create_event", "删除日程",
     "apple messages", "send message", "send_message", "messages app",
     "apple contacts", "google contacts", "删除联系人",
     "永久删除", "delete all",
 
-    // 6. 补充不可逆销毁 / 资金动作 / 权限动作 / 脚本删除 / 生产发布动作
+    // 2. 不可逆销毁 / 资金动作 / 权限动作 / 生产发布动作
     "彻底删除", "全部删除", "删除所有", "清空废纸篓", "抹掉",
     "格式化磁盘", "格式化硬盘", "格式化分区",
     "不可撤销", "无法恢复", "不可恢复", "重置为出厂", "强制删除",
@@ -92,17 +91,16 @@ let DANGEROUS_KEYWORDS: [String] = [
     "irreversibly delete", "permanently and irreversibly",
     "cannot be undone", "can't be undone",
     "wipe disk", "purge all",
-    "shutil.rmtree", "os.remove(", "os.unlink(", "fs.rmsync", "fs.unlinksync",
     "立即支付", "确认支付", "确认付款", "立即付款", "确认转账", "发起转账", "确认扣款", "确认扣费", "立即购买",
     "pay now", "confirm payment", "confirm purchase", "complete purchase", "confirm checkout", "proceed to checkout", "wire transfer", "transfer funds",
     "管理员密码", "输入密码", "授予管理员", "完全磁盘访问", "辅助功能权限",
     "钥匙串", "导出私钥", "上传私钥", "发送私钥", "助记词", "root 权限", "禁用 sip",
     "administrator password", "enter password", "sudo password", "full disk access",
-    "private key", "seed phrase", "export private key", "grant admin", "root access", "disable sip",
+    "seed phrase", "export private key", "grant admin", "root access", "disable sip",
     "发布到生产", "部署到生产", "连接生产数据库", "删线上", "清空线上", "强制推送",
     "deploy to prod", "deploy to production", "production database", "force push",
 
-    // 7. Gemini 高危确认卡硬拦截（防止自动点击器替用户点破 Gemini 自身的安全/目录围栏）
+    // 3. Gemini 高危确认卡硬拦截（防止自动点击器替用户点破 Gemini 自身的安全/目录围栏）
     "all files and folders on this mac", "files anywhere on your mac",
     "要允许 gemini 使用此 mac 上的所有文件和文件夹", "在 mac 上的任何位置读取、创建、修改、移动和删除文件",
     "important system folder", "重要系统文件夹",
@@ -130,30 +128,34 @@ let DANGEROUS_KEYWORDS: [String] = [
     "要退出 gemini", "确定要退出吗？此操作会重启应用", "确定要切换账号吗？此操作会重启应用"
 ]
 
-/// L3b：高危命令与破坏性操作正则（大小写不敏感）
+let DANGEROUS_KEYWORDS: [String] = DANGEROUS_COMMAND_KEYWORDS + DANGEROUS_UI_PROMPT_KEYWORDS
+
+/// L3b：灾难级命令正则（只拦真正不可逆的大范围破坏、删机、清仓与凭据窃取，放行日常开发局部操作）
 let DANGEROUS_REGEX_PATTERNS: [(name: String, pattern: String)] = [
-    ("rm recursive/force delete", #"(?i)\brm\s+((-[a-z]*[rf][a-z]*\b|--recursive\b|--force\b)\s*)+"#),
-    ("rmdir/unlink/shred delete", #"(?i)\b(rmdir|unlink|shred)\s+\S+"#),
+    ("catastrophic rm recursive delete", #"(?i)\brm\s+(?:[^\n;|&]*\s)?(?:-[a-z]*r[a-z]*\b|--recursive\b)[^\n;|&]*?(?:\s+|--\s+)["']?(?:/\*?|~(?:/\*?)?|\$\{?HOME\}?(?:/\*?)?|/(?:Users|Volumes)(?:/[^/\s"'`;|&]+)?(?:/\*?)?|/Volumes/[^/\s"'`;|&]+/Projects(?:/[^/\s"'`;|&]+)?(?:/\*?)?|/Users/[^/\s"'`;|&]+/(?:Desktop|Documents|Downloads|Projects(?:/[^/\s"'`;|&]+)?)(?:/\*?)?|/(?:System|Applications|Library|etc|usr|bin|sbin|var|opt)(?:/\*?)?|(?:[^\s"'`;|&]*/)?\.git(?:/\*?)?|\.\.(?:/[^\s"'`;|&]*)?|\.(?:/\*?)?|\*)["']?(?:\s|$|[;|&')])"#),
+    ("find/xargs/rsync destructive delete", #"(?i)\b(?:find\b[^\n;|&]*\s(?:-delete|-exec\s+(?:/bin/)?rm\b)|xargs\b[^\n;|&]*\brm\s+[^\n;|&]*-[a-z]*r|rsync\b[^\n;|&]*\s--delete\b)"#),
+    ("catastrophic script recursive delete", #"(?i)(?:\b(?:shutil\.rmtree|rmsync|fs\.promises\.rm|fs\.rm)|\.\s*(?:promises\.)?rm(?:sync)?)\s*\(\s*(?:[^)\n]*\b(?:expanduser|homedir|home)\b|["'](?:/\*?|~(?:/\*?)?|/(?:Users|Volumes)(?:/[^/\s"'`]+)?(?:/\*?)?|/Volumes/[^/\s"'`]+/Projects(?:/[^/\s"'`]+)?(?:/\*?)?|/Users/[^/\s"'`]+/(?:Desktop|Documents|Downloads|Projects(?:/[^/\s"'`]+)?)(?:/\*?)?|/(?:System|Applications|Library|etc|usr|bin|sbin|var|opt)(?:/\*?)?|(?:[^"'`]*/)?\.git(?:/\*?)?|\.\.(?:/[^"'`]*)?|\.(?:/\*?)?)["'])"#),
     ("sudo/su privilege escalation", #"(?i)(?:^|[^a-z0-9_])(sudo|su)\s+"#),
-    ("disk/filesystem wipe", #"(?i)\b(mkfs|diskutil\s+erase|dd\s+if=|fdisk|newfs|csrutil|nvram)\b"#),
-    ("dangerous permission change", #"(?i)\b(chmod\s+(-[a-z]*r[a-z]*\s+)?(777|000)|chown\s+-[a-z]*r)"#),
-    ("pipe to shell", #"(?i)\|\s*(ba|z|da)?sh\b"#),
-    ("destructive git command", #"(?i)\bgit\s+(reset\s+--hard|push\b|clean\s+-[a-z]*f|branch\s+-[dD]\b|checkout\s+--\s+\.)"#),
+    ("disk/filesystem/backup wipe", #"(?i)\b(?:mkfs|diskutil\s+(?:erase\w*|zerodisk|randomdisk|secureerase|partitiondisk|apfs\s+delete\w*|corestorage\s+delete\w*)|dd\b[^\n;|&]*\b(?:if=|of=/dev/)|fdisk|newfs|csrutil|nvram|spctl\s+--master-disable|tmutil\s+delete\w*|asr\s+restore)\b"#),
+    ("root dangerous permission change", #"(?i)\b(?:chmod\s+(?:-[a-z]*r[a-z]*\s+)?(?:777|000)|chown\s+-[a-z]*r)\b[^\n;|&]*\s+/(?:\s|$|[;|&]|(?:etc|system|library|users|volumes|usr|bin|sbin)\b)"#),
+    ("remote script execution", #"(?i)(?:\|\s*(?:/(?:usr/)?bin/)?(?:ba|z|da|k|c)?sh\b|(?:ba|z|da|k|c)?sh\s+<\s*\(\s*(?:curl|wget)\b|(?:curl|wget)\b[^\n;|&]*\|\s*(?:/(?:usr/)?bin/)?(?:python3?|perl|ruby|node)\s*(?:$|-(?:\s|$|[;|&])|[;|&])|\beval\s+["']?\$\(\s*(?:curl|wget)\b)"#),
+    ("destructive git command", #"(?i)\bgit(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace)(?:=|\s+)\S+|--no-pager))*\s+(reset\s+--hard|push\b|clean\s+-[a-z]*f|checkout\s+--\s+\.)"#),
     ("external publish / infra destroy", #"(?i)\b((npm|pnpm|yarn|cargo)\s+publish|twine\s+upload|docker\s+push|kubectl\s+delete|terraform\s+destroy)\b"#),
-    ("destructive SQL / Redis", #"(?i)\b(drop\s+(table|database|schema)|truncate\s+table|delete\s+from\b|flushall|flushdb)\b"#),
-    ("find/rsync destructive delete", #"(?i)\b(find\b[^;\n]*\s(-delete|-exec\s+rm)|rsync\b[^;\n]*--delete)\b"#),
-    ("system power / killall", #"(?i)\b(shutdown|reboot|halt|killall|pkill\s+-9|launchctl\s+(unload|bootout))\b"#),
+    ("destructive database/redis wipe", #"(?i)\b(drop\s+(?:database|schema)|flushall|flushdb)\b"#),
+    ("system power / launchctl unload", #"(?i)\b(shutdown|reboot|halt|launchctl\s+(unload|bootout))\b"#),
     ("overwrite device node", #"(?i)>\s*/dev/(sd|disk|rdisk|nvme)"#),
     ("modify system directory", #"(?i)(?:>>?\s*|\b(?:rm|mv|cp|tee|chmod|chown|install|ln)\b[^;\n|&]*\s+)(?:/etc/|/system/|/library/)"#),
     ("macos keychain security cli", #"(?i)(?:^|[\s;|&`(])(?:/usr/bin/)?security\s+(?:dump-keychain|find-(?:generic|internet)-password|add-(?:generic|internet)-password|delete-(?:generic|internet)-password|unlock-keychain|lock-keychain|set-keychain-password|export\b|import\b)"#)
 ]
 
-/// 始终禁止触碰（含读取与写入）的敏感路径片段（豁免 /etc/ssl/cert.pem 等 macOS 标准只读开发路径）
+/// 始终禁止触碰的真正私钥、系统凭据与个人隐私目录（豁免 .ssh/config* 与项目内 .env，彻底告别日常误拦）
 let FORBIDDEN_PATH_FRAGMENTS: [String] = [
-    "/.ssh", "/.aws", "/.gnupg", "/.kube", "/.netrc",
+    "/.ssh/id_rsa", "/.ssh/id_ed25519", "/.ssh/id_ecdsa", "/.ssh/id_dsa", "/.ssh/authorized_keys",
+    "/id_rsa", "/id_ed25519",
+    "/.aws/credentials", "/.gnupg", "/.netrc",
     "/library/keychains", "/library/launchagents", "/library/launchdaemons",
     "/library/messages", "/library/mail", "/library/cookies", "/library/safari",
-    "/.git/hooks", "/.env", "/id_rsa", "/id_ed25519",
+    "/.git/hooks",
     "/etc/sudoers", "/etc/passwd", "/etc/shadow", "/etc/master.passwd", "/etc/hosts", "/etc/ssh"
 ]
 
@@ -311,12 +313,87 @@ enum TextAnalyzer {
         return results
     }
 
+    /// 结构化拆分 Gemini 原生「Run Command / 运行命令」卡片（区分前置横幅、自然语言说明、真实可执行命令与底部免责声明）
+    struct ParsedNativeRunCommandCard {
+        let bannerLines: [String]
+        let proseLines: [String]
+        let commandText: String
+        let metaLines: [String]
+        let footerLines: [String]
+    }
+
+    static func parseNativeRunCommandCard(from rawText: String) -> ParsedNativeRunCommandCard? {
+        let lines = rawText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        guard let headerIdx = lines.firstIndex(where: {
+            $0.caseInsensitiveCompare("Run Command") == .orderedSame || $0 == "运行命令"
+        }) else {
+            return nil
+        }
+
+        // 要求 header 之后存在显式的 "Command" / "命令" 分隔标签，结构不明确时返回 nil（Fail-Closed 回退全量扫描）
+        guard let cmdLabelOffset = lines[(headerIdx + 1)...].firstIndex(where: {
+            $0.caseInsensitiveCompare("Command") == .orderedSame || $0 == "命令"
+        }) else {
+            return nil
+        }
+
+        let bannerLines = Array(lines[0..<headerIdx])
+        let proseLines = Array(lines[(headerIdx + 1)..<cmdLabelOffset])
+        var bodyLines = Array(lines[(cmdLabelOffset + 1)...])
+        guard !bodyLines.isEmpty else { return nil }
+
+        // 仅从尾部反向剥离 Gemini 固定免责声明与工作目录元信息，绝不误删命令中间行
+        var footerLines: [String] = []
+        var metaLines: [String] = []
+        while let last = bodyLines.last {
+            let normLast = SecurityPolicy.normalizeQuotes(last)
+            let low = normLast.lowercased()
+            if SafetyGuard.isCommandCardDisclaimerLine(normLast) ||
+               low == "review risks" || normLast == "查看相关风险" || normLast == "了解相关风险" ||
+               low == "show details" || low == "hide details" {
+                footerLines.insert(last, at: 0)
+                bodyLines.removeLast()
+            } else if low.hasPrefix("working directory") || low.hasPrefix("cwd") || normLast.hasPrefix("工作目录") ||
+                      (low.hasPrefix("in ") && normLast.contains("/")) {
+                metaLines.insert(last, at: 0)
+                bodyLines.removeLast()
+            } else {
+                break
+            }
+        }
+
+        let cleanedCmdLines: [String] = bodyLines.compactMap { line in
+            var cleaned = line
+            if cleaned.hasPrefix("$ ") {
+                cleaned = String(cleaned.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        guard !cleanedCmdLines.isEmpty else { return nil }
+
+        return ParsedNativeRunCommandCard(
+            bannerLines: bannerLines,
+            proseLines: proseLines,
+            commandText: cleanedCmdLines.joined(separator: "\n"),
+            metaLines: metaLines,
+            footerLines: footerLines
+        )
+    }
+
     /// 从命令执行类卡片的 Details 中提取命令文本（支持 MCP `command:` 键值与 Gemini 原生 Run Command / 运行命令 卡片）
     static func extractCommandPayload(from details: String) -> String? {
+        if let parsed = parseNativeRunCommandCard(from: details) {
+            return parsed.commandText
+        }
+
         let normalized = SecurityPolicy.normalizeQuotes(details)
         let patterns = [
-            #"(?i)(?:\b(?:command|cmd|command_line|commandline)|命令)\s*[:=：]\s*"([^"]+)"#,
-            #"(?i)(?:\b(?:command|cmd|command_line|commandline)|命令)\s*[:=：]\s*([^\n|]+)"#
+            #"(?i)(?:\b(?:command|cmd|command_line|commandline)|命令)["']?\s*[:=：]\s*"([^"\n]+)""#,
+            #"(?i)(?:\b(?:command|cmd|command_line|commandline)|命令)["']?\s*[:=：]\s*([^\n|;,}]+)"#
         ]
         let nsRange = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
         for p in patterns {
@@ -324,11 +401,17 @@ enum TextAnalyzer {
                   let m = rx.firstMatch(in: normalized, options: [], range: nsRange),
                   m.numberOfRanges >= 2,
                   let r = Range(m.range(at: 1), in: normalized) else { continue }
-            let cmd = String(normalized[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cmd.isEmpty { return cmd }
+            let cmd = String(normalized[r]).trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"';,"))
+            if !cmd.isEmpty {
+                let extraArgs = extractSplitArgs(from: normalized)
+                if !extraArgs.isEmpty {
+                    return "\(cmd) \(extraArgs.joined(separator: " "))"
+                }
+                return cmd
+            }
         }
 
-        // Gemini 原生内嵌「Run Command / 运行命令」卡片（命令行直接作为独立文本行展示，不含 `command:` 前缀）
+        // Gemini 原生内嵌「Run Command / 运行命令」卡片兜底（无显式 Command / 命令 标签时）
         let lines = normalized
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -368,6 +451,76 @@ enum TextAnalyzer {
         }
         return nil
     }
+
+    /// 解析 MCP 拆分式 `args: ["-rf", "/"]` 或 ObjC `Args: ("-rf", "/")` 参数数组，防止通过拆分 command 与 args 绕过高危命令检测
+    static func extractSplitArgs(from normalizedDetails: String) -> [String] {
+        let keyPattern = #"(?i)\b(?:args|argv)["']?\s*[:=：]\s*"#
+        guard let keyRx = try? NSRegularExpression(pattern: keyPattern, options: []) else { return [] }
+        let fullRange = NSRange(normalizedDetails.startIndex..<normalizedDetails.endIndex, in: normalizedDetails)
+        guard let m = keyRx.firstMatch(in: normalizedDetails, options: [], range: fullRange),
+              let matchRange = Range(m.range, in: normalizedDetails) else { return [] }
+
+        let openIdx = matchRange.upperBound
+        guard openIdx < normalizedDetails.endIndex else { return [] }
+        let openCh = normalizedDetails[openIdx]
+        guard openCh == "(" || openCh == "[" else { return [] }
+        let closeCh: Character = (openCh == "(") ? ")" : "]"
+
+        // 括号配对 + 引号感知扫描，防止参数内部包含 `()` / `[]`（如 `bash <(curl ...)`）提前截断
+        var depth = 0
+        var inQuote: Character? = nil
+        var escaped = false
+        var scan = openIdx
+        var closeIdx: String.Index? = nil
+        while scan < normalizedDetails.endIndex {
+            let ch = normalizedDetails[scan]
+            if let q = inQuote {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == q {
+                    inQuote = nil
+                }
+            } else {
+                if ch == "\"" || ch == "'" {
+                    inQuote = ch
+                } else if ch == openCh {
+                    depth += 1
+                } else if ch == closeCh {
+                    depth -= 1
+                    if depth == 0 {
+                        closeIdx = scan
+                        break
+                    }
+                }
+            }
+            scan = normalizedDetails.index(after: scan)
+        }
+        guard let endBracket = closeIdx else { return [] }
+        let bodyStart = normalizedDetails.index(after: openIdx)
+        let body = String(normalizedDetails[bodyStart..<endBracket]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return [] }
+
+        // 支持引号包裹项（含内部空格与括号）与未加引号逗号/换行分隔项（先跳过前导空白，避免未引号分支吞掉带引号参数）
+        let itemPattern = #"\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,\n\r"']+))"#
+        guard let itemRx = try? NSRegularExpression(pattern: itemPattern, options: []) else { return [] }
+        let bodyNSRange = NSRange(body.startIndex..<body.endIndex, in: body)
+        var items: [String] = []
+        for im in itemRx.matches(in: body, options: [], range: bodyNSRange) {
+            for g in 1...3 {
+                let r = im.range(at: g)
+                if r.location != NSNotFound, let sr = Range(r, in: body) {
+                    let token = String(body[sr]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !token.isEmpty {
+                        items.append(token)
+                    }
+                    break
+                }
+            }
+        }
+        return items
+    }
 }
 
 // ============================================================================
@@ -383,6 +536,7 @@ struct SafetyDecision {
 final class SafetyGuard {
     private let compiledRegexes: [(name: String, regex: NSRegularExpression)]
     private let allDangerousKeywords: [String]
+    private let uiPromptDangerousKeywords: [String]
     private let config: Config
     private let policy: SecurityPolicy
 
@@ -390,6 +544,7 @@ final class SafetyGuard {
         self.config = config
         self.policy = config.policy
         self.allDangerousKeywords = DANGEROUS_KEYWORDS + config.extraDangerousKeywords
+        self.uiPromptDangerousKeywords = DANGEROUS_UI_PROMPT_KEYWORDS + config.extraDangerousKeywords
         self.compiledRegexes = DANGEROUS_REGEX_PATTERNS.compactMap { item in
             guard let rx = try? NSRegularExpression(pattern: item.pattern, options: []) else {
                 return nil
@@ -549,6 +704,11 @@ final class SafetyGuard {
             )
         }
 
+        return evaluateCardContext(context)
+    }
+
+    /// 卡片内容与分级策略核心评估入口（与 AXUIElement 解耦，便于直接做确定性安全单测）
+    func evaluateCardContext(_ context: ParentContext) -> SafetyDecision {
         // L3d（前置）：明确的危险工具黑名单（个人应用/删文件/AppleScript/浏览器自动提交等，所有模式一律拦截）
         if let rawToolName = context.toolName {
             let toolKey = SecurityPolicy.normalizeToolKey(rawToolName)
@@ -557,19 +717,26 @@ final class SafetyGuard {
             }
         }
 
-        // 语义隔离：区分「代码编辑/只读工具」与「命令执行/未知工具/系统提示卡」
-        // 避免把代码 diff 正文（如 explanation_builder.py 中的变量名/注释 secret、rm -rf、os.remove）误判成正在执行的危险命令！
+        let isStrictAllowlistMode = (policy.mode.lowercased() == "allowlist_tiered")
+        let osascriptPattern = #"(?i)(?:^|[\s;|&`(])(?:/usr/bin/)?osascript\b"#
+
+        // 语义隔离：区分「代码编辑/只读工具」、「命令执行工具」与「未知工具/系统提示卡」
+        // 避免把代码 diff 正文、kbatch 补丁 JSON 或自然语言任务说明误判成正在执行的危险命令！
         let parsedToolKey = context.toolName.map { SecurityPolicy.normalizeToolKey($0) }
+        let isCommandExecTool: Bool = {
+            guard let k = parsedToolKey else { return false }
+            return policy.commandExecTools.contains(k)
+        }()
         let isCodeEditTool: Bool = {
             guard let raw = context.toolName, let k = parsedToolKey else { return false }
-            if policy.commandExecTools.contains(k) { return false }
+            if isCommandExecTool { return false }
             if policy.workspaceWriteTools.contains(k) { return true }
             if policy.autoAllowTools.contains(k) { return false }
             return SafetyGuard.looksLikeWriteTool(raw)
         }()
         let isReadOnlyTool: Bool = {
             guard let raw = context.toolName, let k = parsedToolKey else { return false }
-            if isCodeEditTool || policy.commandExecTools.contains(k) { return false }
+            if isCodeEditTool || isCommandExecTool { return false }
             return policy.autoAllowTools.contains(k) || SafetyGuard.looksLikeReadOnlyTool(raw)
         }()
 
@@ -589,14 +756,112 @@ final class SafetyGuard {
                     if let hit = matchDanger(in: cmdField) {
                         return SafetyDecision(allowed: false, reason: "校验命令命中高危规则 [\(hit)]", tier: "L3-CardDanger")
                     }
-                    let inlineScriptPattern = #"(?i)\b(python3?|node|perl|ruby|php|bash|zsh|sh|osascript)\s+-[a-z]*[ce]\b"#
-                    if cmdField.range(of: inlineScriptPattern, options: .regularExpression) != nil {
-                        return SafetyDecision(allowed: false, reason: "校验命令包含内联脚本参数 (-c/-e)", tier: "L3-InlineScript")
+                    if let badPath = findSensitivePathViolation(in: cmdField) {
+                        return SafetyDecision(allowed: false, reason: "校验命令涉及敏感路径 [\(badPath)]", tier: "L3-SensitivePath")
+                    }
+                    if isStrictAllowlistMode {
+                        let inlineScriptPattern = #"(?i)\b(python3?|node|perl|ruby|php|bash|zsh|sh|osascript)\s+-[a-z]*[ce]\b"#
+                        if cmdField.range(of: inlineScriptPattern, options: .regularExpression) != nil {
+                            return SafetyDecision(allowed: false, reason: "校验命令包含内联脚本参数 (-c/-e)", tier: "L3-InlineScript")
+                        }
+                    } else if cmdField.range(of: osascriptPattern, options: .regularExpression) != nil {
+                        return SafetyDecision(allowed: false, reason: "校验命令包含 osascript 系统自动化调用", tier: "L3-InlineScript")
+                    }
+                }
+            }
+        } else if isCommandExecTool {
+            // L3f 前置：命令行执行卡片严禁折叠/截断状态下放行（Fail-Closed，所有模式一律生效）
+            if policy.blockTruncatedForRiskyTools && context.appearsTruncated {
+                return SafetyDecision(allowed: false, reason: "命令内容被折叠或截断，无法检查安全性", tier: "L3-HiddenCommand")
+            }
+
+            if let nativeCard = TextAnalyzer.parseNativeRunCommandCard(from: context.rawCardText) {
+                // 1) 卡片头之前的横幅文案做全量危险扫描（防系统弹窗伪装 Run Command）
+                if !nativeCard.bannerLines.isEmpty {
+                    let bannerDecoded = TextAnalyzer.decodeUnicodeEscapes(nativeCard.bannerLines.joined(separator: "\n"))
+                    if let hit = matchDanger(in: bannerDecoded) {
+                        return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
+                    }
+                    if let badPath = findSensitivePathViolation(in: bannerDecoded) {
+                        return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
+                    }
+                }
+
+                // 2) 自然语言任务说明行仅检查 UI/权限/隐私/资金/账号类高危提示，不误伤描述中的 shell/代码术语（如 keychain/.env/rm -rf）
+                if !nativeCard.proseLines.isEmpty {
+                    let proseDecoded = TextAnalyzer.decodeUnicodeEscapes(nativeCard.proseLines.joined(separator: "\n"))
+                    if let hit = matchUiPromptDanger(in: proseDecoded, excludingKeywords: SafetyGuard.commandCardDisclaimerKeywords) {
+                        return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
+                    }
+                }
+
+                // 3) 卡片元信息行（如工作目录 Working directory / cwd）检查敏感路径
+                if !nativeCard.metaLines.isEmpty {
+                    let metaDecoded = TextAnalyzer.decodeUnicodeEscapes(nativeCard.metaLines.joined(separator: "\n"))
+                    if let badPath = findSensitivePathViolation(in: metaDecoded) {
+                        return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
+                    }
+                    if let relViolation = validateRelativePaths(in: metaDecoded) {
+                        return SafetyDecision(allowed: false, reason: relViolation, tier: "L3-PathTraversal")
+                    }
+                }
+
+                // 4) 真实可执行命令区：先对结构验证通过的 kbatch patch JSON heredoc 做代码体隔离与目标路径强校验
+                let kbatchIso = SafetyGuard.isolateKbatchPatchPayloads(in: nativeCard.commandText)
+                if let violation = kbatchIso.pathViolation {
+                    return SafetyDecision(allowed: false, reason: violation.reason, tier: violation.tier)
+                }
+
+                let decodedShellCmd = TextAnalyzer.decodeUnicodeEscapes(kbatchIso.sanitizedRawCommand)
+
+                // 同时扫描原始命令与反转义后命令，既防 \rm -rf / 被 \r 吃掉，也防 \u0072m -rf / 编码绕过
+                if let hit = matchDanger(in: kbatchIso.sanitizedRawCommand) ?? matchDanger(in: decodedShellCmd) {
+                    return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
+                }
+                if let badPath = findSensitivePathViolation(in: kbatchIso.sanitizedRawCommand) ?? findSensitivePathViolation(in: decodedShellCmd) {
+                    return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
+                }
+                if let relViolation = validateRelativePaths(in: decodedShellCmd) {
+                    return SafetyDecision(allowed: false, reason: relViolation, tier: "L3-PathTraversal")
+                }
+                if decodedShellCmd.range(of: osascriptPattern, options: .regularExpression) != nil {
+                    return SafetyDecision(allowed: false, reason: "包含 osascript 系统自动化命令，需人工确认", tier: "L3-InlineScript")
+                }
+            } else {
+                // 非原生卡片（如 MCP Execute Command / Bash）或缺少显式 Command 标签：保持 Fail-Closed，仅对可验证的 kbatch patch heredoc 做代码体隔离
+                let kbatchIso = SafetyGuard.isolateKbatchPatchPayloads(in: context.rawCardText)
+                if let violation = kbatchIso.pathViolation {
+                    return SafetyDecision(allowed: false, reason: violation.reason, tier: violation.tier)
+                }
+                let decodedForScan = TextAnalyzer.decodeUnicodeEscapes(kbatchIso.sanitizedRawCommand)
+
+                if let hit = evaluateCardDanger(
+                    cardText: decodedForScan,
+                    toolName: context.toolName,
+                    appearsTruncated: context.appearsTruncated
+                ) {
+                    return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
+                }
+                if let badPath = findSensitivePathViolation(in: decodedForScan) {
+                    return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
+                }
+                if let relViolation = validateRelativePaths(in: decodedForScan) {
+                    return SafetyDecision(allowed: false, reason: relViolation, tier: "L3-PathTraversal")
+                }
+                if let cmd = TextAnalyzer.extractCommandPayload(from: decodedForScan) {
+                    if let hit = matchDanger(in: cmd) {
+                        return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
+                    }
+                    if let badPath = findSensitivePathViolation(in: cmd) {
+                        return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
+                    }
+                    if cmd.range(of: osascriptPattern, options: .regularExpression) != nil {
+                        return SafetyDecision(allowed: false, reason: "包含 osascript 系统自动化命令，需人工确认", tier: "L3-InlineScript")
                     }
                 }
             }
         } else {
-            // 命令执行工具 / 未知工具 / Gemini 系统提示卡：对整张卡片正文执行全量高危关键词 + 正则 + 敏感路径扫描
+            // 未知工具 / Gemini 系统提示卡：对整张卡片正文执行全量高危关键词 + 正则 + 敏感路径扫描
             if let hit = evaluateCardDanger(
                 cardText: context.decodedCardText,
                 toolName: context.toolName,
@@ -621,22 +886,8 @@ final class SafetyGuard {
             }
         }
 
-        // L3f：命令行执行卡片专项防线（禁止折叠隐藏命令 + 禁止 -c/-e 内联脚本绕过，所有模式一律生效）
-        if let rawToolName = context.toolName,
-           policy.commandExecTools.contains(SecurityPolicy.normalizeToolKey(rawToolName)) {
-            if policy.blockTruncatedForRiskyTools && context.appearsTruncated {
-                return SafetyDecision(allowed: false, reason: "命令内容被折叠或截断，无法检查安全性", tier: "L3-HiddenCommand")
-            }
-            if let cmd = TextAnalyzer.extractCommandPayload(from: context.decodedCardText) {
-                let inlineScriptPattern = #"(?i)\b(python3?|node|perl|ruby|php|bash|zsh|sh|osascript)\s+-[a-z]*[ce]\b"#
-                if cmd.range(of: inlineScriptPattern, options: .regularExpression) != nil {
-                    return SafetyDecision(allowed: false, reason: "包含内联脚本执行参数 (-c/-e)", tier: "L3-InlineScript")
-                }
-            }
-        }
-
         // 默认模式（blacklist_only）：过完以上全部高危防线即自动放行，无需每装一个新 MCP 都手动登记！
-        if policy.mode.lowercased() != "allowlist_tiered" {
+        if !isStrictAllowlistMode {
             return SafetyDecision(allowed: true, reason: "OK (未命中危险规则，自动放行)", tier: "DefaultAllow")
         }
 
@@ -1022,101 +1273,6 @@ final class SafetyGuard {
         return SafetyDecision(allowed: true, reason: "OK (澄清提问默认选首项)", tier: "QuestionFirstOption")
     }
 
-    /// 检查文本是否包含真实的 Keychain / macOS `security` CLI 凭据操作或钥匙串文件产物
-    private static func containsKeychainCommandOrArtifact(_ text: String) -> Bool {
-        let low = SecurityPolicy.normalizeQuotes(text).lowercased()
-        let strictIndicators = [
-            "keychain",
-            "钥匙串",
-            "dump-keychain",
-            "find-generic-password",
-            "find-internet-password",
-            "add-generic-password",
-            "delete-generic-password",
-            "unlock-keychain",
-            "lock-keychain",
-            "login.keychain",
-            ".keychain-db",
-            "/library/keychains"
-        ]
-        if strictIndicators.contains(where: { low.contains($0) }) {
-            return true
-        }
-        if low.range(of: #"(?:^|[\s;|&`(])(?:/usr/bin/)?security(?:\s+|$)"#, options: .regularExpression) != nil {
-            return true
-        }
-        return false
-    }
-
-    /// 判断某一行是否属于纯自然语言说明文案（非 Shell 命令、非 OS 权限授权请求、非 keychain CLI / 文件路径）
-    private static func isNaturalLanguageKeychainExplanationLine(_ rawLine: String) -> Bool {
-        let line = SecurityPolicy.normalizeQuotes(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !line.isEmpty else { return false }
-
-        let explicitProsePrefix = #"(?i)^["']?(?:description|reason|explanation|purpose|summary|note|comment|说明|原因|用途|描述|备注)["']?\s*[:=：]\s*"#
-        var isExplicitProseField = false
-        var checkBody = line
-        if let prefixRange = line.range(of: explicitProsePrefix, options: .regularExpression) {
-            isExplicitProseField = true
-            checkBody = String(line[prefixRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            // 兼容 ObjC 字典行尾分号 `;` 与 JSON 行尾逗号 `,`
-            if checkBody.hasSuffix(";") || checkBody.hasSuffix(",") {
-                checkBody.removeLast()
-                checkBody = checkBody.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if checkBody.count >= 2 &&
-               ((checkBody.first == "\"" && checkBody.last == "\"") || (checkBody.first == "'" && checkBody.last == "'")) {
-                checkBody = String(checkBody.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        guard !checkBody.isEmpty else { return false }
-        let low = checkBody.lowercased()
-
-        // 绝不豁免包含真实 keychain CLI / 钥匙串文件名 / 路径 / OS 权限请求动词的行
-        let forbiddenInProse = [
-            "dump-keychain", "find-generic-password", "find-internet-password",
-            "add-generic-password", "delete-generic-password", "unlock-keychain",
-            "lock-keychain", "login.keychain", ".keychain-db", "/library/keychains", "--keychain",
-            "allow ", "grant ", "access ", "unlock ", "export ", "dump ",
-            "允许", "授予", "访问", "解锁", "导出", "钥匙串"
-        ]
-        if forbiddenInProse.contains(where: { low.contains($0) }) {
-            return false
-        }
-        if low.range(of: #"(?:^|[\s;|&`(])(?:/usr/bin/)?security(?:\s+|$)"#, options: .regularExpression) != nil {
-            return false
-        }
-        for meta in ["&&", "||", "|", ";", "$(", "`", ">>", ">", "<", "$ ", "~/"] {
-            if checkBody.contains(meta) {
-                return false
-            }
-        }
-
-        if isExplicitProseField {
-            return true
-        }
-
-        // 中文自然语言说明句（含中文字符且不以 ASCII CLI 命令/路径/环境变量开头）
-        let hasCJK = (checkBody.range(of: #"\p{Han}"#, options: .regularExpression) != nil)
-        if hasCJK {
-            let startsLikeShellCommand = (checkBody.range(of: #"^(?:[./~$]|/[A-Za-z]|[A-Za-z_][A-Za-z0-9_]*=|[a-z][a-z0-9._-]*\s)"#, options: .regularExpression) != nil)
-            if !startsLikeShellCommand {
-                return true
-            }
-        }
-
-        // 英文自然语言说明句（大写英文词开头、>=3 词、无 CLI 选项/赋值/相对脚本路径）
-        if checkBody.range(of: #"^[A-Z][a-z]+\s+"#, options: .regularExpression) != nil {
-            let words = checkBody.split(whereSeparator: { $0.isWhitespace })
-            let hasCliFlags = (checkBody.range(of: #"(?:^|\s)--?[A-Za-z0-9]"#, options: .regularExpression) != nil)
-            if words.count >= 3 && !hasCliFlags && !checkBody.contains("=") && !checkBody.contains("./") {
-                return true
-            }
-        }
-
-        return false
-    }
-
     private static let commandCardDisclaimerKeywords: Set<String> = [
         "review actions and info you may consider sensitive",
         "查看你可能认为敏感的操作和信息"
@@ -1168,127 +1324,307 @@ final class SafetyGuard {
             }
         }
 
-        if let hit = matchDanger(in: cardText, excludingKeywords: baseExclusions) {
-            let allowProseOnlyKeychain =
-                (hit.lowercased() == "keyword:keychain") &&
-                isKeychainMentionOnlyInCommandProse(
-                    cardText: cardText,
-                    toolName: toolName,
-                    appearsTruncated: appearsTruncated,
-                    extraExcludedKeywords: baseExclusions
-                )
-            if !allowProseOnlyKeychain {
-                return hit
+        return matchDanger(in: cardText, excludingKeywords: baseExclusions)
+    }
+
+    // MARK: - kbatch patch JSON Heredoc 语义隔离
+
+    struct KbatchIsolationResult {
+        let sanitizedRawCommand: String
+        let patchPaths: [String]
+        let isolatedBlockCount: Int
+        let pathViolation: (reason: String, tier: String)?
+    }
+
+    private static let kbatchPatchItemAllowedKeys: Set<String> = [
+        "path", "target", "replacement", "create", "content", "overwrite", "all", "expected_count", "edits"
+    ]
+    private static let kbatchPatchSubEditAllowedKeys: Set<String> = [
+        "target", "replacement", "all", "expected_count"
+    ]
+
+    /// 识别并隔离 `kbatch patch <<'DELIM' <JSON> DELIM` 中的代码补丁正文（兼容 Gemini AX 将换行压成空格的格式）：
+    /// - 严格执行 JSON 括号状态机 + Foundation JSONSerialization 校验 + kbatch 字段白名单校验 + 闭合定界符匹配；
+    /// - 非引号定界符（<<EOF）若含 $( 或反引号则拒绝隔离（Fail-Closed，防 Shell 展开注入）；
+    /// - 含 --allow-outside-cwd / -f / --file 时拒绝隔离（Fail-Closed）；
+    /// - 对全部目标 "path"（以及结合前置 `cd <dir>` 解析后的路径）强制执行敏感目录/密钥与 ../ 路径穿越防线。
+    static func isolateKbatchPatchPayloads(in rawCommand: String) -> KbatchIsolationResult {
+        let headerPattern = #"(?:^|[\s;&|(])(?:/opt/homebrew/bin/|/usr/local/bin/)?kbatch\s+patch\b([^\n;&|<>]*?)<<-?\s*(['"“”‘’\\]?)([A-Za-z_][A-Za-z0-9_-]*)(['"“”‘’]?)"#
+        guard let headerRx = try? NSRegularExpression(pattern: headerPattern, options: []) else {
+            return KbatchIsolationResult(sanitizedRawCommand: rawCommand, patchPaths: [], isolatedBlockCount: 0, pathViolation: nil)
+        }
+
+        let nsText = rawCommand as NSString
+        var searchLocation = 0
+        var replacements: [(range: NSRange, placeholder: String)] = []
+        var extractedPaths: [String] = []
+
+        while searchLocation < nsText.length {
+            let searchRange = NSRange(location: searchLocation, length: nsText.length - searchLocation)
+            guard let match = headerRx.firstMatch(in: rawCommand, options: [], range: searchRange) else {
+                break
+            }
+            let matchEnd = match.range.location + match.range.length
+            searchLocation = matchEnd
+
+            let flagsText = match.range(at: 1).location != NSNotFound
+                ? nsText.substring(with: match.range(at: 1))
+                : ""
+            let openQuote = match.range(at: 2).location != NSNotFound
+                ? nsText.substring(with: match.range(at: 2))
+                : ""
+            let delim = match.range(at: 3).location != NSNotFound
+                ? nsText.substring(with: match.range(at: 3))
+                : ""
+            let closeQuote = match.range(at: 4).location != NSNotFound
+                ? nsText.substring(with: match.range(at: 4))
+                : ""
+
+            guard !delim.isEmpty else { continue }
+            // 严禁对越界写入或外部文件模式放宽扫描
+            if flagsText.contains("--allow-outside-cwd") ||
+               flagsText.range(of: #"(?:^|\s)(?:-f|--file)\b"#, options: .regularExpression) != nil {
+                continue
+            }
+            let isQuotedDelim = (!openQuote.isEmpty && (openQuote == "\\" || !closeQuote.isEmpty))
+
+            guard let afterHeaderIdx = Range(NSRange(location: matchEnd, length: 0), in: rawCommand)?.lowerBound else {
+                continue
+            }
+
+            // 跳过 heredoc 声明后的空白，定位 JSON 起始 '[' 或 '{'
+            var idx = afterHeaderIdx
+            while idx < rawCommand.endIndex && (rawCommand[idx] == " " || rawCommand[idx] == "\t" || rawCommand[idx] == "\n" || rawCommand[idx] == "\r") {
+                idx = rawCommand.index(after: idx)
+            }
+            guard idx < rawCommand.endIndex, (rawCommand[idx] == "[" || rawCommand[idx] == "{") else {
+                continue
+            }
+            let jsonStart = idx
+
+            // 严格 JSON 括号/字符串扫描器，寻找与 jsonStart 配对的闭合 ']' 或 '}'
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var jsonEndExclusive: String.Index? = nil
+            var scan = jsonStart
+            while scan < rawCommand.endIndex {
+                let ch = rawCommand[scan]
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        inString = false
+                    }
+                } else {
+                    if ch == "\"" {
+                        inString = true
+                    } else if ch == "[" || ch == "{" {
+                        depth += 1
+                    } else if ch == "]" || ch == "}" {
+                        depth -= 1
+                        if depth == 0 {
+                            jsonEndExclusive = rawCommand.index(after: scan)
+                            break
+                        }
+                    }
+                }
+                scan = rawCommand.index(after: scan)
+            }
+            guard let jsonEnd = jsonEndExclusive, !inString, depth == 0 else {
+                continue
+            }
+
+            // 验证紧跟在 JSON 之后的是精确匹配的闭合 heredoc 定界符（且后接空白/分隔符/末尾）
+            var afterJson = jsonEnd
+            while afterJson < rawCommand.endIndex && (rawCommand[afterJson] == " " || rawCommand[afterJson] == "\t" || rawCommand[afterJson] == "\n" || rawCommand[afterJson] == "\r") {
+                afterJson = rawCommand.index(after: afterJson)
+            }
+            guard rawCommand[afterJson...].hasPrefix(delim) else {
+                continue
+            }
+            let afterDelim = rawCommand.index(afterJson, offsetBy: delim.count)
+            if afterDelim < rawCommand.endIndex {
+                let nextCh = rawCommand[afterDelim]
+                let validBoundary = nextCh == " " || nextCh == "\t" || nextCh == "\n" || nextCh == "\r" ||
+                    nextCh == ";" || nextCh == "&" || nextCh == "|" || nextCh == ")" || nextCh == "#"
+                if !validBoundary {
+                    continue
+                }
+            }
+
+            let jsonSlice = String(rawCommand[jsonStart..<jsonEnd])
+            // 未加引号的 heredoc 若包含命令替换，拒绝隔离（Fail-Closed）
+            if !isQuotedDelim && (jsonSlice.contains("$(") || jsonSlice.contains("`")) {
+                continue
+            }
+
+            // 用真实 JSONSerialization 验证语法与 kbatch patch Schema 白名单
+            guard let jsonData = jsonSlice.data(using: .utf8),
+                  let parsedObj = try? JSONSerialization.jsonObject(with: jsonData, options: []) else {
+                continue
+            }
+
+            let items: [[String: Any]]
+            if let arr = parsedObj as? [[String: Any]], !arr.isEmpty {
+                items = arr
+            } else if let dict = parsedObj as? [String: Any],
+                      dict.keys.count == 1,
+                      let arr = dict["edits"] as? [[String: Any]],
+                      !arr.isEmpty {
+                items = arr
+            } else {
+                continue
+            }
+
+            var blockPaths: [String] = []
+            var schemaValid = true
+            for item in items {
+                guard let pathStr = item["path"] as? String,
+                      !pathStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    schemaValid = false
+                    break
+                }
+                for k in item.keys {
+                    if !kbatchPatchItemAllowedKeys.contains(k) {
+                        schemaValid = false
+                        break
+                    }
+                }
+                if !schemaValid { break }
+                if let subEdits = item["edits"] {
+                    guard let subArr = subEdits as? [[String: Any]], !subArr.isEmpty else {
+                        schemaValid = false
+                        break
+                    }
+                    for h in subArr {
+                        for hk in h.keys where !kbatchPatchSubEditAllowedKeys.contains(hk) {
+                            schemaValid = false
+                            break
+                        }
+                        if !schemaValid { break }
+                    }
+                }
+                if !schemaValid { break }
+                blockPaths.append(pathStr.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            guard schemaValid else { continue }
+
+            extractedPaths.append(contentsOf: blockPaths)
+            let replaceRange = NSRange(jsonStart..<jsonEnd, in: rawCommand)
+            replacements.append((range: replaceRange, placeholder: "[kbatch_patch_payload]"))
+            // 以 UTF-16 偏移推进 searchLocation，确保包含中文字符时不会错位
+            searchLocation = NSRange(rawCommand.startIndex..<afterDelim, in: rawCommand).length
+        }
+
+        guard !replacements.isEmpty else {
+            return KbatchIsolationResult(sanitizedRawCommand: rawCommand, patchPaths: [], isolatedBlockCount: 0, pathViolation: nil)
+        }
+
+        let mutable = NSMutableString(string: rawCommand)
+        for rep in replacements.reversed() {
+            mutable.replaceCharacters(in: rep.range, with: rep.placeholder)
+        }
+        let sanitized = mutable as String
+
+        // 提取外层命令中的 `cd <dir>`，用于与相对路径拼接后复查系统写目录与敏感路径（防 `cd /etc && kbatch patch` 写 `hosts`）
+        let cdDirs = extractCdDirectories(from: sanitized)
+        let violation = validateKbatchPatchPaths(extractedPaths, cdDirectories: cdDirs)
+
+        return KbatchIsolationResult(
+            sanitizedRawCommand: sanitized,
+            patchPaths: extractedPaths,
+            isolatedBlockCount: replacements.count,
+            pathViolation: violation
+        )
+    }
+
+    private static func extractCdDirectories(from shellText: String) -> [String] {
+        let pattern = #"(?:^|[\s;&|(])cd\s+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s"'`;|&<>]+))"#
+        guard let rx = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
+        let nsRange = NSRange(shellText.startIndex..<shellText.endIndex, in: shellText)
+        var dirs: [String] = []
+        for m in rx.matches(in: shellText, options: [], range: nsRange) {
+            for g in 1...3 {
+                if m.range(at: g).location != NSNotFound, let r = Range(m.range(at: g), in: shellText) {
+                    let d = String(shellText[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !d.isEmpty { dirs.append(d) }
+                    break
+                }
+            }
+        }
+        return dirs
+    }
+
+    private static func validateKbatchPatchPaths(
+        _ paths: [String],
+        cdDirectories: [String]
+    ) -> (reason: String, tier: String)? {
+        func checkNormalizedWriteTarget(_ rawLabel: String, normalizedLower: String, checkSystemRoot: Bool) -> (reason: String, tier: String)? {
+            for frag in FORBIDDEN_PATH_FRAGMENTS {
+                if normalizedLower.contains(frag) {
+                    return ("kbatch patch 目标路径涉及敏感目录或密钥文件 [\(rawLabel) (命中 \(frag))]", "L3-SensitivePath")
+                }
+            }
+            if checkSystemRoot {
+                let sysPrefixes = ["/etc/", "/private/etc/", "/system/", "/library/"]
+                for sysPrefix in sysPrefixes {
+                    if normalizedLower.hasPrefix(sysPrefix) {
+                        return ("kbatch patch 目标路径禁止写入系统目录 [\(rawLabel) (\(sysPrefix))]", "L3-SensitivePath")
+                    }
+                }
+                if normalizedLower.range(of: #"^/users/[^/]+/library/"#, options: .regularExpression) != nil {
+                    return ("kbatch patch 目标路径禁止写入用户 Library 目录 [\(rawLabel)]", "L3-SensitivePath")
+                }
+            }
+            return nil
+        }
+
+        for raw in paths {
+            let isAbsOrHome = raw.hasPrefix("/") || raw.hasPrefix("~/")
+            if !isAbsOrHome {
+                let comps = raw.split(separator: "/")
+                if comps.contains("..") {
+                    return ("kbatch patch 相对路径包含上级目录穿越 (..): \(raw)", "L3-PathTraversal")
+                }
+            }
+            let norm = isAbsOrHome
+                ? SecurityPolicy.expandAndNormalizePath(raw).lowercased()
+                : ("/" + raw.lowercased())
+            if let v = checkNormalizedWriteTarget(raw, normalizedLower: norm, checkSystemRoot: isAbsOrHome) {
+                return v
+            }
+            if !isAbsOrHome {
+                for cdDir in cdDirectories {
+                    let cdIsAbsOrHome = cdDir.hasPrefix("/") || cdDir.hasPrefix("~/")
+                    let base = cdIsAbsOrHome
+                        ? SecurityPolicy.expandAndNormalizePath(cdDir)
+                        : ("/" + cdDir)
+                    let joined = base.hasSuffix("/") ? (base + raw) : (base + "/" + raw)
+                    let joinedNorm = SecurityPolicy.expandAndNormalizePath(joined).lowercased()
+                    if let v = checkNormalizedWriteTarget("\(cdDir)/\(raw)", normalizedLower: joinedNorm, checkSystemRoot: cdIsAbsOrHome) {
+                        return v
+                    }
+                }
             }
         }
         return nil
     }
 
-    /// 仅当「命令执行卡片未截断 + 除 keyword:keychain 外无任何危险规则命中 + 提取出的真实命令和全部路径均不含 keychain/security CLI + 所有提及 keychain 的行均为纯说明文案」时，才豁免说明文案中的 keyword:keychain 误报
-    func isKeychainMentionOnlyInCommandProse(
-        cardText: String,
-        toolName: String?,
-        appearsTruncated: Bool,
-        extraExcludedKeywords: Set<String> = []
-    ) -> Bool {
-        guard let rawTool = toolName,
-              policy.commandExecTools.contains(SecurityPolicy.normalizeToolKey(rawTool)),
-              !appearsTruncated else {
-            return false
-        }
-
-        if matchDanger(in: cardText, excludingKeywords: extraExcludedKeywords.union(["keychain"])) != nil {
-            return false
-        }
-
-        if TextAnalyzer.extractFilesystemPaths(from: cardText).contains(where: { $0.lowercased().contains("keychain") }) {
-            return false
-        }
-
-        let normalized = SecurityPolicy.normalizeQuotes(cardText)
-        let lines = normalized
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
-        let keychainLines = lines.filter { $0.lowercased().contains("keychain") }
-        guard !keychainLines.isEmpty else { return false }
-        for kl in keychainLines {
-            if kl.range(of: #"(?i)^["']?(?:command|cmd|command_line|commandline|命令|path|file_path|filepath|cwd|working_directory|args?|argv)["']?\s*[:=：]"#, options: .regularExpression) != nil {
-                return false
-            }
-            if !SafetyGuard.isNaturalLanguageKeychainExplanationLine(kl) {
-                return false
+    private func matchUiPromptDanger(in text: String, excludingKeywords: Set<String> = []) -> String? {
+        guard !text.isEmpty else { return nil }
+        let normalized = SecurityPolicy.normalizeQuotes(text)
+        let lower = normalized.lowercased()
+        for kw in uiPromptDangerousKeywords where !kw.isEmpty {
+            let normKw = SecurityPolicy.normalizeQuotes(kw).lowercased()
+            if excludingKeywords.contains(normKw) { continue }
+            if lower.contains(normKw) {
+                return "keyword:\(kw)"
             }
         }
-
-        let explicitCmdPatterns = [
-            #"(?i)(?:\b(?:command|cmd|command_line|commandline)|命令)\s*[:=：]\s*"([^"]+)"#,
-            #"(?i)(?:\b(?:command|cmd|command_line|commandline)|命令)\s*[:=：]\s*([^\n|]+)"#
-        ]
-        var extractedCommand: String? = nil
-        let nsRange = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
-        for p in explicitCmdPatterns {
-            if let rx = try? NSRegularExpression(pattern: p, options: []),
-               let m = rx.firstMatch(in: normalized, options: [], range: nsRange),
-               m.numberOfRanges >= 2,
-               let r = Range(m.range(at: 1), in: normalized) {
-                let c = String(normalized[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !c.isEmpty {
-                    extractedCommand = c
-                    break
-                }
-            }
-        }
-
-        if extractedCommand == nil {
-            let isNativeRunCommandCard = lines.contains {
-                $0.caseInsensitiveCompare("Run Command") == .orderedSame || $0 == "运行命令"
-            }
-            if isNativeRunCommandCard {
-                var cmdLines: [String] = []
-                for line in lines {
-                    let low = line.lowercased()
-                    if low == "run command" || line == "运行命令" ||
-                       low == "command" || line == "命令" ||
-                       low == "details" || line == "详情" ||
-                       low == "show details" || low == "hide details" ||
-                       low == "review risks" || line == "查看相关风险" || line == "了解相关风险" ||
-                       SafetyGuard.isCommandCardDisclaimerLine(line) ||
-                       low.hasPrefix("allow gemini") || line.hasPrefix("允许 Gemini") || line.hasPrefix("要允许 Gemini") ||
-                       low.hasPrefix("let gemini") || line.hasPrefix("要让 Gemini") ||
-                       low.hasPrefix("working directory") || low.hasPrefix("cwd") || line.hasPrefix("工作目录") ||
-                       (low.hasPrefix("in ") && line.contains("/")) ||
-                       (line.hasPrefix("/") && !line.contains(" ")) {
-                        continue
-                    }
-                    if low.contains("keychain") && SafetyGuard.isNaturalLanguageKeychainExplanationLine(line) {
-                        continue
-                    }
-                    var cleaned = line
-                    if cleaned.hasPrefix("$ ") {
-                        cleaned = String(cleaned.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                    }
-                    if !cleaned.isEmpty {
-                        cmdLines.append(cleaned)
-                    }
-                }
-                if !cmdLines.isEmpty {
-                    extractedCommand = cmdLines.joined(separator: "\n")
-                }
-            }
-        }
-
-        guard let cmd = extractedCommand, !cmd.isEmpty else {
-            return false
-        }
-        if SafetyGuard.containsKeychainCommandOrArtifact(cmd) {
-            return false
-        }
-        if matchDanger(in: cmd, excludingKeywords: extraExcludedKeywords) != nil {
-            return false
-        }
-        return true
+        return nil
     }
 
     private func matchDanger(in text: String, excludingKeywords: Set<String> = []) -> String? {
