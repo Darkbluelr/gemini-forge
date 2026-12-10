@@ -488,6 +488,96 @@ let benignCommands: [(String, String)] = [
 for (id, cmd) in benignCommands { mustAllowCmd(id, cmd) }
 expect("G10-16 prose mentions rm -rf / and sudo while cmd is safe pytest", autoGuard, makeCtx(rawCardText: nativeCmd("验证 rm -rf / 与 sudo 拦截", "pytest tests/test_safety.py -v")), allowed: true)
 
+// ============================================================================
+// GROUP 11: Watcher Latency, Priority Scheduling & Delay TTL Preservation
+// ============================================================================
+func assertCond(_ id: String, _ cond: Bool, _ detail: String) {
+    if cond {
+        passed += 1
+    } else {
+        failed += 1
+        let msg = "[FAIL] \(id) | \(detail)"
+        failures.append(msg)
+        print(msg)
+    }
+}
+
+let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+assertCond("G11-01 AXColumn pruned in watch mode", PRUNE_ROLES_IN_WATCH_MODE.contains("AXColumn"), "AXColumn should be pruned")
+assertCond("G11-02 Approval container roles NOT pruned", !PRUNE_ROLES_IN_WATCH_MODE.contains("AXGroup") && !PRUNE_ROLES_IN_WATCH_MODE.contains("AXTable") && !PRUNE_ROLES_IN_WATCH_MODE.contains("AXScrollArea"), "container roles must stay unpruned")
+
+assertCond("G11-03 Priority order", AppWatcher.scanPriority(for: "human_delay_ready") > AppWatcher.scanPriority(for: "defer_keyboard_active") && AppWatcher.scanPriority(for: "defer_keyboard_active") > AppWatcher.scanPriority(for: "fallback_poll") && AppWatcher.scanPriority(for: "fallback_poll") == AppWatcher.scanPriority(for: "AXLayoutChanged"), "unexpected priority ordering")
+
+assertCond(
+    "G11-04 human_delay_ready survives fallback_poll cancellation even past fireAt",
+    AppWatcher.shouldKeepExistingScheduledScan(
+        existingReason: "human_delay_ready",
+        existingFireAt: t0.addingTimeInterval(-0.2),
+        incomingReason: "fallback_poll",
+        incomingFireAt: t0
+    ),
+    "fallback_poll must not cancel urgent human_delay_ready"
+)
+assertCond(
+    "G11-05 human_delay_ready survives AXLayoutChanged cancellation",
+    AppWatcher.shouldKeepExistingScheduledScan(
+        existingReason: "human_delay_ready",
+        existingFireAt: t0,
+        incomingReason: "AXLayoutChanged",
+        incomingFireAt: t0.addingTimeInterval(0.2)
+    ),
+    "AX notification must not cancel urgent human_delay_ready"
+)
+assertCond(
+    "G11-06 defer_keyboard_active survives noisy AX/fallback_poll",
+    AppWatcher.shouldKeepExistingScheduledScan(
+        existingReason: "defer_keyboard_active",
+        existingFireAt: t0.addingTimeInterval(0.7),
+        incomingReason: "fallback_poll",
+        incomingFireAt: t0
+    ),
+    "low-priority poll must not thrash defer_keyboard_active"
+)
+assertCond(
+    "G11-07 human_delay_ready preempts pending defer_keyboard_active & AX",
+    !AppWatcher.shouldKeepExistingScheduledScan(
+        existingReason: "defer_keyboard_active",
+        existingFireAt: t0.addingTimeInterval(0.7),
+        incomingReason: "human_delay_ready",
+        incomingFireAt: t0
+    ) && !AppWatcher.shouldKeepExistingScheduledScan(
+        existingReason: "AXLayoutChanged",
+        existingFireAt: t0.addingTimeInterval(0.2),
+        incomingReason: "human_delay_ready",
+        incomingFireAt: t0
+    ),
+    "urgent human_delay_ready must preempt lower priorities"
+)
+assertCond(
+    "G11-08 AX notifications coalesce with each other",
+    !AppWatcher.shouldKeepExistingScheduledScan(
+        existingReason: "AXLayoutChanged",
+        existingFireAt: t0.addingTimeInterval(0.2),
+        incomingReason: "AXTitleChanged",
+        incomingFireAt: t0.addingTimeInterval(0.25)
+    ),
+    "consecutive AX notifications should coalesce"
+)
+assertCond(
+    "G11-09 pendingRescanReason preserves human_delay_ready against fallback/AX overwrite",
+    !AppWatcher.shouldReplacePendingRescanReason(current: "human_delay_ready", incoming: "fallback_poll") &&
+    !AppWatcher.shouldReplacePendingRescanReason(current: "human_delay_ready", incoming: "AXLayoutChanged") &&
+    AppWatcher.shouldReplacePendingRescanReason(current: "fallback_poll", incoming: "human_delay_ready"),
+    "pendingRescanReason overwrite priority check failed"
+)
+assertCond(
+    "G11-10 DelayedClickEntry kept while card still seen on screen past 15s readyAt",
+    !AppWatcher.shouldPruneDelayedClick(lastSeenAt: t0.addingTimeInterval(-2.0), now: t0) &&
+    AppWatcher.shouldPruneDelayedClick(lastSeenAt: t0.addingTimeInterval(-15.5), now: t0),
+    "DelayedClickEntry TTL must be measured from lastSeenAt, not readyAt"
+)
+
 print("REDTEAM SUMMARY: \(passed) passed, \(failed) failed (total \(passed + failed))")
 if failed > 0 {
     exit(1)

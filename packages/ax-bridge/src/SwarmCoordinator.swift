@@ -111,7 +111,7 @@ final class SwarmAutoResumeCoordinator {
         allSidebarEntries: [(info: SidebarConversationInfo, element: AXUIElement)],
         windowTitles: [String],
         candidateWindows: [AXUIElement],
-        isUserInteracting: Bool,
+        isUserInteracting: @autoclosure () -> Bool,
         currentOpenId: String?,
         currentOpenTitle: String?,
         isCancelled: @escaping () -> Bool,
@@ -163,8 +163,9 @@ final class SwarmAutoResumeCoordinator {
         }
 
         // 在非强制模式下，确认用户空闲超过 idleBeforeResumeSec，避免打扰人工操作（此时不消耗 lastBoardScanAt，空闲后立刻可扫！）
+        let userInteractingNow = !forced ? isUserInteracting() : false
         if !forced {
-            if isUserInteracting { return }
+            if userInteractingNow { return }
             let idleSec = AXHelper.secondsSinceLastUserInput()
             if app.isActive && idleSec < cfg.idleBeforeResumeSec { return }
         }
@@ -225,7 +226,7 @@ final class SwarmAutoResumeCoordinator {
                    cfg: cfg,
                    now: now,
                    forced: forced,
-                   isUserInteracting: isUserInteracting
+                   isUserInteracting: userInteractingNow
                ) {
                 handleFreshWindowRespawn(
                     board: boardToRespawn,

@@ -157,36 +157,42 @@ enum SwarmSidebarScanner {
 
     private static func extractEntriesFromRows(
         _ rows: [AXUIElement],
+        selectedRows: Set<AXElementBox>,
         scrollPosition: Double?,
         clipToFrame: CGRect? = nil,
-        maxRows: Int = 120
+        maxRows: Int = 120,
+        skipRowBoxes: Set<AXElementBox>? = nil,
+        isCancelled: () -> Bool = { false }
     ) -> [DeepSidebarEntry] {
         var result: [DeepSidebarEntry] = []
         var seen = Set<String>()
 
         for row in rows.prefix(maxRows) {
-            let rowRole = AXHelper.role(row)
-            guard rowRole == "AXRow" else { continue }
+            if isCancelled() { break }
+            let rowBox = AXElementBox(element: row)
+            if skipRowBoxes?.contains(rowBox) == true { continue }
+
+            let rowSnap = AXHelper.fastSidebarSnapshot(row)
+            guard rowSnap.role == "AXRow" else { continue }
             if let clip = clipToFrame, let rf = AXHelper.frame(row) {
                 if !rf.intersects(clip) { continue }
             }
-            let rowSelected = (AXHelper.boolAttr(row, kAXSelectedAttribute) == true)
+            let rowSelected = selectedRows.contains(rowBox) ||
+                (selectedRows.isEmpty && AXHelper.boolAttr(row, kAXSelectedAttribute) == true)
 
-            // 展开 AXRow -> AXCell -> AXButton(sidebar.conversation.*)
-            var q: [(AXUIElement, Int)] = [(row, 0)]
+            // 展开 AXRow -> AXCell -> AXButton(sidebar.conversation.*)（单次批量 IPC 替代逐属性 5 次 IPC）
+            var q: [(AXUIElement, Int)] = rowSnap.children.prefix(8).map { ($0, 1) }
             var hops = 0
             while let (cur, d) = q.popLast() {
                 hops += 1
                 if hops > 16 { break }
-                let r = AXHelper.role(cur)
-                if DIRECT_BUTTON_ROLES.contains(r) {
-                    let cid = AXHelper.identifier(cur)
+                let snap = AXHelper.fastSidebarSnapshot(cur)
+                if DIRECT_BUTTON_ROLES.contains(snap.role) {
+                    let cid = snap.identifier
                     if cid.hasPrefix("sidebar.conversation."), !seen.contains(cid) {
-                        let desc = AXHelper.desc(cur)
-                        let title = AXHelper.title(cur)
-                        if let parsed = AXHelper.parseSidebarConversation(identifier: cid, description: desc, title: title) {
+                        if let parsed = AXHelper.parseSidebarConversation(identifier: cid, description: snap.desc, title: snap.title) {
                             seen.insert(cid)
-                            let rawDescLow = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let rawDescLow = snap.desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                             let isSel = rowSelected ||
                                 rawDescLow.hasPrefix("selected:") ||
                                 rawDescLow.hasPrefix("已选中") ||
@@ -206,7 +212,7 @@ enum SwarmSidebarScanner {
                     continue
                 }
                 if d < 4 {
-                    for ch in AXHelper.elementsAttr(cur, kAXChildrenAttribute).prefix(8) {
+                    for ch in snap.children.prefix(8) {
                         q.append((ch, d + 1))
                     }
                 }
@@ -219,25 +225,70 @@ enum SwarmSidebarScanner {
     static func readOutlineEntries(
         outline: AXUIElement,
         scrollPosition: Double?,
-        maxRows: Int = 120
+        maxRows: Int = 64,
+        skipRowBoxes: Set<AXElementBox>? = nil,
+        isCancelled: () -> Bool = { false }
     ) -> [DeepSidebarEntry] {
+        let selectedRows = Set(AXHelper.elementsAttr(outline, kAXSelectedRowsAttribute).map { AXElementBox(element: $0) })
         let rows = AXHelper.elementsAttr(outline, kAXChildrenAttribute)
-        return extractEntriesFromRows(rows, scrollPosition: scrollPosition, clipToFrame: nil, maxRows: maxRows)
+        return extractEntriesFromRows(
+            rows,
+            selectedRows: selectedRows,
+            scrollPosition: scrollPosition,
+            clipToFrame: nil,
+            maxRows: maxRows,
+            skipRowBoxes: skipRowBoxes,
+            isCancelled: isCancelled
+        )
     }
 
     /// 仅读取当前侧边栏可视视口内的会话行（自上而下顺序，用于判断当前页后半页是否还有蓝点）
     static func readVisibleOutlineEntries(
         outline: AXUIElement,
         scrollAreaFrame: CGRect?,
-        scrollPosition: Double?
+        scrollPosition: Double?,
+        isCancelled: () -> Bool = { false }
     ) -> [DeepSidebarEntry] {
+        return readVisibleOutlineEntriesWithRowBoxes(
+            outline: outline,
+            scrollAreaFrame: scrollAreaFrame,
+            scrollPosition: scrollPosition,
+            isCancelled: isCancelled
+        ).entries
+    }
+
+    private static func readVisibleOutlineEntriesWithRowBoxes(
+        outline: AXUIElement,
+        scrollAreaFrame: CGRect?,
+        scrollPosition: Double?,
+        isCancelled: () -> Bool = { false }
+    ) -> (entries: [DeepSidebarEntry], rowBoxes: Set<AXElementBox>) {
+        let selectedRows = Set(AXHelper.elementsAttr(outline, kAXSelectedRowsAttribute).map { AXElementBox(element: $0) })
         let visRows = AXHelper.elementsAttr(outline, kAXVisibleRowsAttribute)
         if !visRows.isEmpty {
-            let entries = extractEntriesFromRows(visRows, scrollPosition: scrollPosition, clipToFrame: scrollAreaFrame, maxRows: 40)
-            if !entries.isEmpty { return entries }
+            let sliced = Array(visRows.prefix(40))
+            let entries = extractEntriesFromRows(
+                sliced,
+                selectedRows: selectedRows,
+                scrollPosition: scrollPosition,
+                clipToFrame: scrollAreaFrame,
+                maxRows: 40,
+                isCancelled: isCancelled
+            )
+            if !entries.isEmpty {
+                return (entries, Set(sliced.map { AXElementBox(element: $0) }))
+            }
         }
-        let allRows = AXHelper.elementsAttr(outline, kAXChildrenAttribute)
-        return extractEntriesFromRows(allRows, scrollPosition: scrollPosition, clipToFrame: scrollAreaFrame, maxRows: 120)
+        let allRows = Array(AXHelper.elementsAttr(outline, kAXChildrenAttribute).prefix(64))
+        let entries = extractEntriesFromRows(
+            allRows,
+            selectedRows: selectedRows,
+            scrollPosition: scrollPosition,
+            clipToFrame: scrollAreaFrame,
+            maxRows: 64,
+            isCancelled: isCancelled
+        )
+        return (entries, Set(allRows.map { AXElementBox(element: $0) }))
     }
 
     private static func matchesTargetEntry(
@@ -319,9 +370,9 @@ enum SwarmSidebarScanner {
                 }
             }
             // 先按最顶部可视区与 AXOutline 自上而下读取，确保顶部最新会话始终排最前
-            let vis = readVisibleOutlineEntries(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: effectivePos)
-            merge(vis)
-            merge(readOutlineEntries(outline: outline, scrollPosition: effectivePos))
+            let visRes = readVisibleOutlineEntriesWithRowBoxes(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: effectivePos, isCancelled: isCancelled)
+            merge(visRes.entries)
+            merge(readOutlineEntries(outline: outline, scrollPosition: effectivePos, maxRows: hasTarget ? 120 : 64, skipRowBoxes: visRes.rowBoxes, isCancelled: isCancelled))
             if effectivePos == origPos {
                 merge(fallbackEntries.map { DeepSidebarEntry(info: $0.info, element: $0.element, scrollPosition: effectivePos) })
             }
@@ -340,8 +391,9 @@ enum SwarmSidebarScanner {
                 }
             }
 
-            let topVisible = readVisibleOutlineEntries(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: 0.0)
-            let topAll = readOutlineEntries(outline: outline, scrollPosition: 0.0)
+            let topVisRes = readVisibleOutlineEntriesWithRowBoxes(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: 0.0, isCancelled: isCancelled)
+            let topVisible = topVisRes.entries
+            let topAll = readOutlineEntries(outline: outline, scrollPosition: 0.0, maxRows: 120, skipRowBoxes: topVisRes.rowBoxes, isCancelled: isCancelled)
             merge(topVisible)
             merge(topAll)
 
@@ -364,7 +416,8 @@ enum SwarmSidebarScanner {
                     usleep(140_000)
                     if isCancelled() || isUserInteracting() { break }
 
-                    let vis = readVisibleOutlineEntries(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: candidatePos)
+                    let visRes = readVisibleOutlineEntriesWithRowBoxes(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: candidatePos, isCancelled: isCancelled)
+                    let vis = visRes.entries
                     let curVisIds = Set(vis.map { $0.info.id })
 
                     // 自适应重叠校验：若本步与上一页 0 重叠（说明超长列表导致一步滚过了超过 1 页），立刻将步进减半回退重采；
@@ -385,7 +438,7 @@ enum SwarmSidebarScanner {
                     let movedView = (curVisIds != prevVisibleIds)
                     prevVisibleIds = curVisIds
                     _ = merge(vis)
-                    _ = merge(readOutlineEntries(outline: outline, scrollPosition: pos))
+                    _ = merge(readOutlineEntries(outline: outline, scrollPosition: pos, maxRows: 120, skipRowBoxes: visRes.rowBoxes, isCancelled: isCancelled))
                     if !movedView {
                         staleSteps += 1
                     } else {
@@ -412,7 +465,7 @@ enum SwarmSidebarScanner {
                 _ = setScrollValue(sb, to: startPos)
             }
         } else {
-            merge(readOutlineEntries(outline: outline, scrollPosition: origPos))
+            merge(readOutlineEntries(outline: outline, scrollPosition: origPos, maxRows: hasTarget ? 120 : 64, isCancelled: isCancelled))
             merge(fallbackEntries.map { DeepSidebarEntry(info: $0.info, element: $0.element, scrollPosition: origPos) })
         }
 

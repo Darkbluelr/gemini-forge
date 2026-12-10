@@ -169,6 +169,7 @@ let PRUNE_ROLES_IN_WATCH_MODE: Set<String> = [
     "AXImage",
     "AXScrollBar",
     "AXSplitter",
+    "AXColumn",
     "AXTextField",
     "AXMenuBar",
     "AXMenuBarItem",

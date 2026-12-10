@@ -286,8 +286,9 @@ extension AppWatcher {
                     }
                     self.scanStateLock.unlock()
                     if let r = kickReason, !self.isStopped, !self.app.isTerminated {
+                        let kickDelayMs = (AppWatcher.scanPriority(for: r) == .urgent) ? 0 : 200
                         DispatchQueue.main.async { [weak self] in
-                            self?.scheduleScan(reason: r, delayMs: 200)
+                            self?.scheduleScan(reason: r, delayMs: kickDelayMs)
                         }
                     }
                 }

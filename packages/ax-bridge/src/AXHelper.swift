@@ -185,6 +185,29 @@ enum AXHelper {
         return out
     }
 
+    private static func emptyNodeSnapshot() -> NodeSnapshot {
+        return NodeSnapshot(
+            role: "",
+            subrole: "",
+            title: "",
+            desc: "",
+            identifier: "",
+            value: "",
+            enabled: true,
+            visibleChildren: [],
+            children: [],
+            sheets: []
+        )
+    }
+
+    private static func shouldAbortBatchFallback(_ err: AXError) -> Bool {
+        return err == .invalidUIElement ||
+               err == .cannotComplete ||
+               err == .apiDisabled ||
+               err == .notImplemented ||
+               err == .failure
+    }
+
     static func fastWatchSnapshot(_ element: AXUIElement) -> NodeSnapshot {
         var values: CFArray?
         let err = AXUIElementCopyMultipleAttributeValues(
@@ -194,13 +217,19 @@ enum AXHelper {
             &values
         )
         guard err == .success, let arr = values as? [AnyObject], arr.count == 9 else {
+            // 超时(-25204)/失效(-25202)元素禁止回退 7 次串行 IPC（单节点最高会放大成 3.5s 阻塞）
+            if shouldAbortBatchFallback(err) {
+                return emptyNodeSnapshot()
+            }
+            let r = role(element)
+            guard !r.isEmpty else { return emptyNodeSnapshot() }
             return NodeSnapshot(
-                role: role(element),
+                role: r,
                 subrole: "",
                 title: title(element),
                 desc: desc(element),
                 identifier: identifier(element),
-                value: valueText(element),
+                value: "",
                 enabled: isEnabled(element),
                 visibleChildren: [],
                 children: elementsAttr(element, kAXChildrenAttribute),
@@ -230,8 +259,13 @@ enum AXHelper {
             &values
         )
         guard err == .success, let arr = values as? [AnyObject], arr.count == 6 else {
+            if shouldAbortBatchFallback(err) {
+                return emptyNodeSnapshot()
+            }
+            let r = role(element)
+            guard !r.isEmpty else { return emptyNodeSnapshot() }
             return NodeSnapshot(
-                role: role(element),
+                role: r,
                 subrole: "",
                 title: title(element),
                 desc: desc(element),
@@ -266,8 +300,13 @@ enum AXHelper {
             &values
         )
         guard err == .success, let arr = values as? [AnyObject], arr.count == 6 else {
+            if shouldAbortBatchFallback(err) {
+                return emptyNodeSnapshot()
+            }
+            let r = role(element)
+            guard !r.isEmpty else { return emptyNodeSnapshot() }
             return NodeSnapshot(
-                role: role(element),
+                role: r,
                 subrole: subrole(element),
                 title: "",
                 desc: desc(element),
@@ -302,8 +341,13 @@ enum AXHelper {
             &values
         )
         guard err == .success, let arr = values as? [AnyObject], arr.count == 10 else {
+            if shouldAbortBatchFallback(err) {
+                return emptyNodeSnapshot()
+            }
+            let r = role(element)
+            guard !r.isEmpty else { return emptyNodeSnapshot() }
             return NodeSnapshot(
-                role: role(element),
+                role: r,
                 subrole: subrole(element),
                 title: title(element),
                 desc: desc(element),

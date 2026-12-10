@@ -113,9 +113,83 @@ final class AppWatcher {
     var cachedOpenId: String = ""
     var cachedOpenTitle: String = ""
 
+    enum ScanPriority: Int, Comparable {
+        case low = 0
+        case normal = 1
+        case urgent = 2
+
+        static func < (lhs: ScanPriority, rhs: ScanPriority) -> Bool {
+            return lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    struct DelayedClickEntry {
+        let readyAt: Date
+        var lastSeenAt: Date
+    }
+
+    static func scanPriority(for reason: String) -> ScanPriority {
+        if reason == "human_delay_ready" {
+            return .urgent
+        }
+        switch reason {
+        case "post_debounce",
+             "after_scroll_bottom",
+             "after_flagged_switch",
+             "retry_after_chat_budget",
+             "post_bridge_yield",
+             "defer_keyboard_active",
+             "initial_attach",
+             "manual_expand_sidebar",
+             "after_auto_expand_sidebar",
+             "check_return_previous",
+             "quarantine_return_previous",
+             "quarantine_timeout_return_previous",
+             "extend_return_previous",
+             "defer_return_launcher_lock",
+             "retry_return_previous",
+             "swarm_return_previous",
+             "bridge_return_previous":
+            return .normal
+        default:
+            return .low
+        }
+    }
+
+    static func shouldKeepExistingScheduledScan(
+        existingReason: String,
+        existingFireAt: Date,
+        incomingReason: String,
+        incomingFireAt: Date
+    ) -> Bool {
+        let existingPrio = scanPriority(for: existingReason)
+        let incomingPrio = scanPriority(for: incomingReason)
+        if existingPrio > incomingPrio {
+            return true
+        }
+        if existingPrio < incomingPrio {
+            return false
+        }
+        if existingReason.hasPrefix("AX") && incomingReason.hasPrefix("AX") {
+            return false
+        }
+        return existingFireAt <= incomingFireAt
+    }
+
+    static func shouldReplacePendingRescanReason(current: String?, incoming: String) -> Bool {
+        guard let cur = current else { return true }
+        return scanPriority(for: incoming) >= scanPriority(for: cur)
+    }
+
+    static func shouldPruneDelayedClick(lastSeenAt: Date, now: Date, ttlSeconds: TimeInterval = 15.0) -> Bool {
+        return now.timeIntervalSince(lastSeenAt) >= ttlSeconds
+    }
+
     private var observer: AXObserver?
     private var attachedElements = Set<AXElementBox>()
     private var pendingScanWorkItem: DispatchWorkItem?
+    private var pendingScanReason: String?
+    private var pendingScanFireAt: Date = .distantPast
     private var fallbackTimer: DispatchSourceTimer?
 
     let scanStateLock = NSLock()
@@ -151,7 +225,7 @@ final class AppWatcher {
     private var failedPressRetriesByFingerprint: [String: (count: Int, lastAt: Date)] = [:]
     private var failedSwitchCooldown: [String: Date] = [:]
     private var recentBlockedLogs: [String: Date] = [:]
-    private var pendingDelayedClicks: [String: Date] = [:]
+    private var pendingDelayedClicks: [String: DelayedClickEntry] = [:]
     private var answeredElicitationQuestions: [String: Date] = [:]
     private var unflaggedStreakByConvId: [String: Int] = [:]
     private var lastVerboseScanLogTime: Date = .distantPast
@@ -443,6 +517,8 @@ final class AppWatcher {
         isStopped = true
         pendingScanWorkItem?.cancel()
         pendingScanWorkItem = nil
+        pendingScanReason = nil
+        pendingScanFireAt = .distantPast
         fallbackTimer?.cancel()
         fallbackTimer = nil
 
@@ -513,15 +589,41 @@ final class AppWatcher {
 
     func scheduleScan(reason: String, delayMs: Int) {
         guard !isStopped else { return }
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleScan(reason: reason, delayMs: delayMs)
+            }
+            return
+        }
+        let clampedDelayMs = max(0, delayMs)
+        let incomingFireAt = Date().addingTimeInterval(Double(clampedDelayMs) / 1000.0)
+        if let existingItem = pendingScanWorkItem,
+           !existingItem.isCancelled,
+           let existingReason = pendingScanReason,
+           Self.shouldKeepExistingScheduledScan(
+               existingReason: existingReason,
+               existingFireAt: pendingScanFireAt,
+               incomingReason: reason,
+               incomingFireAt: incomingFireAt
+           ) {
+            return
+        }
+
         pendingScanWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.triggerBackgroundScan(reason: reason)
+            guard let self = self else { return }
+            self.pendingScanWorkItem = nil
+            self.pendingScanReason = nil
+            self.pendingScanFireAt = .distantPast
+            self.triggerBackgroundScan(reason: reason)
         }
         pendingScanWorkItem = item
-        if delayMs <= 0 {
+        pendingScanReason = reason
+        pendingScanFireAt = incomingFireAt
+        if clampedDelayMs == 0 {
             DispatchQueue.main.async(execute: item)
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(clampedDelayMs), execute: item)
         }
     }
 
@@ -532,10 +634,12 @@ final class AppWatcher {
     }
 
     private func triggerBackgroundScan(reason: String) {
-        // 真正的单飞合并：在进入串行 scanQueue 之前加锁去重，彻底消灭高频 AXObserver/fallbackTimer 导致的 FIFO 队列积压与 scan_queue_timeout
+        // 真正的单飞合并：在进入串行 scanQueue 之前加锁去重；高优先级 human_delay_ready 不被低优先级轮询/AX 通知覆盖
         scanStateLock.lock()
         if scanScheduledOrRunning || bridgeWaitersCount > 0 {
-            pendingRescanReason = reason
+            if Self.shouldReplacePendingRescanReason(current: pendingRescanReason, incoming: reason) {
+                pendingRescanReason = reason
+            }
             scanStateLock.unlock()
             return
         }
@@ -555,8 +659,9 @@ final class AppWatcher {
                 self.scanStateLock.unlock()
 
                 if let r = nextReason, !self.isStopped, !self.app.isTerminated {
+                    let nextDelayMs = (Self.scanPriority(for: r) == .urgent) ? 0 : (self.config.eventCoalesceMs)
                     DispatchQueue.main.async { [weak self] in
-                        self?.scheduleScan(reason: r, delayMs: self?.config.eventCoalesceMs ?? 200)
+                        self?.scheduleScan(reason: r, delayMs: nextDelayMs)
                     }
                 }
             }
@@ -577,8 +682,14 @@ final class AppWatcher {
 
         pruneCooldownMaps()
         let scanStart = Date()
-        let chatWallLimit: TimeInterval = 2.8
-        let sidebarWallLimit: TimeInterval = 1.8
+        let scanStartCFA = CFAbsoluteTimeGetCurrent()
+        let isUrgentButtonScan = (reason == "human_delay_ready" || reason == "defer_keyboard_active" || activeSwitchedConversation != nil)
+        uiLock.lock()
+        let hasFreshSidebarCache = !cachedSidebarEntries.isEmpty && Date().timeIntervalSince(cachedSidebarUpdatedAt) < 8.0
+        uiLock.unlock()
+        let chatWallLimit: TimeInterval = isUrgentButtonScan ? 1.5 : 1.0
+        let sidebarWallLimit: TimeInterval = hasFreshSidebarCache ? 0.8 : 1.5
+        let totalWallLimit: TimeInterval = isUrgentButtonScan ? 2.4 : 1.8
 
         var candidateWindows: [AXUIElement] = []
         var seenWin = Set<AXElementBox>()
@@ -623,8 +734,8 @@ final class AppWatcher {
         var nodeCount = 0
         var chatNodeCount = 0
         var sidebarNodeCount = 0
-        var chatStartTime: Date? = nil
-        var sidebarStartTime: Date? = nil
+        var chatStartCFA: CFAbsoluteTime = 0
+        var sidebarStartCFA: CFAbsoluteTime = 0
         var matchedCount = 0
         var actedInThisPass = false
         var waitingDelayInThisPass = false
@@ -643,7 +754,7 @@ final class AppWatcher {
                 yieldedForBridge = true
                 return
             }
-            guard !actedInThisPass, !isStopped, !yieldedForBridge, depth <= config.maxDepth, nodeCount < config.maxNodes else {
+            guard !actedInThisPass, !waitingDelayInThisPass, !isStopped, !yieldedForBridge, depth <= config.maxDepth, nodeCount < config.maxNodes else {
                 if nodeCount >= config.maxNodes {
                     if insideSidebar { hitSidebarBudget = true } else { hitChatBudget = true }
                 }
@@ -651,19 +762,27 @@ final class AppWatcher {
             }
             if insideSidebar {
                 guard !hitSidebarBudget, !waitingDelayInThisPass, !coolingDownInThisPass else { return }
-                if sidebarStartTime == nil { sidebarStartTime = Date() }
                 sidebarNodeCount += 1
-                if sidebarNodeCount % 24 == 0 && Date().timeIntervalSince(sidebarStartTime!) > sidebarWallLimit {
-                    hitSidebarBudget = true
-                    return
+                if sidebarStartCFA == 0 {
+                    sidebarStartCFA = CFAbsoluteTimeGetCurrent()
+                } else if sidebarNodeCount % 8 == 0 {
+                    let nowCFA = CFAbsoluteTimeGetCurrent()
+                    if (nowCFA - sidebarStartCFA) > sidebarWallLimit || (nowCFA - scanStartCFA) > totalWallLimit {
+                        hitSidebarBudget = true
+                        return
+                    }
                 }
             } else {
-                guard !hitChatBudget else { return }
-                if chatStartTime == nil { chatStartTime = Date() }
+                guard !hitChatBudget, !waitingDelayInThisPass else { return }
                 chatNodeCount += 1
-                if chatNodeCount % 40 == 0 && Date().timeIntervalSince(chatStartTime!) > chatWallLimit {
-                    hitChatBudget = true
-                    return
+                if chatStartCFA == 0 {
+                    chatStartCFA = CFAbsoluteTimeGetCurrent()
+                } else if chatNodeCount % 8 == 0 {
+                    let nowCFA = CFAbsoluteTimeGetCurrent()
+                    if (nowCFA - chatStartCFA) > chatWallLimit || (nowCFA - scanStartCFA) > totalWallLimit {
+                        hitChatBudget = true
+                        return
+                    }
                 }
             }
             let box = AXElementBox(element: element)
@@ -694,8 +813,8 @@ final class AppWatcher {
             }()
 
             if r == "AXScrollArea" && !nowInSidebar && mainChatScrollArea == nil {
-                // 记录主聊天滚动区（排除左侧边栏），用于切到红旗会话后按需滚到底部
-                let hasOutlineChild = snap.children.contains { AXHelper.role($0) == "AXOutline" }
+                // 侧边栏 AXOutline 外层 AXScrollArea 至多包裹 AXOutline 与滚动条；节点数较多必为主聊天滚动区，避免逐子节点查 AXRole 阻塞 IPC
+                let hasOutlineChild = snap.children.count <= 8 && snap.children.contains { AXHelper.role($0) == "AXOutline" }
                 if !hasOutlineChild {
                     mainChatScrollArea = element
                 }
@@ -768,6 +887,7 @@ final class AppWatcher {
                             return
                         case .waitingDelay:
                             waitingDelayInThisPass = true
+                            return
                         case .coolingDown:
                             coolingDownInThisPass = true
                         case .blocked:
@@ -796,6 +916,7 @@ final class AppWatcher {
                             return
                         case .waitingDelay:
                             waitingDelayInThisPass = true
+                            return
                         case .coolingDown:
                             coolingDownInThisPass = true
                         case .blocked:
@@ -837,6 +958,7 @@ final class AppWatcher {
                             return
                         case .waitingDelay:
                             waitingDelayInThisPass = true
+                            return
                         case .coolingDown:
                             coolingDownInThisPass = true
                         case .blocked:
@@ -870,6 +992,7 @@ final class AppWatcher {
                             return
                         case .waitingDelay:
                             waitingDelayInThisPass = true
+                            return
                         case .coolingDown:
                             coolingDownInThisPass = true
                         case .blocked:
@@ -905,6 +1028,7 @@ final class AppWatcher {
                             return
                         case .waitingDelay:
                             waitingDelayInThisPass = true
+                            return
                         case .coolingDown:
                             coolingDownInThisPass = true
                         case .blocked:
@@ -926,18 +1050,42 @@ final class AppWatcher {
             if r == "AXOutline" && kids.count > 48 {
                 hitSidebarRowCap = true
             }
-            let effectiveKids = (r == "AXOutline" && kids.count > 48) ? Array(kids.prefix(48)) : kids
+            let effectiveKids: [AXUIElement]
+            if r == "AXOutline" && kids.count > 48 {
+                effectiveKids = Array(kids.prefix(48))
+            } else if !nowInSidebar && (r == "AXTable" || r == "AXList") {
+                // 主聊天消息表仅保留尾部最新若干条行，避免遍历数百条历史消息占满 scanQueue
+                let chatRowCap = forceTailScroll ? 36 : 20
+                effectiveKids = kids.count > chatRowCap ? Array(kids.prefix(chatRowCap)) : kids
+            } else if !nowInSidebar && (r == "AXScrollArea" || r == "AXGroup") && kids.count > 30 {
+                // Gemini 新版聊天容器为 AXScrollArea > AXGroup > [AXColumn, AXRow...]：保留底部最新内容及少量顶部控件（防 Composer/工具栏漏扫）
+                let tailCap = forceTailScroll ? 42 : 24
+                var combined = Array(kids.prefix(tailCap))
+                var seenSet = Set(combined.map { AXElementBox(element: $0) })
+                for k in kids.suffix(6) {
+                    let b = AXElementBox(element: k)
+                    if seenSet.insert(b).inserted {
+                        combined.append(k)
+                    }
+                }
+                effectiveKids = combined
+            } else {
+                effectiveKids = kids
+            }
             for child in effectiveKids {
                 dfs(child, depth: depth + 1, insideSidebar: nowInSidebar, insideSelectedRow: nowSelectedRow)
-                if actedInThisPass || isStopped || yieldedForBridge { break }
-                if nowInSidebar && (hitSidebarBudget || waitingDelayInThisPass || coolingDownInThisPass) { break }
+                if actedInThisPass || waitingDelayInThisPass || isStopped || yieldedForBridge { break }
+                if nowInSidebar && (hitSidebarBudget || coolingDownInThisPass) { break }
                 if !nowInSidebar && hitChatBudget { break }
             }
         }
 
-        for win in candidateWindows {
+        for (idx, win) in candidateWindows.enumerated() {
+            if idx < windowTitles.count && AXHelper.isNonChatUtilityWindowTitle(windowTitles[idx]) {
+                continue
+            }
             dfs(win, depth: 0, insideSidebar: false, insideSelectedRow: false)
-            if actedInThisPass || hitChatBudget || isStopped || yieldedForBridge { break }
+            if actedInThisPass || waitingDelayInThisPass || hitChatBudget || isStopped || yieldedForBridge { break }
         }
         let hitBudgetLimit = hitChatBudget || hitSidebarBudget
 
@@ -1757,33 +1905,18 @@ final class AppWatcher {
             return .blocked
         }
 
-        // 拟人随机延迟（非阻塞）：首次通过安全预检后记录随机放行时刻，期间不卡扫描队列；若用户提前手动处理或切换对话则自动放弃
+        // 拟人随机延迟（非阻塞）+ 全局键盘护栏：仅保留单次检查与活跃续期，绝不在键盘/队列顺延超过 15s 时清除成熟凭证导致重摇
         let delayKey = "\(ctx.windowTitle)|\(ctx.toolName ?? "")|\(matchedTitle)|\(ctx.displayTextForLog.prefix(120))"
-        let minDelayMs = max(0, config.humanDelayMinMs)
-        let maxDelayMs = max(minDelayMs, config.humanDelayMaxMs)
-        if maxDelayMs > 0 {
-            if let readyAt = pendingDelayedClicks[delayKey] {
-                if now < readyAt {
-                    return .waitingDelay
-                }
-                if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 1200)
-                    }
-                    return .waitingDelay
-                }
-                pendingDelayedClicks.removeValue(forKey: delayKey)
-            } else {
-                let waitMs = (minDelayMs == maxDelayMs) ? minDelayMs : Int.random(in: minDelayMs...maxDelayMs)
-                pendingDelayedClicks[delayKey] = now.addingTimeInterval(Double(waitMs) / 1000.0)
-                let waitSecStr = String(format: "%.1f", Double(waitMs) / 1000.0)
+        if let outcome = waitForDelayAndKeyboardGuard(
+            delayKey: delayKey,
+            now: now,
+            dryRun: config.dryRun,
+            onScheduleDelayLog: { waitSecStr in
                 Logger.log("DELAY", "[\(decision.tier)] 安全预检通过，拟人延迟 \(waitSecStr)s 后放行「\(ctx.toolName ?? matchedTitle)」")
                 onEvent("DELAY", "等待 \(waitSecStr)s 后放行「\(ctx.toolName ?? matchedTitle)」", nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(waitMs + 80)) { [weak self] in
-                    self?.scheduleScan(reason: "human_delay_ready", delayMs: 0)
-                }
-                return .waitingDelay
             }
+        ) {
+            return outcome
         }
 
         if config.dryRun {
@@ -1795,14 +1928,6 @@ final class AppWatcher {
             )
             onEvent("DRY-RUN", "演练放行「\(ctx.toolName ?? matchedTitle)」", nil)
             return .acted
-        }
-
-        // 全局键盘护栏：只要用户正按住任意键或 5 秒内有键盘活动，延后自动点击（不抢焦点、不打断输入/语音按键）
-        if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
-            DispatchQueue.main.async { [weak self] in
-                self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 1200)
-            }
-            return .waitingDelay
         }
 
         // 仅当按钮不在当前窗口可见区域内时才调用 AXScrollToVisible，避免打扰已可见的 SwiftUI 按钮；滚入后留 50ms 稳定布局
@@ -1949,33 +2074,18 @@ final class AppWatcher {
             return .blocked
         }
 
-        // 拟人随机延迟（非阻塞），与审批卡片共享同一延迟机制
+        // 拟人随机延迟（非阻塞）+ 全局键盘护栏，与审批卡片共享同一延迟/续期机制
         let delayKey = fingerprint
-        let minDelayMs = max(0, config.humanDelayMinMs)
-        let maxDelayMs = max(minDelayMs, config.humanDelayMaxMs)
-        if maxDelayMs > 0 {
-            if let readyAt = pendingDelayedClicks[delayKey] {
-                if now < readyAt {
-                    return .waitingDelay
-                }
-                if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 1200)
-                    }
-                    return .waitingDelay
-                }
-                pendingDelayedClicks.removeValue(forKey: delayKey)
-            } else {
-                let waitMs = (minDelayMs == maxDelayMs) ? minDelayMs : Int.random(in: minDelayMs...maxDelayMs)
-                pendingDelayedClicks[delayKey] = now.addingTimeInterval(Double(waitMs) / 1000.0)
-                let waitSecStr = String(format: "%.1f", Double(waitMs) / 1000.0)
+        if let outcome = waitForDelayAndKeyboardGuard(
+            delayKey: delayKey,
+            now: now,
+            dryRun: config.dryRun,
+            onScheduleDelayLog: { waitSecStr in
                 Logger.log("DELAY", "[\(decision.tier)] 拟人延迟 \(waitSecStr)s 后选择 \(actionTag) (页码: \(card.pageIndicator.isEmpty ? "单题" : card.pageIndicator))")
                 onEvent("DELAY", "等待 \(waitSecStr)s 后选\(actionTag)", nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(waitMs + 80)) { [weak self] in
-                    self?.scheduleScan(reason: "human_delay_ready", delayMs: 0)
-                }
-                return .waitingDelay
             }
+        ) {
+            return outcome
         }
 
         if config.dryRun {
@@ -1985,14 +2095,6 @@ final class AppWatcher {
             Logger.log("DRY-RUN", "[\(decision.tier)] 模拟点击澄清提问 \(actionTag) (trigger=\(reason)) | 问题: \(card.questionText.prefix(160))")
             onEvent("DRY-RUN", "演练选择\(actionTag)", nil)
             return .acted
-        }
-
-        // 全局键盘护栏：有按键按下或 5 秒内有键盘输入时延后点击澄清选项
-        if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
-            DispatchQueue.main.async { [weak self] in
-                self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 1200)
-            }
-            return .waitingDelay
         }
 
         _ = AXUIElementPerformAction(targetButton, "AXScrollToVisible" as CFString)
@@ -2024,6 +2126,53 @@ final class AppWatcher {
         return .acted
     }
 
+    private func waitForDelayAndKeyboardGuard(
+        delayKey: String,
+        now: Date,
+        dryRun: Bool,
+        onScheduleDelayLog: (String) -> Void
+    ) -> MatchOutcome? {
+        let minDelayMs = max(0, config.humanDelayMinMs)
+        let maxDelayMs = max(minDelayMs, config.humanDelayMaxMs)
+        if maxDelayMs > 0 {
+            if var entry = pendingDelayedClicks[delayKey] {
+                entry.lastSeenAt = now
+                pendingDelayedClicks[delayKey] = entry
+                if now < entry.readyAt {
+                    return .waitingDelay
+                }
+            } else {
+                let waitMs = (minDelayMs == maxDelayMs) ? minDelayMs : Int.random(in: minDelayMs...maxDelayMs)
+                pendingDelayedClicks[delayKey] = DelayedClickEntry(
+                    readyAt: now.addingTimeInterval(Double(waitMs) / 1000.0),
+                    lastSeenAt: now
+                )
+                let waitSecStr = String(format: "%.1f", Double(waitMs) / 1000.0)
+                onScheduleDelayLog(waitSecStr)
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(waitMs + 80)) { [weak self] in
+                    self?.scheduleScan(reason: "human_delay_ready", delayMs: 0)
+                }
+                return .waitingDelay
+            }
+        }
+
+        if dryRun {
+            pendingDelayedClicks.removeValue(forKey: delayKey)
+            return nil
+        }
+
+        // 全局键盘护栏：只要用户正按住任意键或 5 秒内有键盘/语音活动，延后自动点击且保留已到期的延迟凭证避免重摇
+        if AXHelper.isKeyboardActive(graceSeconds: keyboardGuardSeconds()) {
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleScan(reason: "defer_keyboard_active", delayMs: 700)
+            }
+            return .waitingDelay
+        }
+
+        pendingDelayedClicks.removeValue(forKey: delayKey)
+        return nil
+    }
+
     private func pruneCooldownMaps() {
         let now = Date()
         let ttl = max(Double(config.sameButtonCooldownMs) / 1000.0 * 2.0, 10.0)
@@ -2034,8 +2183,8 @@ final class AppWatcher {
         failedSwitchCooldown = failedSwitchCooldown.filter { now.timeIntervalSince($0.value) < 15.0 }
         // 与 300s 拦截日志去重窗口对齐（320s），避免每 60s 提前清理导致重复刷屏与提示音
         recentBlockedLogs = recentBlockedLogs.filter { now.timeIntervalSince($0.value) < 320.0 }
-        // 清理已过期超过 15s 的拟人延迟记录（用户已手动点完或切换对话的卡片）
-        pendingDelayedClicks = pendingDelayedClicks.filter { now.timeIntervalSince($0.value) < 15.0 }
+        // 仅清理超过 15s 未再出现在界面上的卡片延迟记录（卡片仍在屏幕等待键盘/语音结束时不误清）
+        pendingDelayedClicks = pendingDelayedClicks.filter { !Self.shouldPruneDelayedClick(lastSeenAt: $0.value.lastSeenAt, now: now) }
         answeredElicitationQuestions = answeredElicitationQuestions.filter { now.timeIntervalSince($0.value) < 45.0 }
     }
 }
