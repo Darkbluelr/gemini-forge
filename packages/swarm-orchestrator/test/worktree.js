@@ -906,6 +906,80 @@ try {
     assert.equal(caseStore.readCards().some((c) => String(c.dedupKey || "").startsWith("upstream_unmerged:")), false);
   }
 
+  // -------------------------------------------------------------------------
+  // 14. Reused handover worktree auto fast-forwards to latest HEAD when 0 commits ahead
+  // -------------------------------------------------------------------------
+  {
+    const { dir } = initTempGitRepo("repo-handover-ff-head", {
+      "src/shared.py": "v = 1\n",
+      "src/wip_only.py": "w = 0\n",
+    });
+    const base = ["--project", dir, "--swarm", "handover-ff"];
+    assert.equal((await ctl(["join", ...base, "--agent", "mgr", "--role", "manager", "--goal", "Handover ff"])).code, 0);
+    assert.equal(
+      (
+        await ctl(
+          ["create", ...base, "--agent", "mgr"],
+          JSON.stringify([
+            { title: "Handover 0 commits behind HEAD" },
+            { title: "Handover with WIP commits" },
+            { title: "Dirty 0-commit stale wt" },
+          ]),
+        )
+      ).code,
+      0,
+    );
+
+    assert.equal((await ctl(["claim", ...base, "--agent", "w1", "--task", "1"])).code, 0);
+    const wt1 = taskWorktreeDir(dir, 1);
+    const oldHead = git(dir, "rev-parse", "HEAD").trim();
+    assert.equal(git(wt1, "rev-parse", "HEAD").trim(), oldHead);
+    assert.equal((await ctl(["done", ...base, "--agent", "w1", "--task", "1", "--status", "todo", "--summary", "requeued clean"])).code, 0);
+    assert.equal(fs.existsSync(wt1), true, "clean handover must keep wt1 mounted on disk");
+
+    assert.equal((await ctl(["claim", ...base, "--agent", "w2", "--task", "2"])).code, 0);
+    const wt2 = taskWorktreeDir(dir, 2);
+    fs.writeFileSync(path.join(wt2, "src/wip_only.py"), "w = 42\n");
+    assert.equal((await ctl(["done", ...base, "--agent", "w2", "--task", "2", "--status", "todo", "--summary", "wip saved"])).code, 0);
+
+    const wt3 = taskWorktreeDir(dir, 3);
+    const br3 = taskBranchName("handover-ff", 3);
+    git(dir, "worktree", "add", "-b", br3, wt3, oldHead);
+    fs.writeFileSync(path.join(wt3, "src/shared.py"), "v = dirty_uncommitted\n");
+
+    fs.writeFileSync(path.join(dir, "src/shared.py"), "v = 2  # landed in main\n");
+    git(dir, "add", "src/shared.py");
+    git(dir, "commit", "-qm", "advance main HEAD with src/shared.py");
+    const newHead = git(dir, "rev-parse", "HEAD").trim();
+    assert.notEqual(newHead, oldHead);
+
+    const cl1b = await ctl(["claim", ...base, "--agent", "w1b", "--task", "1"]);
+    assert.equal(cl1b.code, 0, `re-claim clean handover must succeed and ff to newHead: ${cl1b.out}`);
+    assert.equal(git(wt1, "rev-parse", "HEAD").trim(), newHead, "reused clean wt1 must advance to latest main HEAD");
+    assert.match(fs.readFileSync(path.join(wt1, "src/shared.py"), "utf8"), /v = 2\s+# landed in main/);
+    const store = await openBoard("handover-ff", dir);
+    const t1AfterFf = (await store.view()).tasks.find((t) => t.id === 1);
+    assert.equal(t1AfterFf.baseCommit, newHead);
+    assert.equal(t1AfterFf.worktree.baseCommit, newHead);
+
+    fs.writeFileSync(path.join(wt1, "src/from_t1.py"), "ok = True\n");
+    assert.equal((await ctl(["done", ...base, "--agent", "w1b", "--task", "1", "--summary", "done after ff"])).code, 0);
+
+    const cl2b = await ctl(["claim", ...base, "--agent", "w2b", "--task", "2"]);
+    assert.equal(cl2b.code, 0);
+    assert.equal(fs.readFileSync(path.join(wt2, "src/wip_only.py"), "utf8"), "w = 42\n");
+    assert.equal((await ctl(["done", ...base, "--agent", "w2b", "--task", "2", "--summary", "done wip"])).code, 0);
+
+    const cl3Fail = await ctl(["claim", ...base, "--agent", "w3", "--task", "3"]);
+    assert.equal(cl3Fail.code, 1, "must fail closed when 0-commit stale wt has conflicting dirty edit");
+    assert.match(cl3Fail.out, /SWARM_WORKTREE_ERROR/);
+    assert.match(cl3Fail.out, /fast-forward failed/);
+    assert.match(fs.readFileSync(path.join(wt3, "src/shared.py"), "utf8"), /dirty_uncommitted/, "dirty edit in wt3 must never be wiped");
+    const t3After = (await store.view()).tasks.find((t) => t.id === 3);
+    assert.equal(t3After.status, "todo", "failed prepareTaskWorktree must roll task #3 cleanly back to todo");
+    assert.equal(t3After.assignee, null, "failed prepareTaskWorktree must clear assignee");
+  }
+
   console.log("worktree test passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

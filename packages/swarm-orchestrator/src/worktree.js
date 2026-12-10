@@ -531,6 +531,53 @@ function linkIgnoredDeps(project, wtDir) {
   return linked;
 }
 
+function reuseMountedWorktree({ root, wtDir, branch, gitInfo, existingWorktree = null }) {
+  const symBranch = runGit(wtDir, ["symbolic-ref", "--short", "-q", "HEAD"]).stdout.trim();
+  const activeBranch = symBranch || branch;
+  const wtHeadRes = runGit(wtDir, ["rev-parse", "--verify", "HEAD"]);
+  const wtHead = wtHeadRes.ok ? wtHeadRes.stdout.trim() : "";
+  let nextBaseCommit = existingWorktree?.baseCommit || gitInfo.head;
+  let fastForwardedFrom = null;
+
+  if (wtHead && wtHead !== gitInfo.head) {
+    const aheadRes = runGit(root, ["rev-list", "--count", `HEAD..${wtHead}`]);
+    const commitsAhead = aheadRes.ok ? Number(aheadRes.stdout.trim()) || 0 : 0;
+    if (commitsAhead === 0) {
+      const ffRes = runGit(wtDir, ["merge", "--ff-only", gitInfo.head]);
+      if (!ffRes.ok) {
+        return {
+          ok: false,
+          skipped: false,
+          reason: "worktree_stale_ff_failed",
+          detail: `Reused worktree ${wtDir} (${activeBranch}) is behind main HEAD (${gitInfo.head.slice(0, 8)}) with 0 commits ahead, but fast-forward failed (uncommitted worktree edits may overlap new main commits): ${(ffRes.stderr || ffRes.stdout || "").trim()}`,
+          worktree: existingWorktree || null,
+        };
+      }
+      fastForwardedFrom = wtHead;
+      nextBaseCommit = gitInfo.head;
+    }
+  } else if (wtHead && wtHead === gitInfo.head) {
+    nextBaseCommit = gitInfo.head;
+  }
+
+  linkIgnoredDeps(root, wtDir);
+  return {
+    ok: true,
+    skipped: false,
+    reused: true,
+    ...(fastForwardedFrom ? { fastForwardedFrom } : {}),
+    worktree: {
+      ...(existingWorktree || {}),
+      path: wtDir,
+      branch: activeBranch,
+      baseBranch: existingWorktree?.baseBranch || gitInfo.branch,
+      baseCommit: nextBaseCommit,
+      createdAt: existingWorktree?.createdAt || now(),
+      status: "active",
+    },
+  };
+}
+
 /**
  * Prepare (or reuse) an isolated git worktree for a claimed task.
  * Gracefully skips (ok: true, skipped: true) on non-git dirs or repos with no commits yet.
@@ -551,40 +598,12 @@ export function prepareTaskWorktree({ project, swarm, taskId, existingWorktree =
   if (fs.existsSync(wtDir) && fs.existsSync(path.join(wtDir, ".git"))) {
     const curBranch = runGit(wtDir, ["symbolic-ref", "--short", "-q", "HEAD"]).stdout.trim();
     if (!curBranch || curBranch === branch) {
-      linkIgnoredDeps(root, wtDir);
-      return {
-        ok: true,
-        skipped: false,
-        reused: true,
-        worktree: {
-          ...(existingWorktree || {}),
-          path: wtDir,
-          branch: curBranch || branch,
-          baseBranch: existingWorktree?.baseBranch || gitInfo.branch,
-          baseCommit: existingWorktree?.baseCommit || gitInfo.head,
-          createdAt: existingWorktree?.createdAt || now(),
-          status: "active",
-        },
-      };
+      return reuseMountedWorktree({ root, wtDir, branch, gitInfo, existingWorktree });
     }
     // Another swarm is actively using .swarm/worktrees/t<id>; pick a non-colliding sibling dir.
     wtDir = path.join(root, ".swarm", "worktrees", `${sanitizeRefSegment(swarm)}-t${taskId}`).replace(/\\/g, "/");
     if (fs.existsSync(wtDir) && fs.existsSync(path.join(wtDir, ".git"))) {
-      linkIgnoredDeps(root, wtDir);
-      return {
-        ok: true,
-        skipped: false,
-        reused: true,
-        worktree: {
-          ...(existingWorktree || {}),
-          path: wtDir,
-          branch,
-          baseBranch: existingWorktree?.baseBranch || gitInfo.branch,
-          baseCommit: existingWorktree?.baseCommit || gitInfo.head,
-          createdAt: existingWorktree?.createdAt || now(),
-          status: "active",
-        },
-      };
+      return reuseMountedWorktree({ root, wtDir, branch, gitInfo, existingWorktree });
     }
   }
 
@@ -633,22 +652,13 @@ export function prepareTaskWorktree({ project, swarm, taskId, existingWorktree =
 
     if (commitsAhead > 0) {
       if (mountedAt && fs.existsSync(mountedAt) && fs.existsSync(path.join(mountedAt, ".git"))) {
-        const reusedPath = mountedAt.replace(/\\/g, "/");
-        linkIgnoredDeps(root, reusedPath);
-        return {
-          ok: true,
-          skipped: false,
-          reused: true,
-          worktree: {
-            ...(existingWorktree || {}),
-            path: reusedPath,
-            branch,
-            baseBranch: existingWorktree?.baseBranch || gitInfo.branch,
-            baseCommit: existingWorktree?.baseCommit || gitInfo.head,
-            createdAt: existingWorktree?.createdAt || now(),
-            status: "active",
-          },
-        };
+        return reuseMountedWorktree({
+          root,
+          wtDir: mountedAt.replace(/\\/g, "/"),
+          branch,
+          gitInfo,
+          existingWorktree,
+        });
       }
       // Branch has WIP/handover commits ahead of HEAD: remount it so partial work survives!
       addRes = runGit(root, ["worktree", "add", wtDir, branch]);
