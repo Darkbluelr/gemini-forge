@@ -1367,7 +1367,10 @@ final class AppWatcher {
         }
 
         if var active = activeSwitchedConversation {
-            if actedInThisPass {
+            if let curOpen = openConvIdNow, !curOpen.isEmpty, curOpen != active.id {
+                // 当前视口已被用户或外部桥接切离目标红旗会话，绝不把别页未找到按钮、点击或拦截误判为 active.id 的状态
+                activeSwitchedConversation = nil
+            } else if actedInThisPass {
                 scheduleApprovalReturn(from: active, reason: "check_return_previous")
                 activeSwitchedConversation = nil
             } else if waitingDelayInThisPass || coolingDownInThisPass {
@@ -1383,9 +1386,6 @@ final class AppWatcher {
                 scheduleApprovalReturn(from: active, reason: "quarantine_return_previous")
                 activeSwitchedConversation = nil
                 updateUISnapshot(currentOpenId: nil, currentOpenTitle: nil, titleById: nil, sidebarCollapsed: nil)
-            } else if let curOpen = openConvIdNow, !curOpen.isEmpty, curOpen != active.id {
-                // 当前视口已被用户或外部桥接切离目标红旗会话，绝不把别页未找到按钮误判为 active.id 卡死隔离
-                activeSwitchedConversation = nil
             } else if active.scansAfterSwitch == 0 && !active.scrolledToBottom {
                 // 首轮未见按钮：可能确认卡片滚出视口外，自动将主聊天区滚动到底部后再复扫！
                 if let scrollArea = mainChatScrollArea {
@@ -1938,9 +1938,10 @@ final class AppWatcher {
                 reason: decision.reason,
                 isErrorAlert: false
             )
+            let extraDiag = (decision.tier == "L3-EmptyContext") ? Self.emptyContextDiagnostic(for: button) : ""
             Logger.log(
                 "BLOCKED",
-                "[\(decision.tier)] 拦截按钮 \"\(matchedTitle)\" (\(labelSource)) | 原因: \(decision.reason) | 卡片内容: \(ctx.displayTextForLog.isEmpty ? "(空)" : ctx.displayTextForLog)"
+                "[\(decision.tier)] 拦截按钮 \"\(matchedTitle)\" (\(labelSource)) | 原因: \(decision.reason) | 卡片内容: \(ctx.displayTextForLog.isEmpty ? "(空)" : ctx.displayTextForLog)\(extraDiag)"
             )
             onEvent("BLOCKED", "已拦截「\(ctx.toolName ?? matchedTitle)」", review)
             return .blocked
@@ -2227,5 +2228,27 @@ final class AppWatcher {
         // 仅清理超过 15s 未再出现在界面上的卡片延迟记录（卡片仍在屏幕等待键盘/语音结束时不误清）
         pendingDelayedClicks = pendingDelayedClicks.filter { !Self.shouldPruneDelayedClick(lastSeenAt: $0.value.lastSeenAt, now: now) }
         answeredElicitationQuestions = answeredElicitationQuestions.filter { now.timeIntervalSince($0.value) < 45.0 }
+    }
+
+    private static func emptyContextDiagnostic(for button: AXUIElement) -> String {
+        let role = AXHelper.role(button)
+        let sub = AXHelper.subrole(button)
+        let bid = AXHelper.identifier(button)
+        let f = AXHelper.frame(button).map { "(\(Int($0.origin.x)),\(Int($0.origin.y)),\(Int($0.width))x\(Int($0.height)))" } ?? "?"
+        var chain: [String] = []
+        var cur = AXHelper.elementAttr(button, kAXParentAttribute)
+        while let p = cur, chain.count < 5 {
+            let pr = AXHelper.role(p)
+            if pr == "AXApplication" { break }
+            let pid = AXHelper.identifier(p)
+            let pd = AXHelper.desc(p)
+            var node = pr
+            if !pid.isEmpty { node += "#\(pid)" }
+            if !pd.isEmpty { node += "(\(String(pd.prefix(24))))" }
+            chain.append(node)
+            if pr == "AXWindow" || pr == "AXScrollArea" { break }
+            cur = AXHelper.elementAttr(p, kAXParentAttribute)
+        }
+        return " | AX特征: role=\(role)\(sub.isEmpty ? "" : "/\(sub)") id=\(bid.isEmpty ? "(空)" : bid) frame=\(f) parents=[\(chain.joined(separator: " <- "))]"
     }
 }
