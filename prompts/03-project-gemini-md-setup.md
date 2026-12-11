@@ -14,7 +14,8 @@
      * 必要运行时前提（虚拟环境、环境变量、路径等）
 2. **输出最小修改计划并等待我确认**：
    - 新增 `Gemini Desktop App 专用批处理协议（仅限 Gemini Desktop App 任务模式生效，不影响其他 IDE Agent）` 章节：
-     * 严禁调用内置 `view_file`（代码/文本）、`grep_search`、`list_dir`、`find_by_name`；不要探测未挂载的 `list_mcp`（仅需 Playwright UI 交互验收时允许调 1 次 `list_mcp`）；
+     * 严禁调用内置 `view_file`（代码/文本）、`grep_search`、`list_dir`、`find_by_name`；不要探测未挂载的 `list_mcp`（仅外部 Harness 审查或 Playwright UI 交互验收时按需限调 1 次 `list_mcp`）；
+     * 代码审查一律走外部本地 Harness（如 Codex / Antigravity / Claude Code），严禁调用内置云端子代理审代码（内置子代理仅限无需读取本地目录或少量内联非代码信息的任务）；
      * 代码读/搜/符号导航/校验统一走 `run_command` + `/opt/homebrew/bin/gbatch`（`read / refs / tree / sym / outline / check / batch`；如为 Intel Mac 请自动替换为 `/usr/local/bin/gbatch`）；
      * 改码按形态选工具：单文件含引号/反斜杠/模板字符串/正则或多处修改用原生 `multi_replace_file_content` / `replace_file_content` / `write_to_file`（禁写 `python3 - <<'PY' .replace()` 改码脚本）；跨文件或原子改码用 `gbatch patch <<'JSON' ... JSON`；
      * 本地截图与 UI 验收优先走 `/opt/homebrew/bin/gbatch image <图片路径...>`（离线 Apple Vision OCR + 视觉像素诊断）；

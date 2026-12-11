@@ -597,7 +597,7 @@ try {
 
     // 1) Auto-detection from shared board notes enables review gate automatically
     assert.equal(
-      (await ctl(["note-set", ...revBase, "--agent", "mgr", "--key", "00_rules", "--value", "All workers must run 只读子代理审查 before done."])).code,
+      (await ctl(["note-set", ...revBase, "--agent", "mgr", "--key", "00_rules", "--value", "All workers must run 外部Harness审查 before done."])).code,
       0,
     );
     const cfgAuto = await ctl(["config", ...revBase, "--json"]);
@@ -635,12 +635,12 @@ try {
     const okDone = await ctl([
       "done", ...revBase, "--agent", "w1", "--task", "1",
       "--review", "PASS",
-      "--review-ref", "subagent-conv-99ab12",
+      "--review-ref", "harness-session-99ab12",
       "--broadcast", "Exported helper buildX() in src/x.js for #2",
       "--summary", "Done and reviewed",
     ]);
     assert.equal(okDone.code, 0);
-    assert.match(okDone.out, /\[SWARM_DONE\] #1 \[review:PASS ref=subagent-conv-99ab12\] \[broadcast:#2\]/);
+    assert.match(okDone.out, /\[SWARM_DONE\] #1 \[review:PASS ref=harness-session-99ab12\] \[broadcast:#2\]/);
 
     const claim2 = await ctl(["claim", ...revBase, "--agent", "w2"]);
     assert.equal(claim2.code, 0);
@@ -696,7 +696,7 @@ try {
       const apiSnap = await (await fetch(`${baseUrl}/api?swarm=review-gate-demo&project=${encodeURIComponent(proj)}`)).json();
       assert.equal(apiSnap.requireReview, true);
       assert.equal(apiSnap.tasks.find((t) => t.id === 1).review?.verdict, "PASS");
-      assert.equal(apiSnap.tasks.find((t) => t.id === 1).review?.ref, "subagent-conv-99ab12");
+      assert.equal(apiSnap.tasks.find((t) => t.id === 1).review?.ref, "harness-session-99ab12");
 
       // 8) Git repo shared -> worktree switch guard returns 409 MAIN_TREE_DIRTY until committed (or force:true)
       const gitProj = path.join(tmp, "git-switch-guard");

@@ -902,7 +902,7 @@ footer{margin-top:40px;padding-top:12px;border-top:1px solid var(--rule);display
   <div class="legend"><span style="--c:var(--ink)">done</span><span style="--c:var(--hold)">review</span><span style="--c:var(--signal)">in progress (fill = % done)</span><span style="--c:var(--stop)">blocked</span><span style="--c:var(--rule2)">not started</span></div>
   <div class="dispatch" id="dispatchBar">
     <span class="cap" id="waveBadge">本波可执行 0 项 · 零 MCP Stop-on-Idle</span>
-    <button class="btn" id="requireReviewBtn" type="button" aria-pressed="false" title="开启后，Worker 结单前必须先调用独立只读子代理审查并提供 --review PASS 与 --review-ref，否则 swarmctl done 会直接拦截拒单">🛡️ 必审: 关</button>
+    <button class="btn" id="requireReviewBtn" type="button" aria-pressed="false" title="开启后，Worker 结单前必须先调用外部本地 Harness（如 Codex / Antigravity / Claude Code，禁内置子代理）进行独立只读审查并提供 --review PASS 与 --review-ref，否则 swarmctl done 会直接拦截拒单">🛡️ 必审: 关</button>
     <button class="btn" id="isolationModeBtn" type="button" aria-pressed="true" title="开启后（默认），每个并行 Worker 在 .swarm/worktrees/t<id> 独立 git worktree 内编写和测试，结单时自动串行合流回主干并清理；关闭则退回共享工作区模式">🌿 Worktree: 开</button>
     <select class="sel" id="launchCount" aria-label="Count">
       <option value="auto">自动匹配</option>

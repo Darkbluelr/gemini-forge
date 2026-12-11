@@ -6,7 +6,8 @@
 
 ```markdown
 - **Gemini Desktop App 专用批处理协议（仅限 Gemini Desktop App 任务模式生效，不影响其他 IDE Agent）**：
-  - 严禁调用内置 `view_file`（代码/文本）、`grep_search`、`list_dir`、`find_by_name`；不要探测未挂载的 `serena`/`context7`（仅当任务需要 Playwright 做真机 UI 交互验收时，允许调用最多 1 次 `list_mcp` 后走 `execute_mcp`）；
+  - 严禁调用内置 `view_file`（代码/文本）、`grep_search`、`list_dir`、`find_by_name`；不要探测未挂载的 `serena`/`context7`（仅当需要外部 Harness MCP 审查或 Playwright 真机 UI 交互验收时，允许调用最多 1 次 `list_mcp` 后走 `execute_mcp`）；
+  - 独立代码审查一律走可读取本地文件夹的外部 Harness MCP（如 Codex / Antigravity / Claude Code），**严禁使用内置云端子代理进行代码审查**（内置子代理仅限无需读取本地目录或仅需少量内联非代码信息的任务）；
   - 读/搜/符号导航/校验/批量执行统一经 `run_command` 调用 `/opt/homebrew/bin/gbatch`：
     * 批量读：`gbatch read a.ts:1-120 b.ts:40-140`
     * 检索与目录：`gbatch refs <pattern> --scope <dir>`、`gbatch tree --scope <dir>`
@@ -22,5 +23,5 @@
 ## 2. 粘贴到 Gemini App「设置 → 保存的信息（Saved Info）」（作为兜底）
 
 ```text
-本地编码统一通过 run_command 调用 /opt/homebrew/bin/gbatch：1. 禁对代码用 view_file，改用 `gbatch read a.ts:1-120 b.ts:40-140` 并发精读；截图优先 `gbatch image`；2. 禁调 grep_search/list_dir/find_by_name，改用 `gbatch refs`/`tree`/`sym`/`outline`；3. 单文件复杂引号/正则改动用原生 multi_replace_file_content，跨文件原子改码用 `gbatch patch <<'JSON' ... JSON`；4. 禁空探 list_mcp（仅 Playwright 验收时限用 1 次），校验用 `gbatch check -c "cmd1" -c "cmd2"`；5. 多窗协同用 /opt/homebrew/bin/swarmctl，严禁轮询空等。
+本地编码统一经 run_command 调 /opt/homebrew/bin/gbatch：1. 禁对代码用 view_file，改用 gbatch read 并发精读；截图优先 gbatch image；2. 禁 grep_search/list_dir/find_by_name，改用 gbatch refs/tree/sym/outline；3. 单文件复杂改码用 multi_replace_file_content，跨文件原子改码用 gbatch patch；4. 代码审查走外部Harness，禁用内置子代理审代码；5. 多窗协同用 swarmctl，禁轮询。
 ```

@@ -241,10 +241,10 @@ export function buildCallbackRecoveryReply(taskId, lastReplyText = "") {
     return "继续。本地工具通道已恢复，请按你上一步计划完成剩余审查/修复与验证，确认通过后执行 swarmctl done 结单。";
   }
 
-  // Case 2: Explicit completed passing review verdict -> close cleanly without re-running reviewer
+  // Case 2: Explicit completed passing review verdict -> close cleanly without re-running review
   if (/(?:VERDICT\s*[:：]\s*(?:PASS_WITH_MINOR_FIXES|PASS)\b|审查(?:已)?通过|复审(?:已)?通过|独立(?:代码)?审查通过)/i.test(raw)) {
     const taskFlag = idTag ? ` --task ${idTag}` : "";
-    return `继续：本地命令通道已恢复。请直接基于已收到的通过裁决完成收尾（若有 Minor 修复请就地修完并重跑最小验证），随后带 --review 与 --review-ref 执行 swarmctl done${taskFlag} 结单，不要重复调用审查子代理。`;
+    return `继续：本地命令通道已恢复。请直接基于已收到的通过裁决完成收尾（若有 Minor 修复请就地修完并重跑最小验证），随后带 --review 与 --review-ref 执行 swarmctl done${taskFlag} 结单，不要重复发起审查。`;
   }
 
   // Case 3: Neutral continuation

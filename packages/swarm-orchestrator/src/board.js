@@ -224,13 +224,13 @@ export function isWorktreeIsolation(state) {
 export const REVIEW_VERDICTS = ["PASS", "PASS_WITH_MINOR_FIXES"];
 
 const NOTE_REVIEW_HINT_RE =
-  /require_subagent_review|subagent_review_required|read-only subagent review|只读子代理审查|独立只读审查|独立审查|invoke_subagent/i;
+  /require_external_review|external_harness_review|harness_review|外部Harness审查|外部独立审查|require_subagent_review|subagent_review_required|read-only subagent review|只读子代理审查|独立只读审查|独立审查/i;
 
 const INVALID_REVIEW_REF_RE =
   /^(?:self|none|null|n\/a|na|skip|skipped|inline|local|manual|todo|tbd|fake|dummy|ok|pass|true|yes|myself|me|-+|_+)$/i;
 
 /**
- * Resolve whether independent read-only subagent review is enforced before `done`.
+ * Resolve whether independent read-only external Harness review is enforced before `done`.
  * Explicit board toggle (`state.requireReview === true|false`) always takes precedence;
  * when unset, falls back to detecting review directives in shared board notes.
  */
@@ -271,7 +271,7 @@ export function validateReviewSubmission(verdictRaw, refRaw) {
     return {
       ok: false,
       reason:
-        "Missing valid --review-ref <subagent_conversation_id> (self/none/inline placeholders are rejected).",
+        "Missing valid --review-ref <harness_session_or_job_id> (self/none/inline placeholders are rejected).",
     };
   }
   return { ok: true, verdict, ref };

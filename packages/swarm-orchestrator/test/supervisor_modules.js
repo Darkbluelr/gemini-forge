@@ -343,7 +343,7 @@ try {
       assert.equal(isSubagentCallbackChannelDrop(v), false, `must NOT misclassify as callback drop: ${v}`);
     }
 
-    // buildCallbackRecoveryReply: truncated review MUST NOT say "不要重复调用审查子代理"
+    // buildCallbackRecoveryReply: truncated review MUST NOT say "不要重复发起审查"
     const truncatedReply = buildCallbackRecoveryReply(
       12,
       "子代理审查输出因上下文过长被截断，未完成审查，计划下一回合构造精简包重新审查。请回复「继续」恢复本地工具。",
@@ -352,7 +352,7 @@ try {
       truncatedReply,
       "继续。本地工具通道已恢复，请按你上一步计划完成剩余审查/修复与验证，确认通过后执行 swarmctl done 结单。",
     );
-    assert.doesNotMatch(truncatedReply, /不要重复调用审查子代理/);
+    assert.doesNotMatch(truncatedReply, /不要重复发起审查/);
 
     // Passing review verdict -> concise closeout reply with task id
     const passReply = buildCallbackRecoveryReply(
@@ -361,7 +361,7 @@ try {
     );
     assert.match(passReply, /swarmctl done --task 12/);
 
-    // Neutral callback drop -> neutral continuation without "不要重复调用审查子代理"
+    // Neutral callback drop -> neutral continuation without "不要重复发起审查"
     const neutralReply = buildCallbackRecoveryReply(
       12,
       "子代理回调返回，当前未挂载本地工具，请回复「继续」。",
@@ -370,7 +370,7 @@ try {
       neutralReply,
       "继续。本地工具通道已恢复，请继续完成当前任务 #12 的剩余步骤与验证并执行 swarmctl done 结单。",
     );
-    assert.doesNotMatch(neutralReply, /不要重复调用审查子代理/);
+    assert.doesNotMatch(neutralReply, /不要重复发起审查/);
   }
 
   // ---------------------------------------------------------------------------
