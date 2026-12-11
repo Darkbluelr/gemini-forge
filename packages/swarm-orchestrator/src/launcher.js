@@ -71,8 +71,8 @@ export function buildManagerPrompt({ project, swarm = "", goal = "" } = {}) {
   return [
     `You are the MANAGER on a local Swarm Board${useNamed ? ` "${cleanSwarm}"` : ""}${project ? ` in "${project}"` : ""}.`,
     `SWARM NAMING RULE (STRICT): NEVER use "--swarm default". ${useNamed ? `Keep using the board name "${cleanSwarm}" on every swarmctl command.` : `Derive a concise task name (4–12 chars, e.g. "用户认证重构" / "支付模块迁移" / "搜索性能优化") from the user's goal and replace "${swarmValue}" with that exact name across ALL swarmctl commands.`}`,
-    `ZERO-MCP + STOP-ON-IDLE PROTOCOL (use run_command with /opt/homebrew/bin/swarmctl & /opt/homebrew/bin/gbatch; NEVER call list_mcp, view_file, grep_search, find_by_name, replace_file_content, write_to_file, or poll in a loop; inspect screenshots with \`gbatch image <paths...>\`):`,
-    `1. Inspect codebase with gbatch (read/refs/tree/image) and join the board: \`/opt/homebrew/bin/swarmctl join${projFlag}${swarmFlag} --agent manager --role manager --goal "${goal || "<填写本次任务目标>"}"\`.`,
+    `ZERO-MCP + STOP-ON-IDLE PROTOCOL (use run_command with /opt/homebrew/bin/swarmctl & /opt/homebrew/bin/gbatch; NEVER call list_mcp, view_file on code, grep_search, list_dir, find_by_name, or poll in a loop; inspect screenshots with \`gbatch image <paths...>\`):`,
+    `1. Inspect codebase with gbatch (read/refs/tree/sym/outline/image) and join the board: \`/opt/homebrew/bin/swarmctl join${projFlag}${swarmFlag} --agent manager --role manager --goal "${goal || "<填写本次任务目标>"}"\`.`,
     `2. Save shared architecture contracts via \`swarmctl note-set${projFlag}${swarmFlag} --agent manager --key contract --value "..."\`.`,
     `3. Batch-create disjoint file-ownership tasks (with \`depends_on\` for waves) in ONE call via \`swarmctl create${projFlag}${swarmFlag} --agent manager <<'JSON' ... JSON\`.`,
     `4. IMMEDIATELY STOP THIS TURN after creating tasks (0 quota burn). Tell the user the exact Chinese board name and how many Wave 1 tasks are ready so they can select that board and click "启动本波" on http://127.0.0.1:56432. NEVER loop or wait on inbox.`,
@@ -95,8 +95,8 @@ export function buildManagerCloseoutPrompt({ name = "manager-closeout", project,
   lines.push(
     `请按以下步骤处理：`,
     `1. 先运行 \`/opt/homebrew/bin/swarmctl join${baseFlags} --role manager && /opt/homebrew/bin/swarmctl status${baseFlags}\` 核对看板实时进度、剩余任务（review / blocked / todo）与共享说明。`,
-    `2. 严格聚焦既有目标收尾（全程禁止调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`，全部统一走 \`run_command\` + \`/opt/homebrew/bin/gbatch\`；查看截图/图片用 \`/opt/homebrew/bin/gbatch image <路径...>\` 本地离线 OCR 与视觉诊断）：`,
-    `   - 若有 review 任务，用 \`/opt/homebrew/bin/gbatch\`（read / refs / check / image）检查改动与校验结果，通过则执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，不通过则退回 \`--status todo\` 并写清修改点。`,
+    `2. 严格聚焦既有目标收尾（全程禁止调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`，读取/检索/符号定位/校验统一走 \`run_command\` + \`/opt/homebrew/bin/gbatch\`；单文件复杂引号/正则改码可用原生 \`multi_replace_file_content\` / \`replace_file_content\`，跨文件原子改动用 \`gbatch patch\`；查看截图用 \`/opt/homebrew/bin/gbatch image <路径...>\` 本地离线 OCR 与视觉诊断）：`,
+    `   - 若有 review 任务，用 \`/opt/homebrew/bin/gbatch\`（read / refs / sym / outline / check / image）检查改动与校验结果，通过则执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，不通过则退回 \`--status todo\` 并写清修改点。`,
     `   - 若有 blocked 任务或遗留收尾项，确认真实根因并就地收口、拆出最小修复项，或明确汇报需我拍板的阻塞点。`,
     `   - 若全部任务均已 done 且末项任务结果已包含完整 Gate 验证通过证据，直接做定向核查/抽验即可，无需盲目重跑耗时全仓大套件；发现缺口再补最小范围校验。`,
     `   - 严禁在既有目标之外临时发散新需求或 P2/P3 扩展项。`,
@@ -130,7 +130,7 @@ export function buildWorkerLaunchPrompt({
     if (cleanRole === "reviewer") {
       lines.push(
         `1. 先运行 \`/opt/homebrew/bin/swarmctl join${baseFlags} --role reviewer && /opt/homebrew/bin/swarmctl status${baseFlags}\` 查看待评审任务与共享说明；如果没有待评审项，直接回复并结束本轮。`,
-        `2. 全程禁止调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`，统一经 \`run_command\` 使用 \`/opt/homebrew/bin/gbatch\`（read / refs / check；查截图用 \`gbatch image <路径...>\`）检查改动与校验结果，确认通过后执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，如需退回则使用 \`--status todo\`。`,
+        `2. 全程禁止对代码/文本调用内置 \`view_file\`，禁止 \`grep_search\` / \`list_dir\` / \`find_by_name\` 与空探 \`list_mcp\`，统一经 \`run_command\` 使用 \`/opt/homebrew/bin/gbatch\`（read / refs / sym / outline / check；查截图用 \`gbatch image <路径...>\`）检查改动与校验结果，确认通过后执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，如需退回则使用 \`--status todo\`。`,
         `3. 若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
       );
     } else {
@@ -142,8 +142,8 @@ export function buildWorkerLaunchPrompt({
         `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明；如果输出包含 \`[SWARM_IDLE]\`，说明当前暂无可领任务，直接回复结束本轮即可。`,
         `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> <文件路径...>\` 登记要修改的文件。`,
         isolationRule,
-        `3. 严禁调用内置 \`view_file\` / \`grep_search\` / \`find_by_name\` / \`replace_file_content\` / \`write_to_file\`（避免云端上传与大仓检索超时）：代码阅读/检索/改码/校验全部统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / patch / check），查看截图或图片使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
-        `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把读/搜/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
+        `3. 严禁调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`（避免云端上传与大仓检索超时）：代码阅读/检索/符号定位/校验统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / sym / outline / check）；改码按形态选工具（单文件含引号/反斜杠/模板字符串/正则或多处改动优先用原生 \`multi_replace_file_content\` / \`replace_file_content\` / \`write_to_file\`，禁止写 \`python3 - <<'PY' .replace()\` 改码脚本；跨文件或须原子生效用 \`gbatch patch\`）；查看截图使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
+        `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把只读/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/sym/outline/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，不要空探 list_mcp（仅 Playwright UI 交互验收限用 1 次）。`,
         `4. 结单与独立审查铁律：${
           requireReview
             ? `【本看板已开启强制必审门禁】本地双门禁（测试 + 静态检查）全绿后，**严禁直接结单**！必须先派发内置只读审查子代理（传入任务 AC、改动文件/diff 与真实门禁退出码）拿到 \`VERDICT: PASS\`（若为 \`PASS_WITH_MINOR_FIXES\` 则原地修完 Minor 并复跑绿灯；严禁用本窗自审顶替），随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --review PASS --review-ref <子代理会话ID> --summary "<改动说明、验证退出码与审查结论>"\` 提交结单；缺少有效 \`--review\` / \`--review-ref\` 会被直接拒单（exit 1）。`

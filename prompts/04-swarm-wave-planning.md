@@ -9,7 +9,7 @@
 - 本次目标：`<需求描述或设计规格书路径>`
 
 【严格执行协议：Zero-MCP + Stop-on-Idle + write_scope 互斥】
-1. **全程禁止调用 `list_mcp`、`view_file`、`grep_search`、`list_dir`、`find_by_name`、`replace_file_content`、`write_to_file`**。代码勘察全部经 `run_command` 调用 `/opt/homebrew/bin/gbatch`（`read / refs / tree / image`）。
+1. **全程禁止调用 `list_mcp`、`view_file`（代码/文本）、`grep_search`、`list_dir`、`find_by_name`**。代码勘察全部经 `run_command` 调用 `/opt/homebrew/bin/gbatch`（`read / refs / tree / sym / outline / image`）。
 2. **深读后再拆解**：先用 1~2 轮 `gbatch` 确认涉及的模块边界、类型接口、共享文件（入口导出、共享状态、配置/翻译文件、共享回归测试）以及真实双门禁命令。
 3. **初始化看板与共享契约**：
    - 加入看板：
