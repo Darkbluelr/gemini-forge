@@ -8,7 +8,7 @@
 请按以下步骤执行并汇报真实命令输出（严禁口头声称通过）：
 
 1. **环境预检（只读）**：
-   - 检查 macOS 架构（Apple Silicon `/opt/homebrew` vs Intel `/usr/local`）、`python3`（>=3.10）、`node`（>=18）、`swiftc`、`rg`（若缺 `rg` 请提示安装 `brew install ripgrep`）。
+   - 检查 macOS 架构（Apple Silicon `/opt/homebrew` vs Intel `/usr/local`）、`python3`（>=3.10）、`node`（>=18）、`swiftc`、`rg`、`ast-grep`（若缺 `rg` / `ast-grep` 请提示安装 `brew install ripgrep ast-grep`）。
    - 检查是否已有既有 `config.json`，严禁覆盖我已配置的 API Key 或安全策略。
 
 2. **执行安装**：
@@ -20,7 +20,7 @@
      * `com.gemini-forge.dashboard` LaunchAgent（`http://127.0.0.1:56432`）
 
 3. **回归测试**：
-   - 运行 `python3 tests/test_gbatch.py`（确认 9/9 通过）。
+   - 运行 `python3 tests/test_gbatch.py`（确认核心 read/refs/sym/outline/patch/check 全部通过）。
    - 在已安装的 `swarm_mcp` 目录运行 `npm test`（确认全绿，且单测运行在隔离沙箱内，不触碰真实 Gemini.app）。
 
 4. **全链路体检**：

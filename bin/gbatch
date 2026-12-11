@@ -40,7 +40,6 @@ DEFAULT_IGNORES = (
     "package-lock.json",
     "yarn.lock",
     "Cargo.lock",
-    ".kortex/runtime",
 )
 
 RG_BIN = "/opt/homebrew/bin/rg" if Path("/opt/homebrew/bin/rg").is_file() else shutil.which("rg")

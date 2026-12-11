@@ -124,7 +124,7 @@ flowchart TB
     end
 
     subgraph FastCLI["零 MCP 本地 CLI 层 (/opt/homebrew/bin)"]
-        GBatch["gbatch<br/>read / refs / tree / patch / check"]
+        GBatch["gbatch<br/>read / refs / tree / sym / outline / patch / check"]
         GVision["gbatch image (gbatch-vision)<br/>离线 Apple Vision OCR + 像素诊断"]
         SwarmCTL["swarmctl<br/>claim / lock(跨看板防撞) / done / finish"]
     end
@@ -163,7 +163,7 @@ flowchart TB
 
 ### 方式 B：终端手动安装
 
-环境要求：macOS 13+（Apple Silicon / Intel）、Xcode Command Line Tools（`swiftc`）、Python 3.10+、Node.js 18+，建议安装 `ripgrep`（`brew install ripgrep`）。
+环境要求：macOS 13+（Apple Silicon / Intel）、Xcode Command Line Tools（`swiftc`）、Python 3.10+、Node.js 18+，建议安装 `ripgrep` 与 `ast-grep`（`brew install ripgrep ast-grep`，分别用于极速文本检索与多语言语法树级 `gbatch sym / outline`）。
 
 ```bash
 # 选项 1（轻量单窗主力，零常驻服务/零 UI 自动化）：
@@ -209,7 +209,7 @@ gemini-forge/
 ├── LICENSE                                     # MIT License
 ├── CONTRIBUTING.md                             # 贡献与安全脱敏规范
 ├── bin/
-│   ├── gbatch                                  # 零依赖 Python 3 批处理 CLI（read/refs/tree/patch/check/image）
+│   ├── gbatch                                  # 零依赖 Python 3 批处理 CLI（read/refs/tree/sym/outline/patch/check/image）
 │   └── gbatch-vision.swift                     # Apple 原生 Vision OCR + 视觉像素诊断源码
 ├── packages/
 │   ├── swarm-orchestrator/                     # 零 MCP 多窗编排器：swarmctl、实时看板、SwarmSupervisor、窗口启动器

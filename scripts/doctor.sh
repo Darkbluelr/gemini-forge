@@ -12,12 +12,14 @@ warn() { echo "  [WARN] $1"; WARN=$((WARN + 1)); }
 fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 
 echo "=== 1. 基础环境 ==="
-for cmd in python3 node swiftc rg; do
+for cmd in python3 node swiftc rg ast-grep; do
   if command -v "$cmd" >/dev/null 2>&1; then
     ok "$cmd -> $(command -v "$cmd")"
   else
     if [[ "$cmd" == "rg" ]]; then
       warn "未安装 ripgrep (rg)，建议 brew install ripgrep 以获得最佳检索速度"
+    elif [[ "$cmd" == "ast-grep" ]]; then
+      warn "未安装 ast-grep，gbatch sym / outline 将不可用（建议 brew install ast-grep）"
     else
       fail "缺少必需命令: $cmd"
     fi

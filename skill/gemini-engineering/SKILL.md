@@ -112,10 +112,11 @@ Execute non-trivial coding tasks as a 5-phase loop with **severity-based backtra
 </phase_5_cold_eye_audit_and_delivery>
 
 <subagent_and_cloud_boundary>
-- **Direct local execution**: Perform all local file reading, editing, builds, and test verification directly in this local session via `run_command` + `/opt/homebrew/bin/gbatch`.
-- **Built-in cloud subagents (STRICTLY NON-WRITING ONLY)**:
-  - Allowed ONLY for context-saving read-heavy summarization, public web research, or auxiliary brainstorming.
-  - **HARD PROHIBITION**: NEVER delegate any task that creates, edits, or writes local files, or runs local builds/tests, to built-in cloud subagents — they run in cloud isolation without local folder write access.
+- **Direct local execution**: Perform all local file reading, repo exploration, editing, builds, and test verification directly in this local session via `run_command` + `/opt/homebrew/bin/gbatch`.
+- **Built-in cloud subagents (NO LOCAL FILESYSTEM ACCESS)**:
+  - Built-in subagents run in an isolated cloud container with **ZERO access to your local macOS filesystem** (neither read nor write, even for Connected Folders).
+  - Allowed ONLY for summarizing text/docs/logs **pasted inline in the prompt**, independent inline diff review, public web research, or auxiliary brainstorming.
+  - **HARD PROHIBITION**: NEVER pass local paths (`/Users/...`, `/Volumes/...`) or delegate reading local files/repos, creating/editing files, or running local builds/tests to built-in cloud subagents — read locally first and inline any needed excerpt in the subagent prompt.
 - **Local Multi-Window Swarm (ONLY when the user explicitly asks to use `swarm`)**:
   - Use `/opt/homebrew/bin/swarmctl` via `run_command` (NEVER call `list_mcp` or old Swarm MCP tools; NEVER use `--swarm default`).
   - Before editing files, register locks via `swarmctl lock --project "<abs_path>" --swarm "<name>" --agent "<agent>" --task <id> <files...>`. Respect cross-board active lock conflicts (work on unlocked files first; only use `--allow-shared` after re-reading latest content via `gbatch read` for genuinely disjoint edits to shared files).
