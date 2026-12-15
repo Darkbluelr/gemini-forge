@@ -27,5 +27,5 @@
    - 运行 `./scripts/doctor.sh` 并汇总每项状态。
    - 若 `GeminiAXBridge` 尚未获得辅助功能授权，请给出 3 步开启指引（打开 `GeminiAXBridge.app` → 系统设置 → 隐私与安全性 → 辅助功能勾选）。
    - 若 Google 6 域名 TLS 检查存在 `[FAIL]`，明确提示我继续使用 `prompts/02-network-and-proxy-setup.md` 修复网络。
-   - 最后提醒我在 Gemini Desktop App 中上传 `skill/gemini-engineering.zip`、停用旧版冲突 Skill 与多余 MCP，并访问 `http://127.0.0.1:56432` 确认控制台在线。
+   - 最后提醒我在 Gemini Desktop App 中上传 `skill/gemini-engineering.zip`（如需多波次 DAG 架构规划，可一并上传 `skill/swarm-orchestrator.zip`）、停用旧版冲突 Skill 与多余自定义 MCP，并访问 `http://127.0.0.1:56432` 确认控制台在线。
 ```

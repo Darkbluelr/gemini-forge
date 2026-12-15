@@ -227,7 +227,9 @@ gemini-forge/
 │   └── gemini-log-audit.mjs                    # Gemini Desktop App 诊断日志流式分析器
 ├── skill/
 │   ├── gemini-engineering/SKILL.md             # 5 阶段工程交付与 gbatch 约束 Skill 源码
-│   └── gemini-engineering.zip                  # 可直接导入 Gemini App 的成品包
+│   ├── gemini-engineering.zip                  # 可直接导入 Gemini App 的成品包
+│   ├── swarm-orchestrator/SKILL.md             # 多波次写域互斥 Swarm DAG 首席架构师规划 Skill 源码
+│   └── swarm-orchestrator.zip                  # 可直接导入 Gemini App 的 Swarm 编排包
 ├── templates/
 │   ├── GEMINI-snippet.md                       # 仓库 GEMINI.md 与 Saved Info 模板
 │   ├── clash-mihomo-override.yaml              # Clash Verge Rev / Mihomo 稳态长连接覆写模板

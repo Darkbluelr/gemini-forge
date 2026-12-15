@@ -883,7 +883,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           `  Rule: You share the working tree with peer workers. Acquire \`swarmctl lock\` before editing shared files, and run only scoped checks (if \`.devbox/devbox.py\` exists, use \`devbox.py lint-files\` and do NOT run repo-wide \`devbox.py check --strict\` while peers are actively editing).`,
         ].join("\n");
     const reviewBlock = res.requireReview
-      ? `\nREVIEW GATE: REQUIRED (${res.requireReviewSource}) — Before \`swarmctl done --status done\`, you MUST invoke an external local-folder-capable Harness (e.g. Codex / Antigravity / Claude Code; NEVER built-in cloud subagents) in read-only review mode and pass \`--review PASS --review-ref <harness_session_or_job_id>\` (or \`PASS_WITH_MINOR_FIXES\` after fixing Minor items and re-running gates). Closeout without valid review credentials will be rejected (exit 1).`
+      ? `\nREVIEW GATE: REQUIRED (${res.requireReviewSource}) — Before \`swarmctl done --status done\`, you MUST invoke an enabled local-folder-capable external Harness (via its Skill / CLI / active protocol; NEVER built-in cloud subagents) in read-only review mode and pass \`--review PASS --review-ref <harness_session_or_job_id>\` (or \`PASS_WITH_MINOR_FIXES\` after fixing Minor items and re-running gates). Closeout without valid review credentials will be rejected (exit 1).`
       : "";
     emit(
       outPayload,
@@ -1088,7 +1088,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           `[SWARM_REVIEW_REQUIRED] Refused to mark #${preflight.id} "${preflight.title}" done (${preflight.reason}).`,
           `This board enforces independent read-only external Harness review before closeout (source=${preflight.policy.source}).`,
           `Required steps BEFORE re-running \`swarmctl done\`:`,
-          `  1. Invoke an external local-folder-capable Harness (e.g. Codex / Antigravity / Claude Code; NEVER built-in cloud subagents) in read-only mode with project path, task AC, scoped files/diff, and Gate A/B exit codes.`,
+          `  1. Invoke an enabled local-folder-capable external Harness (via its Skill / CLI / active protocol; NEVER built-in cloud subagents) in read-only mode with project path, task AC, scoped files/diff, and Gate A/B exit codes.`,
           `  2. Obtain VERDICT: PASS (or if PASS_WITH_MINOR_FIXES, fix Minor items locally and re-run Gate A/B).`,
           `  3. Re-run with --review PASS --review-ref <harness_session_or_job_id> (placeholders like self/none/inline are rejected).`,
         ].join("\n"),
@@ -1368,7 +1368,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           `[SWARM_REVIEW_REQUIRED] Refused to mark #${res.id} "${res.title}" done (${res.reason}).`,
           `This board enforces independent read-only external Harness review before closeout (source=${res.policy.source}).`,
           `Required steps BEFORE re-running \`swarmctl done\`:`,
-          `  1. Invoke an external local-folder-capable Harness (e.g. Codex / Antigravity / Claude Code; NEVER built-in cloud subagents) in read-only mode with project path, task AC, scoped files/diff, and Gate A/B exit codes.`,
+          `  1. Invoke an enabled local-folder-capable external Harness (via its Skill / CLI / active protocol; NEVER built-in cloud subagents) in read-only mode with project path, task AC, scoped files/diff, and Gate A/B exit codes.`,
           `  2. Obtain VERDICT: PASS (or if PASS_WITH_MINOR_FIXES, fix Minor items locally and re-run Gate A/B).`,
           `  3. Re-run with --review PASS --review-ref <harness_session_or_job_id> (placeholders like self/none/inline are rejected).`,
         ].join("\n"),

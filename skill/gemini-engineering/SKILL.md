@@ -27,10 +27,10 @@ Execute ALL high-frequency local coding actions through built-in `run_command` c
    - After editing, the NEXT call is one `gbatch check` / `gbatch batch` that verifies everything — never one call per check.
 4. **Parallel Compact Verification — NEVER split checks across many turns or poll `command_status` unnecessarily**:
    - Run independent read-only checks together in 1 turn: `gbatch check -c "<cmd1>" -c "<cmd2>"` (runs in **parallel by default** to stay under the ~10–13s synchronous cutoff and returns a noise-free failure digest; pass `--serial` only when a later command depends on an earlier one).
-5. **MCP — at most ONE `list_mcp` per chat, and only for external Harness review or real browser/UI verification**:
-   - Serena / context7 / delivery_mcp / swarm_mcp are NOT available here: never probe for them. Code navigation = `gbatch sym` / `outline` / `refs`; reads, patches, image OCR and checks go through `run_command` + `gbatch`.
-   - When independent code review (or heavy external delegation) is needed and a local-folder-capable external Harness MCP (e.g., Codex, Antigravity, Claude Code) is connected: call `list_mcp` once and run the review in read-only mode with the local project path (`cwd`). NEVER substitute built-in cloud subagents for code review.
-   - When a task needs interaction-level UI proof (does it render, does the click navigate) and a Playwright MCP is connected: call `list_mcp` once, then drive it via `execute_mcp`. `gbatch image` OCR cannot verify interaction.
+5. **External Harness & Optional Tools (Zero Cross-Skill Coupling)**:
+   - Serena / context7 / delivery_mcp / swarm_mcp are NOT available here: never probe for them (`NEVER call list_mcp`). Code navigation = `gbatch sym` / `outline` / `refs`; reads, patches, image OCR and checks go through `run_command` + `gbatch` (and `swarmctl` for Swarm).
+   - **Local External Harness**: For independent read-only code review, heavy delegation, or host-side files/commands blocked by Gemini's sandbox, invoke any locally available external Harness by following its installed Skill / CLI / active tool protocol — NEVER substitute built-in cloud subagents (`invoke_subagent`) for code review or local host operations.
+   - **Interactive Browser Proof**: When a task needs interaction-level UI proof (does it render, does the click navigate) and a browser automation tool is already available in the chat, drive it directly. `gbatch image` OCR cannot verify interaction.
 6. **Mixed One-Call Batch — collapse read → search → edit → verify into ONE tool call**:
    - `gbatch batch <<'JSON'` + `{"steps":[{"read":["a.ts:1-120","b.ts"]},{"refs":{"pattern":"useFoo","scope":"src"}},{"sym":{"names":["useFoo"],"scope":"src"}},{"outline":["src/foo.ts"]},{"run":"git status --short"},{"patch":[{"path":"a.ts","target":"...","replacement":"..."}]},{"check":["<scoped test>","<typecheck>"]}]}` + `JSON`.
    - Consecutive `read`/`refs`/`tree`/`run`/`sym`/`outline` steps execute **in parallel**; `patch` is an atomic barrier (0 files touched on mismatch); steps after a failed `patch`/`check` are skipped. Output stays in step order with `[BATCH_DONE ...]`.
@@ -39,6 +39,10 @@ Execute ALL high-frequency local coding actions through built-in `run_command` c
    - The desktop app runs every command through a serialized ~0.5s pre-spawn gate shared by ALL chats, so parallel `run_command` calls just queue one after another (plus extra gate cost each). Merge them into a single `gbatch batch` / `gbatch check` call instead.
 8. **Long commands — wait once, wait long**:
    - Use `WaitMsBeforeAsync: 10000` for builds/tests. If the command still goes to the background, call `command_status` with `WaitDurationSeconds: 45` (the maximum), and only call it again if it is still running. NEVER poll with short waits.
+9. **Batch Remote / SSH Tasks — NEVER split SSH diagnostics across many turns**:
+   - Every `run_command` renders a desktop confirmation card and costs a full model turn. When inspecting or operating on a remote host (`ssh` / `scp`), **NEVER** issue one tiny probe per turn (e.g., separate turns for process check, directory check, venv discovery, config read, and log tail).
+   - Pack **all** independent remote read-only checks (processes, GPU/memory, candidate paths/venvs, configs, log tails) — or atomic `scp` + remote syntax check + launch + initial PID/log check — into **ONE compound `ssh` heredoc** (`ssh <host> "powershell -NoProfile -Command -" <<'EOF' ... EOF` for Windows or `ssh <host> 'bash -s' <<'EOF' ... EOF` for Linux/macOS).
+   - For long-running remote training/jobs, avoid repeated 30–60s `ssh` status polling: use a sleep-and-check watcher inside a single `ssh` call (waiting via `command_status` with `WaitDurationSeconds=45`) or only re-probe when checking a real milestone.
 </tool_execution_protocol>
 
 <phase_state_machine>
@@ -114,9 +118,9 @@ Execute non-trivial coding tasks as a 5-phase loop with **severity-based backtra
 
 <subagent_and_cloud_boundary>
 - **Direct local execution**: Perform all local file reading, repo exploration, editing, builds, and test verification directly in this local session via `run_command` + `/opt/homebrew/bin/gbatch`.
-- **External Harness for Code Review**: Route any independent code review strictly through a local-folder-capable external Harness MCP (e.g., Codex, Antigravity, Claude Code) in read-only mode. NEVER use built-in cloud subagents for code review or diff audit.
+- **External Harness for Code Review**: Route any independent code review strictly through a locally available external Harness in read-only mode (following its installed Skill's protocol). NEVER use built-in cloud subagents for code review or diff audit.
 - **Built-in cloud subagents (NO LOCAL FILESYSTEM ACCESS & NO CODE REVIEW)**:
-  - Built-in subagents run in an isolated cloud container with **ZERO access to your local macOS filesystem** (neither read nor write, even for Connected Folders).
+  - Built-in subagents (`invoke_subagent`) run in an isolated cloud container with **ZERO access to your local macOS filesystem** (neither read nor write, even for Connected Folders).
   - Allowed ONLY for tasks needing NO local folder access (or at most tiny inline non-code context): public web research, auxiliary brainstorming, or summarizing short pasted non-code docs/logs.
   - **HARD PROHIBITION**: NEVER invoke built-in cloud subagents for code review / diff audit, and NEVER pass local paths (`/Users/...`, `/Volumes/...`) or delegate reading local files/repos, creating/editing files, or running local builds/tests to them.
 - **Local Multi-Window Swarm (ONLY when the user explicitly asks to use `swarm`)**:
