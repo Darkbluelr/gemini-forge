@@ -327,6 +327,14 @@ do {
     )
 }
 
+// 7. Multi-Gemini bundle & target_pid request parsing
+do {
+    check("MG-01 SafetyGuard recognizes primary Gemini bundle", SafetyGuard.isGeminiBundle("com.google.GeminiMacOS"), "expected true")
+    check("MG-02 SafetyGuard recognizes second Gemini bundle", SafetyGuard.isGeminiBundle("com.custom.gemini.second"), "expected true")
+    check("MG-03 SafetyGuard rejects unrelated bundle", !SafetyGuard.isGeminiBundle("com.apple.TextEdit"), "expected false")
+    check("MG-04 parseTargetPid reads int/string pid fields", ProcessMonitor.parseTargetPid(["pid": 30835]) == 30835 && ProcessMonitor.parseTargetPid(["target_pid": "48379"]) == 48379 && ProcessMonitor.parseTargetPid(["targetPid": 0]) == nil, "unexpected parseTargetPid result")
+}
+
 print("INPUT GUARD TESTS: \(passed) passed, \(failed) failed (total \(passed + failed))")
 if failed > 0 {
     exit(1)

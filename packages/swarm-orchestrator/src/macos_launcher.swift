@@ -20,6 +20,10 @@ import Foundation
 //   4. Preserves and restores the user's clipboard text via defer.
 
 let GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
+let KNOWN_GEMINI_BUNDLE_IDS: Set<String> = [
+    "com.google.geminimacos",
+    "com.custom.gemini.second",
+]
 let HARD_MAX_WORKERS = 5
 
 struct WorkerSpec: Decodable {
@@ -38,6 +42,25 @@ struct LaunchRequest: Decodable {
     let projectPath: String?
     let dryRun: Bool?
     let ignoreKeyboardGuard: Bool?
+    let targetPid: Int32?
+    let target_pid: Int32?
+    let targetBundleId: String?
+    let target_bundle_id: String?
+    let targetAppPath: String?
+    let target_app_path: String?
+
+    var effectiveTargetPid: Int32? {
+        if let p = targetPid ?? target_pid, p > 0 { return p }
+        return nil
+    }
+    var effectiveTargetBundleId: String? {
+        let s = (targetBundleId ?? target_bundle_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
+    var effectiveTargetAppPath: String? {
+        let s = (targetAppPath ?? target_app_path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
 }
 
 struct WorkerOutcome: Encodable {
@@ -52,12 +75,22 @@ struct WorkerOutcome: Encodable {
     let note: String?
 }
 
+struct GeminiInstanceInfo: Encodable {
+    let pid: Int32
+    let bundleId: String
+    let appName: String
+    let bundlePath: String
+    let frontmost: Bool
+}
+
 struct LaunchResponse: Encodable {
     let ok: Bool
     let code: String
     let message: String
     let accessibilityTrusted: Bool
     let geminiRunning: Bool
+    var geminiPid: Int32? = nil
+    var geminiAppName: String? = nil
     let returnedToPreviousChat: Bool
     let results: [WorkerOutcome]
 }
@@ -68,6 +101,8 @@ struct ProbeResponse: Encodable {
     let accessibilityTrusted: Bool
     let geminiRunning: Bool
     let geminiPid: Int32?
+    var geminiAppName: String? = nil
+    var geminiInstances: [GeminiInstanceInfo]? = nil
     let mainWindowTitle: String?
     let newChatMenuFound: Bool
     let pasteMenuFound: Bool
@@ -132,10 +167,75 @@ func isProcessSandboxed() -> Bool {
     return fn(getpid(), nil, 0) != 0
 }
 
-func findGeminiApp() -> NSRunningApplication? {
-    return NSWorkspace.shared.runningApplications.first {
-        $0.bundleIdentifier == GEMINI_BUNDLE_ID && $0.activationPolicy == .regular
+func isGeminiRunningApp(_ app: NSRunningApplication) -> Bool {
+    guard app.activationPolicy == .regular, !app.isTerminated else { return false }
+    let bid = (app.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if KNOWN_GEMINI_BUNDLE_IDS.contains(bid) || bid.hasPrefix("com.custom.gemini.") {
+        return true
     }
+    let localized = (app.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let execName = (app.executableURL?.lastPathComponent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let bundlePath = (app.bundleURL?.path ?? "").lowercased()
+    if (localized == "gemini" || execName == "gemini") && !bundlePath.contains(".appex") && !bundlePath.contains("/helpers/") {
+        return true
+    }
+    return false
+}
+
+func findAllGeminiApps() -> [NSRunningApplication] {
+    return NSWorkspace.shared.runningApplications
+        .filter { isGeminiRunningApp($0) }
+        .sorted { lhs, rhs in
+            let lPath = lhs.bundleURL?.path ?? ""
+            let rPath = rhs.bundleURL?.path ?? ""
+            if lPath != rPath { return lPath < rPath }
+            return lhs.processIdentifier < rhs.processIdentifier
+        }
+}
+
+func listGeminiInstancesInfo() -> [GeminiInstanceInfo] {
+    return findAllGeminiApps().map { app in
+        let bPath = app.bundleURL?.path ?? ""
+        let aName = app.bundleURL?.lastPathComponent ?? (app.localizedName ?? "Gemini")
+        return GeminiInstanceInfo(
+            pid: app.processIdentifier,
+            bundleId: app.bundleIdentifier ?? "",
+            appName: aName,
+            bundlePath: bPath,
+            frontmost: app.isActive
+        )
+    }
+}
+
+func findGeminiApp(
+    targetPid: Int32? = nil,
+    targetBundleId: String? = nil,
+    targetAppPath: String? = nil
+) -> NSRunningApplication? {
+    let all = findAllGeminiApps()
+    if let pid = targetPid, pid > 0 {
+        return all.first { $0.processIdentifier == pid }
+    }
+    if let rawPath = targetAppPath, !rawPath.isEmpty {
+        let wanted = normalizeFsPath(rawPath)
+        if let matched = all.first(where: { normalizeFsPath($0.bundleURL?.path ?? "") == wanted }) {
+            return matched
+        }
+        return nil
+    }
+    if let rawBid = targetBundleId, !rawBid.isEmpty {
+        if let matched = all.first(where: { ($0.bundleIdentifier ?? "").caseInsensitiveCompare(rawBid) == .orderedSame }) {
+            return matched
+        }
+        return nil
+    }
+    if let active = all.first(where: { $0.isActive }) {
+        return active
+    }
+    if let primary = all.first(where: { ($0.bundleIdentifier ?? "").caseInsensitiveCompare(GEMINI_BUNDLE_ID) == .orderedSame }) {
+        return primary
+    }
+    return all.first
 }
 
 func isGeminiFrontmost(_ expectedPid: pid_t? = nil) -> Bool {
@@ -151,27 +251,40 @@ func isGeminiFrontmost(_ expectedPid: pid_t? = nil) -> Bool {
                 return pid == wanted
             }
             if let running = NSRunningApplication(processIdentifier: pid) {
-                return running.bundleIdentifier == GEMINI_BUNDLE_ID
+                return isGeminiRunningApp(running)
             }
         }
     }
     RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-    return NSWorkspace.shared.frontmostApplication?.bundleIdentifier == GEMINI_BUNDLE_ID
+    if let front = NSWorkspace.shared.frontmostApplication {
+        if let wanted = expectedPid {
+            return front.processIdentifier == wanted
+        }
+        return isGeminiRunningApp(front)
+    }
+    return false
 }
 
 func activateGemini(_ app: NSRunningApplication, axApp: AXUIElement) {
-    // 1) Direct Accessibility frontmost + raise main window
+    // 1) Target this exact PID via AppKit + direct Accessibility frontmost + raise main window
+    _ = app.activate(options: [.activateIgnoringOtherApps])
     _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     if let win = findMainStandardWindow(axApp) {
         _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
     }
-    // 2) Official LaunchServices activation (handles macOS 14+ Cooperative Activation, hidden apps, and Spaces)
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    proc.arguments = ["-b", GEMINI_BUNDLE_ID]
-    try? proc.run()
-    proc.waitUntilExit()
-    // 3) Re-assert AX frontmost and raise the main chat window (not secondary windows like Usage Quota)
+    // 2) LaunchServices activation via exact .app path when unique on disk (handles Spaces/hidden windows cleanly for both Gemini.app & Gemini-2.app)
+    if let bPath = app.bundleURL?.path, !bPath.isEmpty {
+        let sameBundleCount = findAllGeminiApps().filter { ($0.bundleURL?.path ?? "") == bPath }.count
+        if sameBundleCount <= 1 {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = [bPath]
+            try? proc.run()
+            proc.waitUntilExit()
+        }
+    }
+    // 3) Re-assert exact PID activation + AX frontmost + raise main chat window
+    _ = app.activate(options: [.activateIgnoringOtherApps])
     _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     if let chatWin = findMainStandardWindow(axApp) {
         _ = AXUIElementPerformAction(chatWin, kAXRaiseAction as CFString)
@@ -986,13 +1099,16 @@ func ensureConnectedFolder(_ axApp: AXUIElement, win: AXUIElement, wantedBasenam
 }
 
 func runProbe() -> Never {
+    let allInstances = listGeminiInstancesInfo()
     if isProcessSandboxed() {
         emitJSON(ProbeResponse(
             ok: false,
             code: "SANDBOX_BLOCKED",
             accessibilityTrusted: false,
-            geminiRunning: findGeminiApp() != nil,
+            geminiRunning: !allInstances.isEmpty,
             geminiPid: findGeminiApp()?.processIdentifier,
+            geminiAppName: findGeminiApp()?.bundleURL?.lastPathComponent,
+            geminiInstances: allInstances,
             mainWindowTitle: nil,
             newChatMenuFound: false,
             pasteMenuFound: false,
@@ -1093,6 +1209,8 @@ func runProbe() -> Never {
         accessibilityTrusted: true,
         geminiRunning: true,
         geminiPid: app.processIdentifier,
+        geminiAppName: app.bundleURL?.lastPathComponent,
+        geminiInstances: allInstances,
         mainWindowTitle: mainWin.map { axString($0, kAXTitleAttribute) },
         newChatMenuFound: newChatMenu != nil,
         pasteMenuFound: pasteMenu != nil,
@@ -1188,13 +1306,23 @@ func performLaunch() -> (LaunchResponse, Int32) {
     }
 
     let trusted = AXIsProcessTrusted()
-    guard let app = findGeminiApp() else {
+    let hasExplicitTarget = (req.effectiveTargetPid != nil || req.effectiveTargetBundleId != nil || req.effectiveTargetAppPath != nil)
+    let anyGeminiRunning = !findAllGeminiApps().isEmpty
+    guard let app = findGeminiApp(
+        targetPid: req.effectiveTargetPid,
+        targetBundleId: req.effectiveTargetBundleId,
+        targetAppPath: req.effectiveTargetAppPath
+    ) else {
+        let code = (hasExplicitTarget && anyGeminiRunning) ? "TARGET_GEMINI_NOT_RUNNING" : "GEMINI_NOT_RUNNING"
+        let message = (hasExplicitTarget && anyGeminiRunning)
+            ? "Specified target Gemini instance (pid=\(req.effectiveTargetPid.map(String.init) ?? "auto")) is not running."
+            : "Gemini.app (com.google.GeminiMacOS) is not running."
         return (LaunchResponse(
             ok: false,
-            code: "GEMINI_NOT_RUNNING",
-            message: "Gemini.app (com.google.GeminiMacOS) is not running.",
+            code: code,
+            message: message,
             accessibilityTrusted: trusted,
-            geminiRunning: false,
+            geminiRunning: anyGeminiRunning,
             returnedToPreviousChat: false,
             results: []
         ), 1)
@@ -1402,7 +1530,7 @@ func isKeyboardActiveForLaunch(graceSeconds: TimeInterval = 5.0) -> Bool {
     var pendingRenames: [PendingRename] = []
 
     for (idx, worker) in req.workers.enumerated() {
-        guard isGeminiFrontmost() else {
+        guard isGeminiFrontmost(app.processIdentifier) else {
             outcomes.append(WorkerOutcome(
                 name: worker.name,
                 status: "aborted",
@@ -1768,6 +1896,8 @@ func isKeyboardActiveForLaunch(graceSeconds: TimeInterval = 5.0) -> Bool {
             : "Completed with partial/failed worker launches; see results.",
         accessibilityTrusted: true,
         geminiRunning: true,
+        geminiPid: app.processIdentifier,
+        geminiAppName: app.bundleURL?.lastPathComponent,
         returnedToPreviousChat: returned,
         results: outcomes
     ), allOk ? 0 : 1)

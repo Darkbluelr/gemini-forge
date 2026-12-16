@@ -44,7 +44,9 @@ func isEligibleTargetApp(_ app: NSRunningApplication, matching name: String) -> 
     let localized = (app.localizedName ?? "").lowercased()
     let bundleId = (app.bundleIdentifier ?? "").lowercased()
     let execName = (app.executableURL?.lastPathComponent ?? "").lowercased()
-    guard localized == target || bundleId == target || execName == target else { return false }
+    let matchesName = (localized == target || bundleId == target || execName == target)
+    let matchesGeminiFamily = (target == "gemini" || target == "com.google.geminimacos") && SafetyGuard.isGeminiBundle(bundleId)
+    guard matchesName || matchesGeminiFamily else { return false }
     return !isBackgroundPluginOrHelperApp(app, explicitTarget: target)
 }
 
@@ -331,6 +333,17 @@ final class ProcessMonitor {
         return Array(watchers.keys).sorted()
     }
 
+    static func parseTargetPid(_ body: [String: Any]) -> pid_t? {
+        for key in ["pid", "target_pid", "targetPid"] {
+            if let v = body[key] as? Int, v > 0 { return pid_t(v) }
+            if let v = body[key] as? NSNumber, v.intValue > 0 { return pid_t(v.intValue) }
+            if let s = body[key] as? String, let v = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)), v > 0 {
+                return pid_t(v)
+            }
+        }
+        return nil
+    }
+
     private func primaryWatcher() -> AppWatcher? {
         watchersLock.lock()
         defer { watchersLock.unlock() }
@@ -343,6 +356,48 @@ final class ProcessMonitor {
                 return lhs.app.processIdentifier > rhs.app.processIdentifier
             }
             .first
+    }
+
+    private func watcherFor(targetPid: pid_t?) -> AppWatcher? {
+        guard let pid = targetPid else { return primaryWatcher() }
+        watchersLock.lock()
+        let exact = watchers[pid]
+        watchersLock.unlock()
+        if let w = exact, !w.app.isTerminated {
+            return w
+        }
+        return nil
+    }
+
+    private func attachedInstancesPayload() -> [[String: Any]] {
+        watchersLock.lock()
+        let activeWatchers = watchers.values.filter { !$0.app.isTerminated }
+        watchersLock.unlock()
+        return activeWatchers
+            .sorted { lhs, rhs in
+                let lReg = (lhs.app.activationPolicy == .regular)
+                let rReg = (rhs.app.activationPolicy == .regular)
+                if lReg != rReg { return lReg }
+                let lPath = lhs.app.bundleURL?.path ?? ""
+                let rPath = rhs.app.bundleURL?.path ?? ""
+                if lPath != rPath { return lPath < rPath }
+                return lhs.app.processIdentifier < rhs.app.processIdentifier
+            }
+            .map { w in
+                let snap = w.snapshotUI()
+                let bundlePath = w.app.bundleURL?.path ?? ""
+                let appName = w.app.bundleURL?.lastPathComponent ?? (w.app.localizedName ?? config.appName)
+                return [
+                    "pid": Int(w.pid),
+                    "bundle_id": w.app.bundleIdentifier ?? "",
+                    "bundle_path": bundlePath,
+                    "app_name": appName,
+                    "localized_name": w.app.localizedName ?? config.appName,
+                    "frontmost": w.app.isActive,
+                    "open_title": String(snap.currentOpenTitle.prefix(120)),
+                    "open_conversation_id": snap.currentOpenId ?? ""
+                ]
+            }
     }
 
     private func parseBoolArg(_ body: [String: Any], key: String, defaultVal: Bool) -> Bool {
@@ -363,6 +418,7 @@ final class ProcessMonitor {
                 "pid": Int(ProcessInfo.processInfo.processIdentifier),
                 "authorized": AXIsProcessTrusted(),
                 "attached_pids": attachedPIDs.map { Int($0) },
+                "attached_instances": attachedInstancesPayload(),
                 "target_app": config.appName,
                 "launcher_lock_active": SwarmLauncherLock.isActive(),
                 "external_supervisor_active": ExternalSupervisorLease.isActive(),
@@ -373,7 +429,17 @@ final class ProcessMonitor {
         guard AXIsProcessTrusted() else {
             return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "accessibility_not_authorized"])
         }
-        guard let watcher = primaryWatcher() else {
+        let requestedPid = Self.parseTargetPid(body)
+        let resolvedWatcher = watcherFor(targetPid: requestedPid)
+        if let wantedPid = requestedPid, resolvedWatcher == nil {
+            return BridgeResponse(statusCode: 503, body: [
+                "ok": false,
+                "error": "target_pid_not_attached",
+                "target_pid": Int(wantedPid),
+                "attached_pids": attachedPIDs.map { Int($0) }
+            ])
+        }
+        guard let watcher = resolvedWatcher else {
             return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "target_app_not_attached"])
         }
 

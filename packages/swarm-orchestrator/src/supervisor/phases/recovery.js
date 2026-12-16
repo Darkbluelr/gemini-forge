@@ -292,13 +292,19 @@ export async function launchHandoverWorker(
     const proj = preState.project || project;
     const sw = preState.swarm || swarm;
     const ops = ctx.store.readBoardOps(proj, sw);
+    const boardBridge = typeof ctx.resolveBoardBridgeContext === "function"
+      ? ctx.resolveBoardBridgeContext(ops, sidebarEntries)
+      : { targetPid: null, targetBundleId: null, targetAppPath: null, bound: false, missing: false, sidebarEntries, sidebarPartial: false };
+    if (boardBridge.missing) {
+      return { ok: false, skipped: "target_gemini_not_running", workerName: null, taskReleased: false, unlockedCount: 0 };
+    }
     const recent = [...readRecentReservations(proj, sw), ...(ops.spawnedNames || [])];
     // Compute nextName BEFORE releasing/reserving the task so we can atomically reserve it for nextName
     const nextName = boardPolicy.nextFreshWorkerName(preState, {
       role: "worker",
       swarm: sw,
       reservedNames: recent,
-      sidebarEntries,
+      sidebarEntries: boardBridge.sidebarEntries,
       ops,
     });
 
@@ -317,6 +323,9 @@ export async function launchHandoverWorker(
       ignoreKeyboardGuard: Boolean(ignoreKeyboardGuard),
       requireReview: isReviewRequired(preState),
       isolationMode: isolationPolicy(preState).mode,
+      targetPid: boardBridge.targetPid,
+      targetBundleId: boardBridge.targetBundleId,
+      targetAppPath: boardBridge.targetAppPath,
     });
 
     const doneAt = Date.now();
@@ -397,6 +406,7 @@ export async function runRecoveryPhase(
     loadedBoards,
     sidebarEntries,
     sidebarPartial,
+    sidebarByPid = null,
     nowMs,
     force,
     canLaunchForeground,
@@ -450,9 +460,16 @@ export async function runRecoveryPhase(
 
     const bKey = boardKey(proj, sw);
     const ops = ctx.store.readBoardOps(proj, sw);
+    const boardBridge = typeof ctx.resolveBoardBridgeContext === "function"
+      ? ctx.resolveBoardBridgeContext(ops, sidebarEntries, sidebarByPid)
+      : { targetPid: null, targetBundleId: null, targetAppPath: null, bound: false, missing: false, sidebarEntries, sidebarPartial };
+    if (boardBridge.missing) continue;
+    const boardSidebarEntries = boardBridge.sidebarEntries;
+    const boardSidebarPartial = boardBridge.sidebarPartial;
+    const targetPid = boardBridge.targetPid;
     const poisonedSet = new Set((ops.poisonedConversations || []).map((x) => x.toLowerCase()));
     const knownWorkers = boardPolicy.getKnownWorkers(state);
-    const boardHasStreamingChat = sidebarMatcher.sidebarHasStreamingForBoard(sidebarEntries, state, ops, knownWorkers);
+    const boardHasStreamingChat = sidebarMatcher.sidebarHasStreamingForBoard(boardSidebarEntries, state, ops, knownWorkers);
     const inProgTasks = (state.tasks || []).filter((t) => t.status === "in_progress" && String(t.assignee || "").trim());
 
     for (const task of inProgTasks) {
@@ -473,7 +490,7 @@ export async function runRecoveryPhase(
         continue;
       }
 
-      const rawMatch = sidebarMatcher.matchSidebarForAssignee(sidebarEntries, task.assignee, ops.conversationIdByAgent);
+      const rawMatch = sidebarMatcher.matchSidebarForAssignee(boardSidebarEntries, task.assignee, ops.conversationIdByAgent);
       let { entry, matchType, matchedBy, offscreenMappedId } = extractSidebarMatch(rawMatch, task.assignee, ops.conversationIdByAgent);
 
       // Never hijack a conversation ID that is already mapped to a different agent on this board
@@ -554,7 +571,7 @@ export async function runRecoveryPhase(
         if (!force && nowMs - effMoved < Math.min(ctx.config.staleSilenceMinutes, 10) * 60_000) continue;
 
         const candidates = sidebarMatcher.findRenamedBlueDotCandidates(
-          sidebarEntries,
+          boardSidebarEntries,
           sw,
           ops.conversationIdByAgent,
           4,
@@ -567,6 +584,7 @@ export async function runRecoveryPhase(
             force,
             returnToPrevious: true,
             allowScroll: false,
+            targetPid,
           });
           if (!candInsp?.ok) {
             if (candInsp?.busy) {
@@ -599,18 +617,18 @@ export async function runRecoveryPhase(
         if (!force && !isMappedIdOffscreen && !pastStaleSilence) continue;
 
         const prevMiss = ctx.missingStreaks.get(trackKey) || { count: 0, partialCount: 0, firstAt: nowMs };
-        const nextMiss = sidebarPartial
+        const nextMiss = boardSidebarPartial
           ? { count: prevMiss.count, partialCount: prevMiss.partialCount + 1, firstAt: prevMiss.firstAt }
           : { count: prevMiss.count + 1, partialCount: prevMiss.partialCount, firstAt: prevMiss.firstAt };
         ctx.missingStreaks.set(trackKey, nextMiss);
         // P0-2: Do NOT permanently skip when sidebarPartial=true; require 3 consecutive partial hits OR 3 non-partial misses
-        const hitThreshold = sidebarPartial ? nextMiss.partialCount >= 3 : nextMiss.count >= 3;
+        const hitThreshold = boardSidebarPartial ? nextMiss.partialCount >= 3 : nextMiss.count >= 3;
         if (!force && !hitThreshold) continue;
 
         // Full-scroll sidebar verification
         let deepVerifiedMissing = true;
         try {
-          const deepSb = await ctx.bridge.listSidebar({ allowScroll: true });
+          const deepSb = await ctx.bridge.listSidebar({ allowScroll: true, targetPid });
           if (!deepSb?.ok || !Array.isArray(deepSb.entries)) {
             // Fail-closed: never emit false missing-worker alarms when deep sidebar verification fails/times out
             continue;
@@ -747,6 +765,7 @@ export async function runRecoveryPhase(
         force,
         returnToPrevious: true,
         allowScroll: foundViaDeepScroll,
+        targetPid,
       }));
       if (!insp?.ok) {
         if (insp?.busy) {
@@ -1039,6 +1058,7 @@ export async function runRecoveryPhase(
           text: replyText,
           force,
           returnToPrevious: true,
+          targetPid,
         });
         if (sent?.ok) {
           ctx.store.clearCardsFor({ project: proj, swarm: sw, taskId: task.id });
@@ -1169,6 +1189,7 @@ export async function runRecoveryPhase(
             text: nudgeText,
             force,
             returnToPrevious: true,
+            targetPid,
           });
           const nextNudgeCount = totalNudges + 1;
           if (nudged?.ok) {

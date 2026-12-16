@@ -3,6 +3,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { normalizeTargetGemini } from "../launcher.js";
 import { swarmHome } from "../store.js";
 import { MAX_CASE_BYTES } from "./constants.js";
 
@@ -171,6 +172,7 @@ export class SupervisorCaseStore {
       pendingLaunches: Array.isArray(base.pendingLaunches) ? base.pendingLaunches : [],
       completedNotifiedAt: base.completedNotifiedAt ?? null,
       managerCapEscalated: Boolean(base.managerCapEscalated),
+      targetGemini: normalizeTargetGemini(base.targetGemini),
     };
   }
 
@@ -190,6 +192,7 @@ export class SupervisorCaseStore {
       poisonedConversations: [...new Set((ops.poisonedConversations || []).map((x) => String(x)))].slice(-40),
       conversationIdByAgent: Object.fromEntries(convEntries),
       pendingLaunches: pending,
+      targetGemini: normalizeTargetGemini(ops.targetGemini),
       updatedAt: new Date().toISOString(),
     };
     atomicWriteJson(this.boardOpsPath(project, swarm), cleaned);

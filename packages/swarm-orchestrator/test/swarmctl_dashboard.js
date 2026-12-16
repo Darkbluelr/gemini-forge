@@ -737,6 +737,103 @@ try {
     }
   }
 
+  // ---- Multi-Gemini instance detection, per-board binding, /api/launch targeting & Supervisor routing ----
+  {
+    const multiLaunchCalls = [];
+    let currentInstances = [
+      { pid: 48379, bundleId: "com.google.GeminiMacOS", bundlePath: "/Applications/Gemini.app", appName: "Gemini.app", localizedName: "Gemini", frontmost: false, openTitle: "Kortex" },
+      { pid: 30835, bundleId: "com.custom.gemini.second", bundlePath: "/Applications/Gemini-2.app", appName: "Gemini-2.app", localizedName: "Gemini", frontmost: true, openTitle: "Wavec" },
+    ];
+    const srvInfo3 = await createDashboardServer({
+      port: 0,
+      enableWatcher: false,
+      enableSupervisor: false,
+      detectGeminiInstancesFn: async () => currentInstances,
+      launchFn: async (opts) => {
+        multiLaunchCalls.push(opts);
+        return {
+          ok: true,
+          code: "OK",
+          message: "Launched on selected Gemini",
+          geminiPid: opts.targetPid || 48379,
+          geminiAppName: opts.targetPid === 30835 ? "Gemini-2.app" : "Gemini.app",
+          returnedToPreviousChat: true,
+          results: opts.workers.map((w) => ({
+            name: w.name,
+            status: "launched",
+            taskModeConfirmed: true,
+            connectedFolderDetected: true,
+            pasted: true,
+            submitted: true,
+          })),
+        };
+      },
+    });
+    await new Promise((r) => srvInfo3.server.listen(0, "127.0.0.1", r));
+    const addr = srvInfo3.server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      await ctl(["join", "--project", proj, "--swarm", "multi-gemini-board", "--agent", "mgr", "--role", "manager", "--goal", "Multi-Gemini routing"]);
+      await ctl(["create", "--project", proj, "--swarm", "multi-gemini-board", "--agent", "mgr", "--title", "Task on Gemini-2"]);
+
+      const listRes = await (await fetch(`${baseUrl}/api/gemini-instances?swarm=multi-gemini-board&project=${encodeURIComponent(proj)}`)).json();
+      assert.equal(listRes.ok, true);
+      assert.equal(listRes.instances.length, 2);
+      assert.equal(listRes.savedTarget, null);
+
+      const bindRes = await fetch(`${baseUrl}/api/board/target-gemini`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: baseUrl, "x-swarm-token": srvInfo3.csrfToken },
+        body: JSON.stringify({
+          swarm: "multi-gemini-board",
+          project: proj,
+          targetGemini: currentInstances[1],
+        }),
+      });
+      assert.equal(bindRes.status, 200);
+      const bindJson = await bindRes.json();
+      assert.equal(bindJson.targetGemini.pid, 30835);
+      assert.equal(bindJson.resolved.targetAppPath, "/Applications/Gemini-2.app");
+
+      const launchRes = await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: baseUrl, "x-swarm-token": srvInfo3.csrfToken },
+        body: JSON.stringify({ swarm: "multi-gemini-board", project: proj, role: "worker", count: 1 }),
+      });
+      assert.equal(launchRes.status, 200);
+      const launchJson = await launchRes.json();
+      assert.equal(launchJson.geminiPid, 30835);
+      assert.equal(multiLaunchCalls.length, 1);
+      assert.equal(multiLaunchCalls[0].targetPid, 30835);
+      assert.equal(multiLaunchCalls[0].targetAppPath, "/Applications/Gemini-2.app");
+
+      // Verify Supervisor routes /sidebar and resolveBoardBridgeContext to PID 30835
+      srvInfo3.supervisor.lastLiveGeminiInstances = currentInstances;
+      const opsSaved = srvInfo3.supervisor.store.readBoardOps(proj, "multi-gemini-board");
+      const sbByPid = new Map([
+        [48379, { entries: [{ id: "c_g1", title: "Wrong Gemini 1", is_in_progress: true }], partial: false }],
+        [30835, { entries: [{ id: "c_g2", title: "Gemini-2 Worker", is_in_progress: true }], partial: false }],
+      ]);
+      const ctx30835 = srvInfo3.supervisor.resolveBoardBridgeContext(opsSaved, [], sbByPid);
+      assert.equal(ctx30835.targetPid, 30835);
+      assert.equal(ctx30835.sidebarEntries[0].id, "c_g2");
+
+      // Fail-closed: if Gemini-2.app closes, /api/launch refuses to launch into Gemini.app!
+      currentInstances = [currentInstances[0]];
+      const missingLaunch = await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: baseUrl, "x-swarm-token": srvInfo3.csrfToken },
+        body: JSON.stringify({ swarm: "multi-gemini-board", project: proj, role: "worker", count: 1 }),
+      });
+      assert.equal(missingLaunch.status, 422);
+      const missingJson = await missingLaunch.json();
+      assert.equal(missingJson.code, "TARGET_GEMINI_NOT_RUNNING");
+      assert.equal(multiLaunchCalls.length, 1, "must fail-closed instead of launching on wrong Gemini");
+    } finally {
+      srvInfo3.server.close();
+    }
+  }
+
   console.log("swarmctl & dashboard launch tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

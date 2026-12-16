@@ -6,6 +6,8 @@ import { isolationPolicy } from "../board.js";
 import {
   launchDesktopWorkers,
   launchManagerCloseoutWindow,
+  normalizeBridgeAttachedInstances,
+  resolveTargetGeminiSpec,
 } from "../launcher.js";
 import { DEFAULT_AX_CONFIG_PATH } from "./constants.js";
 import { loadSupervisorConfig, saveSupervisorOverride } from "./config.js";
@@ -87,7 +89,11 @@ export class SwarmSupervisor {
     this.lastScanAt = null;
     this.lastError = null;
     this.lastBridgeHealth = { ok: false, authorized: false, error: "not_checked" };
+    this.lastLiveGeminiInstances = [];
     this.lastSidebarEntries = [];
+    this.lastDefaultSidebarPid = null;
+    this.lastDefaultSidebarPartial = false;
+    this.lastSidebarByPid = new Map();
     this.lastSidebarAt = 0;
     this.lastSlots = { globalActive: 0, maxGlobal: this.config.maxGlobalWorkers, perBoard: {} };
     this.lastBoardStates = [];
@@ -173,14 +179,53 @@ export class SwarmSupervisor {
     }
   }
 
+  resolveBoardBridgeContext(ops, fallbackSidebar = this.lastSidebarEntries, sidebarByPid = this.lastSidebarByPid) {
+    const spec = resolveTargetGeminiSpec(ops?.targetGemini, this.lastLiveGeminiInstances || []);
+    if (!spec.bound) {
+      return {
+        targetPid: null,
+        targetBundleId: null,
+        targetAppPath: null,
+        bound: false,
+        missing: false,
+        sidebarEntries: Array.isArray(fallbackSidebar) ? fallbackSidebar : [],
+        sidebarPartial: Boolean(this.lastDefaultSidebarPartial),
+      };
+    }
+    if (spec.missing) {
+      return {
+        targetPid: spec.targetPid || null,
+        targetBundleId: spec.targetBundleId || null,
+        targetAppPath: spec.targetAppPath || null,
+        bound: true,
+        missing: true,
+        sidebarEntries: [],
+        sidebarPartial: false,
+      };
+    }
+    const map = sidebarByPid instanceof Map ? sidebarByPid : this.lastSidebarByPid;
+    const hit = map?.get(spec.targetPid);
+    return {
+      targetPid: spec.targetPid,
+      targetBundleId: spec.targetBundleId || null,
+      targetAppPath: spec.targetAppPath || null,
+      bound: true,
+      missing: false,
+      sidebarEntries: hit ? hit.entries : (Array.isArray(fallbackSidebar) ? fallbackSidebar : []),
+      sidebarPartial: hit ? Boolean(hit.partial) : Boolean(this.lastDefaultSidebarPartial),
+    };
+  }
+
   getBoardRuntimeStatus(project, swarm, state, nowMs = Date.now()) {
-    const sidebarFresh = Array.isArray(this.lastSidebarEntries)
+    const ops = this.store.readBoardOps(project || null, swarm || "default");
+    const boardBridge = this.resolveBoardBridgeContext(ops);
+    const sidebarFresh = !boardBridge.missing
+      && Array.isArray(boardBridge.sidebarEntries)
       && this.lastSidebarAt > 0
       && nowMs - this.lastSidebarAt < 60_000
       && Boolean(this.lastBridgeHealth?.ok && this.lastBridgeHealth?.authorized);
-    const ops = this.store.readBoardOps(project || null, swarm || "default");
     return boardPolicy.classifyBoardInProgressTasks(state, {
-      sidebarEntries: sidebarFresh ? this.lastSidebarEntries : [],
+      sidebarEntries: sidebarFresh ? boardBridge.sidebarEntries : [],
       sidebarFresh,
       ops,
       nowMs,
@@ -188,19 +233,21 @@ export class SwarmSupervisor {
   }
 
   getBoardLiveAgents(project, swarm, state, nowMs = Date.now()) {
-    const sidebarFresh = Array.isArray(this.lastSidebarEntries)
+    const ops = this.store.readBoardOps(project || null, swarm || "default");
+    const boardBridge = this.resolveBoardBridgeContext(ops);
+    const sidebarFresh = !boardBridge.missing
+      && Array.isArray(boardBridge.sidebarEntries)
       && this.lastSidebarAt > 0
       && nowMs - this.lastSidebarAt < 60_000
       && Boolean(this.lastBridgeHealth?.ok && this.lastBridgeHealth?.authorized);
     const streamingAgents = new Set();
     if (!sidebarFresh || !state?.agents) return { sidebarFresh, streamingAgents };
-    const ops = this.store.readBoardOps(project || null, swarm || "default");
     const convMap = ops?.conversationIdByAgent || {};
     const genericNames = new Set(["manager", "worker", "reviewer", "agent", "assistant"]);
     for (const name of Object.keys(state.agents)) {
       const mappedId = convMap?.[name] || convMap?.[name.toLowerCase()];
       if (genericNames.has(name.toLowerCase()) && !mappedId) continue;
-      const { entry } = matchSidebarForAssignee(this.lastSidebarEntries, name, convMap);
+      const { entry } = matchSidebarForAssignee(boardBridge.sidebarEntries, name, convMap);
       if (entry?.is_in_progress) streamingAgents.add(name);
     }
     return { sidebarFresh, streamingAgents };
@@ -317,12 +364,18 @@ export class SwarmSupervisor {
         return { ok: true, message: "已忽略该提醒卡片" };
       }
       if (actionType === "reply_continue") {
+        const ops = card.swarm ? this.store.readBoardOps(card.project || null, card.swarm || "default") : null;
+        const boardBridge = ops ? this.resolveBoardBridgeContext(ops) : { targetPid: null, missing: false };
+        if (boardBridge.missing) {
+          return { ok: false, error: "target_gemini_not_running", message: "当前看板绑定的目标 Gemini 实例未运行。" };
+        }
         const r = await this.bridge.sendReply({
           conversationId: card.conversationId,
           title: card.assignee,
           text: "请按当前方案继续完成剩余步骤并验证后提交 swarmctl done。",
           force: true,
           returnToPrevious: true,
+          targetPid: boardBridge.targetPid,
         });
         if (r.ok) {
           this.store.dismissCard(cardId);
@@ -484,9 +537,11 @@ export class SwarmSupervisor {
       const health = await this.bridge.health();
       this.lastBridgeHealth = health;
       const bridgeReady = Boolean(health?.ok && health?.authorized);
+      this.lastLiveGeminiInstances = bridgeReady ? normalizeBridgeAttachedInstances(health) : [];
 
       if (!this.config.enabled) {
         this.store.writeLease(false);
+        this.lastSidebarByPid = new Map();
         await this._refreshBoardSummariesOnly([]);
         return { ok: true, skipped: "disabled" };
       }
@@ -501,13 +556,21 @@ export class SwarmSupervisor {
       let userInteracting = false;
       let keyboardActive = false;
       let idleSeconds = 999;
+      const sidebarByPid = new Map();
+      let defaultSidebarPid = null;
       if (bridgeReady) {
         const sb = await this.bridge.listSidebar({ allowScroll: false });
         if (sb?.ok && Array.isArray(sb.entries)) {
           sidebarOk = true;
           sidebarPartial = Boolean(sb.sidebar_partial);
           sidebarEntries = sb.entries;
+          defaultSidebarPid = Number(sb.gemini_pid) || this.lastLiveGeminiInstances[0]?.pid || null;
+          if (defaultSidebarPid) {
+            sidebarByPid.set(defaultSidebarPid, { entries: sb.entries, partial: sidebarPartial });
+          }
           this.lastSidebarEntries = sb.entries;
+          this.lastDefaultSidebarPid = defaultSidebarPid;
+          this.lastDefaultSidebarPartial = sidebarPartial;
           this.lastSidebarAt = Date.now();
           userInteracting = Boolean(sb.user_interacting);
           keyboardActive = Boolean(sb.keyboard_active);
@@ -531,6 +594,27 @@ export class SwarmSupervisor {
         }
       }
 
+      // Fetch sidebars for any additional bound Gemini instances referenced by active managed boards
+      if (bridgeReady && sidebarOk) {
+        for (const { state, ops } of loadedBoards) {
+          if (!state || state.finishedAt || !ops?.targetGemini) continue;
+          const proj = state.project || null;
+          const sw = state.swarm || "default";
+          if (!this.isBoardManaged(proj, sw)) continue;
+          const spec = resolveTargetGeminiSpec(ops.targetGemini, this.lastLiveGeminiInstances);
+          if (!spec.missing && spec.targetPid && !sidebarByPid.has(spec.targetPid)) {
+            const extraSb = await this.bridge.listSidebar({ allowScroll: false, targetPid: spec.targetPid });
+            if (extraSb?.ok && Array.isArray(extraSb.entries)) {
+              sidebarByPid.set(spec.targetPid, {
+                entries: extraSb.entries,
+                partial: Boolean(extraSb.sidebar_partial),
+              });
+            }
+          }
+        }
+      }
+      this.lastSidebarByPid = sidebarByPid;
+
       // Prune tracking Maps when tasks leave in_progress so memory stays bounded
       this._pruneTrackingMaps(loadedBoards, nowMs);
 
@@ -550,10 +634,12 @@ export class SwarmSupervisor {
       this.lastConflicts = allConflicts.slice(0, 12);
 
       // Auto-prune stale decision cards whose task is no longer in_progress or whose board finished
-      this._pruneStaleCards(loadedBoards, sidebarOk ? sidebarEntries : null);
+      this._pruneStaleCards(loadedBoards, sidebarOk ? sidebarEntries : null, sidebarByPid);
 
       // P0-6: Compute accurate global & per-board concurrency slots ONLY counting managed, non-temp, non-stale boards
-      const sidebarStreamingCount = sidebarEntries.filter((e) => e.is_in_progress).length;
+      const sidebarStreamingCount = sidebarByPid.size > 0
+        ? [...sidebarByPid.values()].reduce((acc, item) => acc + item.entries.filter((e) => e.is_in_progress).length, 0)
+        : sidebarEntries.filter((e) => e.is_in_progress).length;
       const maxBoardAgeHours = Number(this.config.maxBoardAgeHours ?? 6);
       let managedBoardInProgressTotal = 0;
       const perBoardActive = {};
@@ -635,6 +721,7 @@ export class SwarmSupervisor {
         loadedBoards,
         sidebarEntries,
         sidebarPartial,
+        sidebarByPid,
         nowMs,
         force,
         canLaunchForeground,
@@ -648,6 +735,7 @@ export class SwarmSupervisor {
       const phaseB = await runWaveRelayPhase(this, {
         loadedBoards,
         sidebarEntries,
+        sidebarByPid,
         perBoardActive,
         perBoardPending,
         nowMs,
@@ -664,6 +752,7 @@ export class SwarmSupervisor {
         const phaseC = await runCloseoutPhase(this, {
           loadedBoards,
           sidebarEntries,
+          sidebarByPid,
           nowMs,
           force,
           canLaunchForeground,
@@ -681,7 +770,7 @@ export class SwarmSupervisor {
       }
 
       const acted = uiActionsTaken > 0;
-      this._buildBoardSummaries(loadedBoards, sidebarEntries, nowMs);
+      this._buildBoardSummaries(loadedBoards, sidebarEntries, nowMs, sidebarByPid);
       return { ok: true, acted, uiActionsTaken, globalActive };
     } catch (err) {
       this.lastError = err?.message || String(err);
@@ -693,7 +782,7 @@ export class SwarmSupervisor {
     }
   }
 
-  _pruneStaleCards(loadedBoards, sidebarEntries) {
+  _pruneStaleCards(loadedBoards, sidebarEntries, sidebarByPid = this.lastSidebarByPid) {
     const cards = this.store.readCards();
     if (!cards.length) return;
     const byBoard = new Map();
@@ -717,9 +806,12 @@ export class SwarmSupervisor {
         const keyStr = String(c.dedupKey || "");
         if (keyStr.startsWith("missing:") || keyStr.startsWith("inspect_failed:")) {
           const ops = this.store.readBoardOps(c.project || null, c.swarm);
-          const { entry } = matchSidebarForAssignee(sidebarEntries, c.assignee, ops.conversationIdByAgent);
-          if (keyStr.startsWith("missing:") && entry) return false;
-          if (keyStr.startsWith("inspect_failed:") && (entry?.is_in_progress || entry?.is_flagged)) return false;
+          const boardBridge = this.resolveBoardBridgeContext(ops, sidebarEntries, sidebarByPid);
+          if (!boardBridge.missing) {
+            const { entry } = matchSidebarForAssignee(boardBridge.sidebarEntries, c.assignee, ops.conversationIdByAgent);
+            if (keyStr.startsWith("missing:") && entry) return false;
+            if (keyStr.startsWith("inspect_failed:") && (entry?.is_in_progress || entry?.is_flagged)) return false;
+          }
         }
       }
       return true;
@@ -738,10 +830,10 @@ export class SwarmSupervisor {
         loadedBoards.push({ meta: b, store, state });
       } catch {}
     }
-    this._buildBoardSummaries(loadedBoards, sidebarEntries, Date.now());
+    this._buildBoardSummaries(loadedBoards, sidebarEntries, Date.now(), this.lastSidebarByPid);
   }
 
-  _buildBoardSummaries(loadedBoards, sidebarEntries, nowMs) {
+  _buildBoardSummaries(loadedBoards, sidebarEntries, nowMs, sidebarByPid = this.lastSidebarByPid) {
     this.lastBoardStates = loadedBoards.map(({ meta, state }) => {
       const proj = state.project || meta.project || null;
       const sw = state.swarm || meta.swarm;
@@ -753,14 +845,16 @@ export class SwarmSupervisor {
       const runnable = boardPolicy.countWorkerRunnable(state);
       const ops = this.store.readBoardOps(proj, sw);
       const managed = this.isBoardManaged(proj, sw);
-      const sidebarFresh = Array.isArray(sidebarEntries) && sidebarEntries.length > 0 && Boolean(this.lastBridgeHealth?.ok && this.lastBridgeHealth?.authorized);
-      const runtime = boardPolicy.classifyBoardInProgressTasks(state, { sidebarEntries, sidebarFresh, ops, nowMs });
+      const boardBridge = this.resolveBoardBridgeContext(ops, sidebarEntries, sidebarByPid);
+      const effSidebar = boardBridge.missing ? [] : boardBridge.sidebarEntries;
+      const sidebarFresh = !boardBridge.missing && Array.isArray(effSidebar) && effSidebar.length > 0 && Boolean(this.lastBridgeHealth?.ok && this.lastBridgeHealth?.authorized);
+      const runtime = boardPolicy.classifyBoardInProgressTasks(state, { sidebarEntries: effSidebar, sidebarFresh, ops, nowMs });
       const projectBoards = loadedBoards
         .map((b) => b.state)
         .filter((s) => s && (s.project || null) === proj)
         .map((s) => ({ swarm: s.swarm || "default", finished: Boolean(s.finishedAt) }));
       const closeout = boardPolicy.evaluateCloseoutReadiness(state, {
-        sidebarEntries,
+        sidebarEntries: effSidebar,
         ops,
         nowMs,
         projectBoards,

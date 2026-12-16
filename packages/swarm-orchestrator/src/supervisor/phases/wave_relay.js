@@ -24,6 +24,7 @@ export async function runWaveRelayPhase(
   {
     loadedBoards,
     sidebarEntries,
+    sidebarByPid = null,
     perBoardActive,
     perBoardPending,
     nowMs,
@@ -52,6 +53,10 @@ export async function runWaveRelayPhase(
 
     const bKey = boardKey(proj, sw);
     const ops = ctx.store.readBoardOps(proj, sw);
+    const boardBridge = typeof ctx.resolveBoardBridgeContext === "function"
+      ? ctx.resolveBoardBridgeContext(ops, sidebarEntries, sidebarByPid)
+      : { targetPid: null, targetBundleId: null, targetAppPath: null, bound: false, missing: false, sidebarEntries };
+    const boardSidebarEntries = boardBridge.sidebarEntries;
 
     // ---- PURE-STORE MAINTENANCE (P1-3): Always runs even when canLaunchForeground === false ----
     // 1) Auto-requeue false-blocked step-cap / policy-deny checkpoint handoffs ONCE per task
@@ -176,7 +181,7 @@ export async function runWaveRelayPhase(
         if (activePendingWorkerNames.has(oldAssignee.toLowerCase())) continue;
         const holdsInProgress = allTasks.some((x) => x.status === "in_progress" && x.assignee === oldAssignee);
         if (holdsInProgress) continue;
-        const matchRes = sidebarMatcher.matchSidebarForAssignee(sidebarEntries, oldAssignee, ops.conversationIdByAgent);
+        const matchRes = sidebarMatcher.matchSidebarForAssignee(boardSidebarEntries, oldAssignee, ops.conversationIdByAgent);
         if (matchRes?.entry?.is_in_progress || matchRes?.entry?.is_flagged) continue;
         const ag = state.agents?.[oldAssignee];
         const lastSeenMs = Date.parse(ag?.lastSeen || "") || 0;
@@ -276,6 +281,7 @@ export async function runWaveRelayPhase(
     if (uiActionsTaken >= maxUiActionsRemaining) continue;
 
     // P1-3: Only gate actual foreground window spawning on canLaunchForeground, and log clearly as idle-defer (not concurrency_cap!)
+    if (boardBridge.missing) continue;
     if (!canLaunchForeground) {
       wantedForegroundLaunch = true;
       if (typeof ctx._noteSkip === "function") ctx._noteSkip("wave_relay_wait_user_idle");
@@ -285,7 +291,7 @@ export async function runWaveRelayPhase(
     if (ctx.isLaunchBusyFn()) continue;
 
     const recent = [...readRecentReservations(proj, sw), ...(ops.spawnedNames || [])];
-    const nextName = boardPolicy.nextFreshWorkerName(state, { role: "worker", swarm: sw, reservedNames: recent, sidebarEntries, ops });
+    const nextName = boardPolicy.nextFreshWorkerName(state, { role: "worker", swarm: sw, reservedNames: recent, sidebarEntries: boardSidebarEntries, ops });
 
     ctx.setLaunchBusyFn(true);
     try {
@@ -299,6 +305,9 @@ export async function runWaveRelayPhase(
         returnToPreviousChat: true,
         requireReview: isReviewRequired(state),
         isolationMode: isolationPolicy(state).mode,
+        targetPid: boardBridge.targetPid,
+        targetBundleId: boardBridge.targetBundleId,
+        targetAppPath: boardBridge.targetAppPath,
       });
       const doneAt = Date.now();
       if (res.ok) {

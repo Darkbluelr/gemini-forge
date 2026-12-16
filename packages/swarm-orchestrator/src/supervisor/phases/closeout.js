@@ -107,6 +107,12 @@ export async function wakeManagerForBoard(
     const proj = state.project || project;
     const sw = state.swarm || swarm;
     const ops = ctx.store.readBoardOps(proj, sw);
+    const boardBridge = typeof ctx.resolveBoardBridgeContext === "function"
+      ? ctx.resolveBoardBridgeContext(ops, ctx.lastSidebarEntries || [])
+      : { targetPid: null, targetBundleId: null, targetAppPath: null, bound: false, missing: false, sidebarEntries: ctx.lastSidebarEntries || [] };
+    if (boardBridge.missing) {
+      return { ok: false, error: "target_gemini_not_running", message: "当前看板绑定的目标 Gemini 实例未运行，请先打开对应 Gemini 或在看板重新选择目标窗口。" };
+    }
     const reservedNames = [
       ...readRecentReservations(proj, sw),
       ...(ops.managerNames || []),
@@ -114,7 +120,7 @@ export async function wakeManagerForBoard(
     ];
     const mgrName = nextFreshManagerName(state, sw, {
       reservedNames,
-      sidebarEntries: ctx.lastSidebarEntries || [],
+      sidebarEntries: boardBridge.sidebarEntries,
     });
 
     const pBoards = Array.isArray(projectBoards)
@@ -136,6 +142,9 @@ export async function wakeManagerForBoard(
       autoRename: false,
       returnToPreviousChat: true,
       ignoreKeyboardGuard: Boolean(force),
+      targetPid: boardBridge.targetPid,
+      targetBundleId: boardBridge.targetBundleId,
+      targetAppPath: boardBridge.targetAppPath,
     });
 
     if (res.ok) {
@@ -221,6 +230,7 @@ export async function runCloseoutPhase(
   {
     loadedBoards,
     sidebarEntries,
+    sidebarByPid = null,
     nowMs,
     force,
     canLaunchForeground,
@@ -236,6 +246,11 @@ export async function runCloseoutPhase(
     const sw = state.swarm || "default";
     if (!ctx.isBoardManaged(proj, sw)) continue;
     const ops = ctx.store.readBoardOps(proj, sw);
+    const boardBridge = typeof ctx.resolveBoardBridgeContext === "function"
+      ? ctx.resolveBoardBridgeContext(ops, sidebarEntries, sidebarByPid)
+      : { targetPid: null, targetBundleId: null, targetAppPath: null, bound: false, missing: false, sidebarEntries };
+    if (boardBridge.missing) continue;
+    const boardSidebarEntries = boardBridge.sidebarEntries;
     const projectBoards = loadedBoards
       .map((b) => b.state)
       .filter((s) => s && (s.project || null) === proj)
@@ -273,7 +288,7 @@ export async function runCloseoutPhase(
     );
 
     const check = evaluateCloseoutReadiness(state, {
-      sidebarEntries,
+      sidebarEntries: boardSidebarEntries,
       ops,
       nowMs,
       projectBoards,

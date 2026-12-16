@@ -12,9 +12,11 @@ import {
   DEFAULT_LAUNCHER_BIN,
   HARD_MAX_WORKERS,
   buildWorkerLaunchPrompt,
+  detectRunningGeminiInstances,
   formatLaunchOutcome,
   launchDesktopWorkers,
   probeDesktopLauncher,
+  resolveTargetGeminiSpec,
 } from "../src/launcher.js";
 import {
   RESERVATION_TTL_MS,
@@ -351,6 +353,95 @@ if (process.platform === "darwin" && fs.existsSync(DEFAULT_LAUNCHER_BIN)) {
     });
     const wrkText = wrkRes.content.map((c) => c.text).join("\n");
     assert.doesNotMatch(wrkText, /HOST LAUNCH COMMAND/);
+
+    // Multi-Gemini detection, target resolution & payload propagation
+    const detectedFromBridge = await detectRunningGeminiInstances({
+      bridgeHealth: {
+        ok: true,
+        attached_instances: [
+          { pid: 48379, bundle_id: "com.google.GeminiMacOS", bundle_path: "/Applications/Gemini.app", app_name: "Gemini.app", frontmost: false },
+          { pid: 30835, bundle_id: "com.custom.gemini.second", bundle_path: "/Applications/Gemini-2.app", app_name: "Gemini-2.app", frontmost: true },
+        ],
+      },
+    });
+    assert.equal(detectedFromBridge.length, 2);
+    assert.equal(detectedFromBridge[1].appName, "Gemini-2.app");
+
+    const detectedFromPs = await detectRunningGeminiInstances({
+      platform: "darwin",
+      runExec: async (cmd) => {
+        if (cmd === "/bin/ps") {
+          return {
+            ok: true,
+            stdout: [
+              "30835 /Applications/Gemini-2.app/Contents/MacOS/Gemini",
+              "30879 /Applications/Gemini-2.app/Contents/Helpers/GeminiAppLauncher.app/Contents/MacOS/GeminiAppLauncher",
+              "42614 /Applications/Gemini.app/Contents/PlugIns/FinderSyncExtension.appex/Contents/MacOS/FinderSyncExtension",
+              "48379 /Applications/Gemini.app/Contents/MacOS/Gemini",
+            ].join("\n"),
+          };
+        }
+        return { ok: true, stdout: "com.custom.gemini.second\n" };
+      },
+    });
+    assert.equal(detectedFromPs.length, 2);
+    assert.deepEqual(detectedFromPs.map((x) => x.pid), [30835, 48379]);
+
+    const resolvedExact = resolveTargetGeminiSpec(
+      { pid: 30835, bundleId: "com.custom.gemini.second", bundlePath: "/Applications/Gemini-2.app" },
+      detectedFromBridge,
+    );
+    assert.equal(resolvedExact.missing, false);
+    assert.equal(resolvedExact.targetPid, 30835);
+    assert.equal(resolvedExact.matchedBy, "pid");
+
+    const resolvedRealign = resolveTargetGeminiSpec(
+      { pid: 99999, bundleId: "com.custom.gemini.second", bundlePath: "/Applications/Gemini-2.app" },
+      detectedFromBridge,
+    );
+    assert.equal(resolvedRealign.missing, false);
+    assert.equal(resolvedRealign.targetPid, 30835);
+    assert.equal(resolvedRealign.matchedBy, "bundle_path");
+
+    const resolvedMissing = resolveTargetGeminiSpec(
+      { pid: 30835, bundleId: "com.custom.gemini.second", bundlePath: "/Applications/Gemini-2.app" },
+      [detectedFromBridge[0]],
+    );
+    assert.equal(resolvedMissing.missing, true);
+    assert.equal(resolvedMissing.bound, true);
+
+    assert.equal(parseLaunchCliArgs(["--target-pid", "30835", "--target-app", "Gemini-2.app"]).targetPid, 30835);
+    let capturedLaunchPayload = null;
+    const targetRes = await launchDesktopWorkers({
+      workers: [{ name: "w-multi", role: "worker", focus: "Target check", mode: "cli" }],
+      project: proj,
+      swarm: "multi-gemini",
+      targetPid: 30835,
+      targetBundleId: "com.custom.gemini.second",
+      targetAppPath: "/Applications/Gemini-2.app",
+      platform: "darwin",
+      runBinary: async (_bin, _args, stdin) => {
+        capturedLaunchPayload = JSON.parse(stdin);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            code: "OK",
+            message: "Launched",
+            accessibilityTrusted: true,
+            geminiRunning: true,
+            geminiPid: 30835,
+            geminiAppName: "Gemini-2.app",
+            returnedToPreviousChat: true,
+            results: [{ name: "w-multi", status: "launched", taskModeConfirmed: true, connectedFolderDetected: true, pasted: true, submitted: true }],
+          }),
+        };
+      },
+    });
+    assert.equal(capturedLaunchPayload.targetPid, 30835);
+    assert.equal(capturedLaunchPayload.targetAppPath, "/Applications/Gemini-2.app");
+    assert.equal(targetRes.geminiPid, 30835);
+    assert.equal(targetRes.geminiAppName, "Gemini-2.app");
 
     console.log("launcher & host CLI tests passed");
   } finally {

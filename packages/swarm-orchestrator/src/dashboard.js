@@ -17,9 +17,13 @@ import { HEARTBEAT_MS, isReviewRequired, isWorktreeIsolation, isolationPolicy, r
 import {
   HARD_MAX_WORKERS,
   buildManagerPrompt,
+  detectRunningGeminiInstances,
   launchDesktopWorkers,
   launchManagerCloseoutWindow,
+  normalizeTargetGemini,
   probeDesktopLauncher,
+  remediationForCode,
+  resolveTargetGeminiSpec,
 } from "./launcher.js";
 import { SwarmSupervisor, getKnownWorkers } from "./supervisor.js";
 import {
@@ -270,6 +274,7 @@ export async function createDashboardServer({
   launchFn = launchDesktopWorkers,
   launchManagerFn = launchManagerCloseoutWindow,
   probeFn = probeDesktopLauncher,
+  detectGeminiInstancesFn = null,
   notifyFn = sendMacNotification,
   enableWatcher = !process.env.SWARM_NO_WATCHER,
   enableSupervisor = !process.env.SWARM_NO_WATCHER,
@@ -295,6 +300,20 @@ export async function createDashboardServer({
   const prevSummaries = new Map();
   const sentNotifKeys = new Map();
   let watcherTimer = null;
+
+  async function listLiveGeminiInstances() {
+    if (typeof detectGeminiInstancesFn === "function") {
+      const list = await detectGeminiInstancesFn();
+      return Array.isArray(list) ? list : [];
+    }
+    let bridgeHealth = supervisor?.lastBridgeHealth || null;
+    if (!bridgeHealth?.ok || !Array.isArray(bridgeHealth?.attached_instances)) {
+      try {
+        bridgeHealth = await supervisor.bridge.health();
+      } catch {}
+    }
+    return detectRunningGeminiInstances({ bridgeHealth });
+  }
 
   async function pollBoardsForNotifications() {
     if (!notifyEnabled) return;
@@ -425,6 +444,44 @@ export async function createDashboardServer({
         if (typeof body.enabled === "boolean") notifyEnabled = body.enabled;
         return send(res, 200, "application/json", JSON.stringify({ ok: true, notifyEnabled }));
       }
+      if (u.pathname === "/api/gemini-instances") {
+        const instances = await listLiveGeminiInstances();
+        const sw = u.searchParams.get("swarm") ? String(u.searchParams.get("swarm")).trim() || "default" : null;
+        const proj = u.searchParams.get("project") || null;
+        let savedTarget = null;
+        if (sw) {
+          try {
+            savedTarget = supervisor.store.readBoardOps(proj, sw).targetGemini || null;
+          } catch {}
+        }
+        const resolved = resolveTargetGeminiSpec(savedTarget, instances);
+        return send(
+          res,
+          200,
+          "application/json",
+          JSON.stringify({ ok: true, instances, savedTarget, resolved }),
+        );
+      }
+      if (u.pathname === "/api/board/target-gemini" && req.method === "POST") {
+        if (!isLocalOriginHeader(req.headers.origin) || !tokensEqual(req.headers["x-swarm-token"], csrfToken)) {
+          return send(res, 403, "application/json", JSON.stringify({ ok: false, code: "FORBIDDEN", error: "Invalid CSRF token or origin" }));
+        }
+        const body = JSON.parse((await readBody(req)) || "{}");
+        const targetSwarm = String(body.swarm || "default").trim() || "default";
+        const targetProject = body.project ? String(body.project) : null;
+        const rawTarget = body.targetGemini === "auto" ? null : normalizeTargetGemini(body.targetGemini);
+        const ops = supervisor.store.readBoardOps(targetProject, targetSwarm);
+        ops.targetGemini = rawTarget;
+        supervisor.store.writeBoardOps(targetProject, targetSwarm, ops);
+        const instances = await listLiveGeminiInstances();
+        const resolved = resolveTargetGeminiSpec(ops.targetGemini, instances);
+        return send(
+          res,
+          200,
+          "application/json",
+          JSON.stringify({ ok: true, targetGemini: ops.targetGemini, resolved, instances }),
+        );
+      }
       if (u.pathname === "/api/board/require-review" && req.method === "POST") {
         if (!isLocalOriginHeader(req.headers.origin) || !tokensEqual(req.headers["x-swarm-token"], csrfToken)) {
           return send(res, 403, "application/json", JSON.stringify({ ok: false, code: "FORBIDDEN", error: "Invalid CSRF token or origin" }));
@@ -548,6 +605,33 @@ export async function createDashboardServer({
         }
         const proj = state.project || targetProject;
         const sw = state.swarm || targetSwarm;
+        const ops = supervisor.store.readBoardOps(proj, sw);
+        const hasBodyTarget = Object.prototype.hasOwnProperty.call(body, "targetGemini");
+        const desiredTarget = hasBodyTarget
+          ? (body.targetGemini === "auto" ? null : normalizeTargetGemini(body.targetGemini))
+          : (ops.targetGemini || null);
+        if (hasBodyTarget) {
+          ops.targetGemini = desiredTarget;
+          supervisor.store.writeBoardOps(proj, sw, ops);
+        }
+        const liveInstances = await listLiveGeminiInstances();
+        const targetSpec = resolveTargetGeminiSpec(desiredTarget, liveInstances);
+        if (desiredTarget && targetSpec.missing) {
+          return send(
+            res,
+            422,
+            "application/json",
+            JSON.stringify({
+              ok: false,
+              code: "TARGET_GEMINI_NOT_RUNNING",
+              message: `所选 Gemini 实例（${desiredTarget.appName || "Gemini"}${desiredTarget.pid ? ` PID ${desiredTarget.pid}` : ""}）当前未运行，请重新选择或先启动该 Gemini 应用。`,
+              remediation: remediationForCode("TARGET_GEMINI_NOT_RUNNING"),
+              launchedNames: [],
+              mode,
+              wave,
+            }),
+          );
+        }
         const recent = readRecentReservations(proj, sw);
         const names = pickNextWorkerNames(state, rawCount, role, recent, sw);
         const focus = body.focus ? String(body.focus).trim() : null;
@@ -567,6 +651,9 @@ export async function createDashboardServer({
             requireReview: isReviewRequired(state),
             isolationMode: isolationPolicy(state).mode,
             ignoreKeyboardGuard: body.ignoreKeyboardGuard !== false,
+            targetPid: targetSpec.targetPid,
+            targetBundleId: targetSpec.targetBundleId,
+            targetAppPath: targetSpec.targetAppPath,
             dryRun: Boolean(body.dryRun),
           });
           if (!body.dryRun) {
@@ -618,6 +705,7 @@ export async function createDashboardServer({
           ? supervisor.getBoardLiveAgents(state.project || rawProject || null, state.swarm || "default", state)
           : null;
         const isoPolicy = isolationPolicy(state);
+        const boardOps = supervisor.store.readBoardOps(state.project || rawProject || null, state.swarm || "default");
         const snap = snapshot(state, live);
         const wtById = new Map((state.tasks || []).map((t) => [t.id, t.worktree || null]));
         const tasksWithWorktree = Array.isArray(snap.tasks)
@@ -633,6 +721,7 @@ export async function createDashboardServer({
             isolationMode: isoPolicy.mode,
             isolationSource: isoPolicy.source,
             isolationExplicit: isoPolicy.explicit,
+            targetGemini: boardOps.targetGemini || null,
             wave,
             managerPrompt: buildManagerPrompt({
               project: state.project || u.searchParams.get("project") || null,
@@ -775,6 +864,7 @@ h1{font:400 clamp(26px,3.4vw,42px)/1.08 var(--serif);margin:14px 0 8px;letter-sp
 .dispatch .btn.primary{background:var(--signal);color:#fff;border-color:var(--signal);font-weight:600}
 .dispatch .btn.primary:disabled{opacity:.5;cursor:wait}
 .dispatch .sel{padding:3px 8px;background:var(--paper);font-size:12.5px}
+#targetGeminiSel{max-width:290px}
 .dispatch .status{width:100%;font-size:12.5px;color:var(--ink2);margin-top:2px}
 .dispatch .status.ok{color:var(--go)} .dispatch .status.err{color:var(--stop)}
 .dispatch pre.fb{width:100%;margin:6px 0 0;padding:8px 10px;background:var(--paper);border:1px solid var(--rule);font:12px/1.45 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}
@@ -904,6 +994,9 @@ footer{margin-top:40px;padding-top:12px;border-top:1px solid var(--rule);display
     <span class="cap" id="waveBadge">本波可执行 0 项 · 零 MCP Stop-on-Idle</span>
     <button class="btn" id="requireReviewBtn" type="button" aria-pressed="false" title="开启后，Worker 结单前必须先调用已启用的外部本地 Harness（按其 Skill / CLI / 协议执行，禁内置子代理）进行独立只读审查并提供 --review PASS 与 --review-ref，否则 swarmctl done 会直接拦截拒单">🛡️ 必审: 关</button>
     <button class="btn" id="isolationModeBtn" type="button" aria-pressed="true" title="开启后（默认），每个并行 Worker 在 .swarm/worktrees/t<id> 独立 git worktree 内编写和测试，结单时自动串行合流回主干并清理；关闭则退回共享工作区模式">🌿 Worktree: 开</button>
+    <select class="sel" id="targetGeminiSel" aria-label="Target Gemini App" title="选择本看板启动窗口与 Supervisor 自动接管的目标 Gemini 实例">
+      <option value="auto">🎯 Gemini: 检测中…</option>
+    </select>
     <select class="sel" id="launchCount" aria-label="Count">
       <option value="auto">自动匹配</option>
       <option value="1">1 个窗口</option>
@@ -997,6 +1090,7 @@ function switchToBoard(nextBoard) {
   $("launchFallback").hidden = true; $("launchFallback").textContent = "";
   if (supervisorState) renderSupervisor(supervisorState);
   load();
+  loadGeminiInstances();
 }
 
 const root = document.documentElement;
@@ -1109,17 +1203,19 @@ $("launchBtn").onclick = async () => {
     const role = "worker";
     const rawCount = $("launchCount").value;
     const count = rawCount === "auto" ? "auto" : Number(rawCount);
+    const chosenTarget = getSelectedTargetGeminiPayload();
     const r = await fetch("/api/launch", {
       method: "POST",
       headers: { "content-type": "application/json", "x-swarm-token": CSRF },
-      body: JSON.stringify({ swarm: board.swarm, project: board.project, role, count, mode: "cli" }),
+      body: JSON.stringify({ swarm: board.swarm, project: board.project, role, count, mode: "cli", ...(chosenTarget !== undefined ? { targetGemini: chosenTarget } : {}) }),
     });
     const res = await r.json();
     if (res.ok) {
       st.className = "status ok";
       const renamedCount = Array.isArray(res.results) ? res.results.filter((r) => r.renamed).length : 0;
       const renameTag = renamedCount > 0 ? "已自动命名 " + renamedCount + " 个会话 · " : "";
-      st.textContent = "已启动 " + (res.launchedNames || []).join(", ") + "（" + renameTag + "零 MCP swarmctl + gbatch + 无活休眠）";
+      const targetTag = res.geminiAppName ? " @ " + res.geminiAppName + (res.geminiPid ? "(" + res.geminiPid + ")" : "") : "";
+      st.textContent = "已启动 " + (res.launchedNames || []).join(", ") + targetTag + "（" + renameTag + "零 MCP swarmctl + gbatch + 无活休眠）";
       load();
     } else {
       st.className = "status err";
@@ -1583,8 +1679,120 @@ $("supervisorCards").onclick = async (e) => {
   finally { btn.disabled = false; }
 };
 
+let geminiInstancesState = { instances: [], savedTarget: null, resolved: null };
+let prevGeminiSelHtml = "";
+let prevGeminiSelVal = "";
+
+function formatGeminiInstanceLabel(inst) {
+  const name = inst.appName || inst.localizedName || "Gemini";
+  const parts = [name + " (PID " + inst.pid + ")"];
+  if (inst.frontmost) parts.push("前台");
+  if (inst.openTitle) parts.push(inst.openTitle.slice(0, 18));
+  return parts.join(" · ");
+}
+
+function getSelectedTargetGeminiPayload() {
+  const sel = $("targetGeminiSel");
+  if (!sel) return undefined;
+  const val = sel.value;
+  if (!val || val === "auto") return null;
+  if (val === "missing") return geminiInstancesState.savedTarget || null;
+  const pidNum = Number(val);
+  const inst = (geminiInstancesState.instances || []).find((x) => Number(x.pid) === pidNum);
+  if (inst) {
+    return {
+      pid: Number(inst.pid),
+      bundleId: inst.bundleId || null,
+      bundlePath: inst.bundlePath || null,
+      appName: inst.appName || null,
+      localizedName: inst.localizedName || null,
+    };
+  }
+  return undefined;
+}
+
+function renderTargetGeminiSelector(data) {
+  const sel = $("targetGeminiSel");
+  if (!sel || !data) return;
+  geminiInstancesState = data;
+  const instances = Array.isArray(data.instances) ? data.instances : [];
+  const saved = data.savedTarget || null;
+  const resolved = data.resolved || null;
+
+  const autoLabel = instances.length === 0
+    ? "🎯 Gemini: 未检测到运行中"
+    : instances.length === 1
+      ? "🎯 " + formatGeminiInstanceLabel(instances[0])
+      : "🎯 Gemini: 自动 (共 " + instances.length + " 个实例)";
+  const opts = ['<option value="auto">' + esc(autoLabel) + "</option>"];
+  for (const inst of instances) {
+    opts.push('<option value="' + esc(String(inst.pid)) + '">' + esc("🎯 " + formatGeminiInstanceLabel(inst)) + "</option>");
+  }
+  let targetVal = "auto";
+  if (saved) {
+    if (resolved && !resolved.missing && resolved.targetPid) {
+      targetVal = String(resolved.targetPid);
+    } else {
+      const missName = saved.appName || saved.bundleId || "Gemini";
+      const missPid = saved.pid ? " (PID " + saved.pid + ")" : "";
+      opts.push('<option value="missing">' + esc("⚠ 已离线: " + missName + missPid) + "</option>");
+      targetVal = "missing";
+    }
+  }
+  const html = opts.join("");
+  if (html !== prevGeminiSelHtml || targetVal !== prevGeminiSelVal) {
+    sel.innerHTML = html;
+    sel.value = targetVal;
+    prevGeminiSelHtml = html;
+    prevGeminiSelVal = targetVal;
+  }
+}
+
+async function loadGeminiInstances() {
+  if (paused) return;
+  try {
+    const q = new URLSearchParams({ swarm: board.swarm });
+    if (board.project) q.set("project", board.project);
+    const r = await fetch("/api/gemini-instances?" + q, { cache: "no-store" });
+    if (r.ok) renderTargetGeminiSelector(await r.json());
+  } catch {}
+}
+
+$("targetGeminiSel").onchange = async () => {
+  const sel = $("targetGeminiSel");
+  const st = $("launchStatus");
+  if (sel.value === "missing") return;
+  const payload = getSelectedTargetGeminiPayload();
+  sel.disabled = true;
+  try {
+    const r = await fetch("/api/board/target-gemini", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-swarm-token": CSRF },
+      body: JSON.stringify({ swarm: board.swarm, project: board.project, targetGemini: payload ?? null }),
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      renderTargetGeminiSelector({ instances: d.instances || [], savedTarget: d.targetGemini, resolved: d.resolved });
+      if (st) {
+        st.hidden = false;
+        st.className = "status ok";
+        st.textContent = d.targetGemini
+          ? "已将当前看板「" + board.swarm + "」绑定到 " + (d.targetGemini.appName || "Gemini") + " (PID " + (d.resolved?.targetPid || d.targetGemini.pid || "?") + ")，本波与后续自动调度都会精准在该窗口执行。"
+          : "已将当前看板「" + board.swarm + "」恢复为自动选择 Gemini 实例。";
+      }
+      loadSupervisor();
+    } else if (r.status === 403 && st) {
+      st.hidden = false; st.className = "status err";
+      st.textContent = "看板服务刚更新重启，请按 ⌘R 刷新页面后再试。";
+    }
+  } catch {} finally { sel.disabled = false; }
+};
+
 loadSupervisor();
+loadGeminiInstances();
 setInterval(loadSupervisor, 5000);
+setInterval(loadGeminiInstances, 5000);
+window.addEventListener("focus", loadGeminiInstances);
 </script>
 </body>
 </html>`;

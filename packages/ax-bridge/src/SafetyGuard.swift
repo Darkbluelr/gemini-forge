@@ -578,6 +578,11 @@ final class SafetyGuard {
         return exactOrPrefixHints.contains { low == $0.trimmingCharacters(in: .whitespaces) || low.hasPrefix($0) }
     }
 
+    static func isGeminiBundle(_ bundleIdentifier: String?) -> Bool {
+        let bid = (bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return bid == "com.google.geminimacos" || bid == "com.custom.gemini.second" || bid.hasPrefix("com.custom.gemini.")
+    }
+
     static func isForbiddenProcess(_ app: NSRunningApplication) -> Bool {
         let candidates = [
             app.localizedName ?? "",
@@ -667,7 +672,7 @@ final class SafetyGuard {
             }
         }
 
-        if app.bundleIdentifier == "com.google.GeminiMacOS" {
+        if Self.isGeminiBundle(app.bundleIdentifier) {
             let normalizedCard = SecurityPolicy.normalizeQuotes(context.decodedCardText).lowercased()
             let matchesKnownPromptCard = policy.autoAllowPromptCards.contains { normalizedCard.contains($0) }
             let isGenuineGeminiConfirmationButton =

@@ -56,12 +56,16 @@ export class AxBridgeClient {
     return this.request("GET", "/health", null, { auth: false, timeoutMs: 2500 });
   }
 
-  listSidebar({ allowScroll = false } = {}) {
-    const q = allowScroll ? "?allow_scroll=1" : "";
+  listSidebar({ allowScroll = false, targetPid = null } = {}) {
+    const params = new URLSearchParams();
+    if (allowScroll) params.set("allow_scroll", "1");
+    if (Number.isInteger(Number(targetPid)) && Number(targetPid) > 0) params.set("pid", String(Number(targetPid)));
+    const q = params.size ? `?${params.toString()}` : "";
     return this.request("GET", `/sidebar${q}`, null, { auth: true, timeoutMs: 18_000 });
   }
 
-  inspectChat({ conversationId, title, force = false, returnToPrevious = true, allowScroll = true }) {
+  inspectChat({ conversationId, title, force = false, returnToPrevious = true, allowScroll = true, targetPid = null }) {
+    const pid = Number.isInteger(Number(targetPid)) && Number(targetPid) > 0 ? Number(targetPid) : null;
     return this.request(
       "POST",
       "/inspect-chat",
@@ -71,12 +75,14 @@ export class AxBridgeClient {
         force: Boolean(force),
         return_to_previous: Boolean(returnToPrevious),
         allow_scroll: Boolean(allowScroll),
+        ...(pid ? { target_pid: pid } : {}),
       },
       { auth: true, timeoutMs: 18_000 },
     );
   }
 
-  sendReply({ conversationId, title, text, force = false, returnToPrevious = true, dryRun = false }) {
+  sendReply({ conversationId, title, text, force = false, returnToPrevious = true, dryRun = false, targetPid = null }) {
+    const pid = Number.isInteger(Number(targetPid)) && Number(targetPid) > 0 ? Number(targetPid) : null;
     return this.request(
       "POST",
       "/send-reply",
@@ -87,12 +93,14 @@ export class AxBridgeClient {
         force: Boolean(force),
         return_to_previous: Boolean(returnToPrevious),
         dry_run: Boolean(dryRun),
+        ...(pid ? { target_pid: pid } : {}),
       },
       { auth: true, timeoutMs: 20_000 },
     );
   }
 
-  clearBlueDot({ conversationId, title, force = false, returnToPrevious = true }) {
+  clearBlueDot({ conversationId, title, force = false, returnToPrevious = true, targetPid = null }) {
+    const pid = Number.isInteger(Number(targetPid)) && Number(targetPid) > 0 ? Number(targetPid) : null;
     return this.request(
       "POST",
       "/clear-blue-dot",
@@ -101,6 +109,7 @@ export class AxBridgeClient {
         title: title || "",
         force: Boolean(force),
         return_to_previous: Boolean(returnToPrevious),
+        ...(pid ? { target_pid: pid } : {}),
       },
       { auth: true, timeoutMs: 12_000 },
     );

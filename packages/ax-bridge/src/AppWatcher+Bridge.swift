@@ -383,6 +383,7 @@ extension AppWatcher {
                 return BridgeResponse(statusCode: 200, body: [
                     "ok": true,
                     "cached": true,
+                    "gemini_pid": Int(self.pid),
                     "sidebar_partial": cachedPartial,
                     "cache_age_ms": Int(cacheAge * 1000.0),
                     "open_conversation_id": openIdCached,
@@ -464,6 +465,7 @@ extension AppWatcher {
 
             return BridgeResponse(statusCode: 200, body: [
                 "ok": true,
+                "gemini_pid": Int(self.pid),
                 "cached": false,
                 "sidebar_partial": cancelledNow,
                 "open_conversation_id": openId ?? "",

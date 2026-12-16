@@ -12,11 +12,14 @@ import { fileURLToPath } from "node:url";
 import { existingBoardRoot, listProjects, openBoard } from "./store.js";
 import {
   HARD_MAX_WORKERS,
+  detectRunningGeminiInstances,
   formatLaunchOutcome,
   launchDesktopWorkers,
   normalizeWorkerName,
   probeDesktopLauncher,
+  resolveTargetGeminiSpec,
 } from "./launcher.js";
+import { SupervisorCaseStore } from "./supervisor/case_store.js";
 
 const IDLE_MS = (Number(process.env.SWARM_IDLE_SECONDS) || 90) * 1000;
 export const RESERVATION_TTL_MS = 60_000;
@@ -40,6 +43,8 @@ Options:
   --focus <text>        Optional short focus/task hint appended to worker prompt
   --paste-only          Paste prompt into Task Mode without pressing Return
   --no-return           Stay on the last opened worker chat instead of returning to manager
+  --target-pid <pid>    Target a specific running Gemini.app PID (when multiple Gemini apps run)
+  --target-app <target> Target a specific Gemini .app path, bundle ID, or name (e.g. Gemini-2.app)
   --dry-run             Preview detected board, chosen names, and prompts without touching UI
   --probe               Read-only check of macOS Accessibility and Gemini UI readiness
   -h, --help            Show this help
@@ -118,6 +123,8 @@ export function parseLaunchCliArgs(argv) {
     focus: null,
     autoSend: true,
     returnToPreviousChat: true,
+    targetPid: null,
+    targetApp: null,
     dryRun: false,
     probe: false,
     help: false,
@@ -139,6 +146,11 @@ export function parseLaunchCliArgs(argv) {
       opts.swarmExplicit = true;
     } else if (a === "--role" && argv[i + 1]) opts.role = argv[++i];
     else if (a === "--focus" && argv[i + 1]) opts.focus = argv[++i];
+    else if (a === "--target-pid" && argv[i + 1]) {
+      const p = Number(argv[++i]);
+      if (!Number.isInteger(p) || p <= 0) throw new Error(`Invalid --target-pid value`);
+      opts.targetPid = p;
+    } else if (a === "--target-app" && argv[i + 1]) opts.targetApp = argv[++i];
     else if (a === "--names" && argv[i + 1]) {
       opts.names = argv[++i]
         .split(",")
@@ -342,8 +354,29 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
   }
 
   const workers = names.map((name) => ({ name, role: opts.role, focus, mode: opts.mode }));
+  let targetSpec = { targetPid: opts.targetPid, targetBundleId: null, targetAppPath: null };
+  if (!opts.targetPid && opts.targetApp) {
+    const t = String(opts.targetApp).trim();
+    if (t.endsWith(".app") || t.includes("/")) targetSpec.targetAppPath = t;
+    else if (t.includes(".")) targetSpec.targetBundleId = t;
+    else targetSpec = { ...targetSpec, appName: t };
+    const live = await detectRunningGeminiInstances();
+    targetSpec = resolveTargetGeminiSpec(targetSpec, live);
+  } else if (!opts.targetPid && !opts.targetApp) {
+    try {
+      const ops = new SupervisorCaseStore().readBoardOps(boardInfo.project, boardInfo.swarm);
+      if (ops?.targetGemini) {
+        const live = await detectRunningGeminiInstances();
+        targetSpec = resolveTargetGeminiSpec(ops.targetGemini, live);
+      }
+    } catch {}
+  }
+
   log(`Swarm board : ${boardInfo.swarm} (${resolvedSwarm.source}) in ${boardInfo.project} (${resolvedProj.source})`);
   if (boardInfo.goal) log(`Goal        : ${boardInfo.goal}`);
+  if (targetSpec.targetPid || targetSpec.targetAppPath || targetSpec.targetBundleId) {
+    log(`Target app  : pid=${targetSpec.targetPid || "auto"} app=${targetSpec.targetAppPath || targetSpec.targetBundleId || "default"}`);
+  }
   if (recentReserved.length) log(`Recently launched (<60s, skipped): ${recentReserved.join(", ")}`);
   log(`Launching   : ${workers.map((w) => `${w.name} (${w.role})`).join(", ")} [mode=${opts.mode}, autoSend=${opts.autoSend}, dryRun=${opts.dryRun}]`);
 
@@ -355,6 +388,9 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
     autoSend: opts.autoSend,
     requireTaskMode: true,
     returnToPreviousChat: opts.returnToPreviousChat,
+    targetPid: targetSpec.targetPid,
+    targetBundleId: targetSpec.targetBundleId,
+    targetAppPath: targetSpec.targetAppPath,
     dryRun: opts.dryRun,
     ...(deps.launcherOptions || {}),
   });

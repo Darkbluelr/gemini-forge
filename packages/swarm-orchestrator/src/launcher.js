@@ -4,7 +4,7 @@
 //   - Strictly one-shot: no loops, no auto-"continue", no approval/permission dialog clicking.
 //   - Always returns copy-ready fallback prompts and actionable diagnostics on permission/sandbox errors.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -194,6 +194,8 @@ export function remediationForCode(code) {
       return "Enable macOS Accessibility permission for your Terminal app (e.g. Terminal / iTerm / Warp) in System Settings -> Privacy & Security -> Accessibility, then re-run `swarm-launch`.";
     case "GEMINI_NOT_RUNNING":
       return "Launch Gemini.app first, then retry or paste the fallback prompts below.";
+    case "TARGET_GEMINI_NOT_RUNNING":
+      return "Specified target Gemini instance is not running or closed. Re-select a running Gemini instance in Swarm Dashboard or launch that Gemini.app.";
     case "LAUNCHER_BINARY_MISSING":
       return "Compile macos_launcher.swift to /opt/homebrew/lib/gemini-mcp/bin/swarm-window-launcher or set SWARM_LAUNCHER_BIN.";
     case "UNSUPPORTED_PLATFORM":
@@ -262,6 +264,227 @@ function parseJsonSafe(raw) {
   }
 }
 
+export function normalizeTargetGemini(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const rawPid = Number(raw.pid ?? raw.targetPid ?? raw.target_pid);
+  const pid = Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null;
+  const bundleId = String(raw.bundleId ?? raw.bundle_id ?? raw.targetBundleId ?? "").trim() || null;
+  const bundlePath = String(raw.bundlePath ?? raw.bundle_path ?? raw.targetAppPath ?? "").trim() || null;
+  const appName = String(raw.appName ?? raw.app_name ?? "").trim() || (bundlePath ? path.basename(bundlePath) : null);
+  const localizedName = String(raw.localizedName ?? raw.localized_name ?? "").trim() || null;
+  const openTitle = String(raw.openTitle ?? raw.open_title ?? "").trim() || "";
+  if (!pid && !bundleId && !bundlePath && !appName) return null;
+  return {
+    pid,
+    bundleId,
+    bundlePath,
+    appName,
+    localizedName,
+    openTitle,
+  };
+}
+
+export function normalizeBridgeAttachedInstances(bridgeHealth) {
+  const list = Array.isArray(bridgeHealth?.attached_instances) ? bridgeHealth.attached_instances : [];
+  const out = [];
+  const seenPids = new Set();
+  for (const item of list) {
+    const norm = normalizeTargetGemini(item);
+    if (!norm?.pid || seenPids.has(norm.pid)) continue;
+    seenPids.add(norm.pid);
+    out.push({
+      ...norm,
+      frontmost: Boolean(item.frontmost),
+      openConversationId: String(item.open_conversation_id ?? item.openConversationId ?? "").trim(),
+      source: "ax_bridge",
+    });
+  }
+  return out;
+}
+
+function defaultRunExec(cmd, args, timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout: timeoutMs }, (err, stdout = "", stderr = "") => {
+      resolve({ ok: !err, stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+
+function readBundleIdFromPlistSync(bundlePath) {
+  if (!bundlePath) return null;
+  try {
+    const plistPath = path.join(bundlePath, "Contents", "Info.plist");
+    if (!fs.existsSync(plistPath)) return null;
+    const text = fs.readFileSync(plistPath).toString("utf8");
+    const m = /<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function detectRunningGeminiInstances({
+  bridgeHealth = null,
+  runExec = null,
+  platform = process.platform,
+} = {}) {
+  const fromBridge = normalizeBridgeAttachedInstances(bridgeHealth);
+  if (fromBridge.length > 0) {
+    return fromBridge;
+  }
+  if (platform !== "darwin") return [];
+
+  const execFn = runExec || defaultRunExec;
+  const r = await execFn("/bin/ps", ["-axo", "pid=,comm="], 2500);
+  if (!r?.stdout) return [];
+
+  const out = [];
+  const seenPids = new Set();
+  for (const rawLine of String(r.stdout).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = /^(\d+)\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const comm = m[2].trim();
+    if (!Number.isInteger(pid) || pid <= 0 || seenPids.has(pid)) continue;
+    const low = comm.toLowerCase();
+    if (
+      low.includes(".appex/") ||
+      low.includes("/contents/helpers/") ||
+      low.includes("/contents/plugins/") ||
+      low.includes("/contents/xpcservices/") ||
+      low.includes("/contents/frameworks/")
+    ) {
+      continue;
+    }
+    const appMatch = /^(.+?\.app)\/Contents\/MacOS\/([^/]+)$/i.exec(comm);
+    if (!appMatch) continue;
+    const bundlePath = appMatch[1];
+    const execName = path.basename(appMatch[2]).toLowerCase();
+    const appBase = path.basename(bundlePath);
+    if (execName !== "gemini" && !/^gemini/i.test(appBase)) continue;
+    let bundleId = readBundleIdFromPlistSync(bundlePath);
+    if (!bundleId) {
+      const plistRes = await execFn("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", path.join(bundlePath, "Contents", "Info.plist")], 1200);
+      if (plistRes?.ok && plistRes.stdout?.trim()) {
+        bundleId = plistRes.stdout.trim();
+      }
+    }
+    seenPids.add(pid);
+    out.push({
+      pid,
+      bundleId: bundleId || null,
+      bundlePath,
+      appName: appBase,
+      localizedName: appBase.replace(/\.app$/i, ""),
+      frontmost: false,
+      openTitle: "",
+      openConversationId: "",
+      source: "ps",
+    });
+  }
+  return out.sort((a, b) => {
+    const pa = a.bundlePath || "";
+    const pb = b.bundlePath || "";
+    if (pa !== pb) return pa.localeCompare(pb);
+    return a.pid - b.pid;
+  });
+}
+
+export function resolveTargetGeminiSpec(savedTarget, liveInstances = []) {
+  const bound = normalizeTargetGemini(savedTarget);
+  if (!bound) {
+    return {
+      auto: true,
+      bound: false,
+      missing: false,
+      targetPid: null,
+      targetBundleId: null,
+      targetAppPath: null,
+      matchedBy: "auto",
+      instance: null,
+    };
+  }
+  const list = Array.isArray(liveInstances) ? liveInstances : [];
+  if (bound.pid) {
+    const byPid = list.find((inst) => Number(inst?.pid) === bound.pid);
+    if (byPid) {
+      return {
+        auto: false,
+        bound: true,
+        missing: false,
+        targetPid: Number(byPid.pid),
+        targetBundleId: byPid.bundleId || bound.bundleId || null,
+        targetAppPath: byPid.bundlePath || bound.bundlePath || null,
+        matchedBy: "pid",
+        instance: byPid,
+      };
+    }
+  }
+  if (bound.bundlePath) {
+    const normWanted = path.resolve(bound.bundlePath);
+    const matches = list.filter((inst) => inst?.bundlePath && path.resolve(inst.bundlePath) === normWanted);
+    if (matches.length === 1) {
+      const hit = matches[0];
+      return {
+        auto: false,
+        bound: true,
+        missing: false,
+        targetPid: Number(hit.pid),
+        targetBundleId: hit.bundleId || bound.bundleId || null,
+        targetAppPath: hit.bundlePath || bound.bundlePath,
+        matchedBy: "bundle_path",
+        instance: hit,
+      };
+    }
+  }
+  if (bound.bundleId) {
+    const bidLow = bound.bundleId.toLowerCase();
+    const matches = list.filter((inst) => String(inst?.bundleId || "").toLowerCase() === bidLow);
+    if (matches.length === 1) {
+      const hit = matches[0];
+      return {
+        auto: false,
+        bound: true,
+        missing: false,
+        targetPid: Number(hit.pid),
+        targetBundleId: hit.bundleId || bound.bundleId,
+        targetAppPath: hit.bundlePath || bound.bundlePath || null,
+        matchedBy: "bundle_id",
+        instance: hit,
+      };
+    }
+  }
+  if (bound.appName && !bound.bundlePath && !bound.bundleId && !bound.pid) {
+    const nameLow = bound.appName.toLowerCase();
+    const matches = list.filter((inst) => String(inst?.appName || "").toLowerCase() === nameLow);
+    if (matches.length === 1) {
+      const hit = matches[0];
+      return {
+        auto: false,
+        bound: true,
+        missing: false,
+        targetPid: Number(hit.pid),
+        targetBundleId: hit.bundleId || null,
+        targetAppPath: hit.bundlePath || null,
+        matchedBy: "app_name",
+        instance: hit,
+      };
+    }
+  }
+  return {
+    auto: false,
+    bound: true,
+    missing: true,
+    targetPid: bound.pid || null,
+    targetBundleId: bound.bundleId || null,
+    targetAppPath: bound.bundlePath || null,
+    matchedBy: "missing",
+    instance: null,
+  };
+}
+
 export async function probeDesktopLauncher(options = {}) {
   const platform = options.platform ?? process.platform;
   const binPath = options.binPath || process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN;
@@ -311,6 +534,9 @@ export async function launchDesktopWorkers({
   isolationMode = "worktree",
   ignoreKeyboardGuard = false,
   dryRun = false,
+  targetPid = null,
+  targetBundleId = null,
+  targetAppPath = null,
   binPath = process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN,
   runBinary = null,
   platform = process.platform,
@@ -389,6 +615,7 @@ export async function launchDesktopWorkers({
     };
   }
 
+  const cleanTargetPid = Number.isInteger(Number(targetPid)) && Number(targetPid) > 0 ? Number(targetPid) : null;
   const payload = {
     workers: prepared.map((w) => ({ name: w.name, prompt: w.prompt })),
     autoSend: Boolean(autoSend),
@@ -399,6 +626,9 @@ export async function launchDesktopWorkers({
     projectPath: project ? path.resolve(project) : null,
     ignoreKeyboardGuard: Boolean(ignoreKeyboardGuard),
     dryRun: Boolean(dryRun),
+    ...(cleanTargetPid ? { targetPid: cleanTargetPid } : {}),
+    ...(targetBundleId ? { targetBundleId: String(targetBundleId) } : {}),
+    ...(targetAppPath ? { targetAppPath: String(targetAppPath) } : {}),
   };
 
   const runner = runBinary || defaultRunBinary;
@@ -430,6 +660,8 @@ export async function launchDesktopWorkers({
     code: parsed.code || (parsed.ok ? "OK" : "FAILED"),
     message: parsed.message || "",
     remediation: parsed.ok ? null : remediationForCode(parsed.code),
+    geminiPid: parsed.geminiPid ?? null,
+    geminiAppName: parsed.geminiAppName ?? null,
     returnedToPreviousChat: Boolean(parsed.returnedToPreviousChat),
     results: Array.isArray(parsed.results) ? parsed.results : [],
     prompts: prepared,
@@ -448,6 +680,9 @@ export async function launchManagerCloseoutWindow({
   returnToPreviousChat = true,
   ignoreKeyboardGuard = false,
   dryRun = false,
+  targetPid = null,
+  targetBundleId = null,
+  targetAppPath = null,
   binPath = process.env.SWARM_LAUNCHER_BIN || DEFAULT_LAUNCHER_BIN,
   runBinary = null,
   platform = process.platform,
@@ -490,6 +725,7 @@ export async function launchManagerCloseoutWindow({
     };
   }
 
+  const cleanTargetPid = Number.isInteger(Number(targetPid)) && Number(targetPid) > 0 ? Number(targetPid) : null;
   const payload = {
     workers: [{ name: cleanName, prompt }],
     autoSend: Boolean(autoSend),
@@ -500,6 +736,9 @@ export async function launchManagerCloseoutWindow({
     projectPath: project ? path.resolve(project) : null,
     ignoreKeyboardGuard: Boolean(ignoreKeyboardGuard),
     dryRun: Boolean(dryRun),
+    ...(cleanTargetPid ? { targetPid: cleanTargetPid } : {}),
+    ...(targetBundleId ? { targetBundleId: String(targetBundleId) } : {}),
+    ...(targetAppPath ? { targetAppPath: String(targetAppPath) } : {}),
   };
 
   const runner = runBinary || defaultRunBinary;
@@ -529,6 +768,8 @@ export async function launchManagerCloseoutWindow({
     code: parsed.code || (parsed.ok ? "OK" : "FAILED"),
     message: parsed.message || "",
     remediation: parsed.ok ? null : remediationForCode(parsed.code),
+    geminiPid: parsed.geminiPid ?? null,
+    geminiAppName: parsed.geminiAppName ?? null,
     returnedToPreviousChat: Boolean(parsed.returnedToPreviousChat),
     results: Array.isArray(parsed.results) ? parsed.results : [],
     prompts: prepared,
