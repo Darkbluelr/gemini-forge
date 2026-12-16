@@ -1052,7 +1052,7 @@ final class AppWatcher {
 
             guard depth < config.maxDepth else { return }
             let kids = AXHelper.prioritizedChildren(from: snap, forceFullTailForScroll: forceTailScroll && !nowInSidebar)
-            // 侧边栏扫描前 38 行（约 11 行固定导航/笔记本 + 前 27 个固定/活跃会话），兼顾置顶/15并发/已完成缓冲与极速（AI Supervisor 内存直读）
+            // 侧边栏扫描前 38 行（约 11 行固定导航/笔记本 + 前 27 个固定/活跃会话），兼顾置顶/15并发/已完成缓冲与极速
             if r == "AXOutline" && kids.count > 38 {
                 hitSidebarRowCap = true
             }
@@ -1132,15 +1132,22 @@ final class AppWatcher {
         let hitBudgetLimit = hitChatBudget || hitSidebarBudget
 
         // 缓存当前打开会话、红旗/侧边栏元素句柄与轻量快照（不向菜单栏倾倒全量历史会话）
-        let openConvIdNow = findOpenConversationId(in: allSidebarEntries, windowTitles: windowTitles)
-        let selectedConvTitle = allSidebarEntries.first(where: { $0.info.isSelected })?.info.title
-        let openConvTitleNow = selectedConvTitle ?? stripGeminiPrefix(primaryWindowTitle)
         var elemMap: [String: AXUIElement] = [:]
         var titleMap: [String: String] = [:]
         for entry in allSidebarEntries {
             elemMap[entry.info.id] = entry.element
             titleMap[entry.info.id] = entry.info.title
         }
+        let preferredOpenId = activeSwitchedConversation?.id ?? pendingReturnTarget?.switchedToId
+        let preferredOpenTitle = activeSwitchedConversation?.title ?? preferredOpenId.flatMap { titleMap[$0] }
+        let openConvIdNow = findOpenConversationId(
+            in: allSidebarEntries,
+            windowTitles: windowTitles,
+            preferredId: preferredOpenId,
+            preferredTitle: preferredOpenTitle
+        )
+        let selectedConvTitle = allSidebarEntries.first(where: { $0.info.isSelected })?.info.title
+        let openConvTitleNow = selectedConvTitle ?? stripGeminiPrefix(primaryWindowTitle)
         let sidebarPassUninterrupted = foundSidebarOutline && !hitSidebarBudget && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !isStopped && !yieldedForBridge
         uiLock.lock()
         if sidebarPassUninterrupted && !elemMap.isEmpty {
@@ -1430,7 +1437,7 @@ final class AppWatcher {
         // 当前已打开会话若触发拦截，同步隔离其红旗 ID（避免已隔离的当前会话饿死其余后台红旗会话）
         let openConvAlreadyQuarantined = (openConvIdNow != nil && quarantinedConversations[openConvIdNow!] != nil)
         if blockedInThisPass {
-            for entry in flaggedEntries where isEntryCurrentlyOpen(entry.info, openConvId: openConvIdNow, windowTitles: windowTitles) {
+            for entry in flaggedEntries where isEntryCurrentlyOpen(entry.info, openConvId: openConvIdNow, windowTitles: windowTitles, entries: allSidebarEntries) {
                 quarantinedConversations[entry.info.id] = now
             }
             updateUISnapshot(currentOpenId: nil, currentOpenTitle: nil, titleById: nil, sidebarCollapsed: nil)
@@ -1458,7 +1465,7 @@ final class AppWatcher {
             let cid = entry.info.id
             if quarantinedConversations[cid] != nil { return false }
             if let failAt = failedSwitchCooldown[cid], now.timeIntervalSince(failAt) < 12.0 { return false }
-            return !isEntryCurrentlyOpen(entry.info, openConvId: openConvIdNow, windowTitles: windowTitles)
+            return !isEntryCurrentlyOpen(entry.info, openConvId: openConvIdNow, windowTitles: windowTitles, entries: allSidebarEntries)
         }
 
         // 若审批/桥接巡检已完成且所有待切红旗均已处理，自动静默切回原本正在看的会话（批量开窗或用户正在操作鼠标/滚动时推迟，绝不抢页面）
@@ -1672,35 +1679,121 @@ final class AppWatcher {
         return false
     }
 
+    struct OpenConversationCandidate {
+        let id: String
+        let title: String
+        let isSelected: Bool
+    }
+
+    static func resolveOpenConversationId(
+        entries: [OpenConversationCandidate],
+        cachedTitleById: [String: String],
+        windowTitles: [String],
+        preferredId: String? = nil,
+        preferredTitle: String? = nil
+    ) -> String? {
+        if let selected = entries.first(where: { $0.isSelected }), !selected.id.isEmpty {
+            return selected.id
+        }
+
+        let normPreferredId = (preferredId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPreferredTitle: String = {
+            let raw = (preferredTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty { return raw }
+            if !normPreferredId.isEmpty, let cached = cachedTitleById[normPreferredId] {
+                return cached.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return ""
+        }()
+        let preferredMatchesWindow = !normPreferredId.isEmpty && !resolvedPreferredTitle.isEmpty &&
+            AXHelper.windowTitleMatchesConversation(convTitle: resolvedPreferredTitle, windowTitles: windowTitles)
+
+        let entryMatches = entries.filter {
+            !$0.id.isEmpty && AXHelper.windowTitleMatchesConversation(convTitle: $0.title, windowTitles: windowTitles)
+        }
+        if !entryMatches.isEmpty {
+            if !normPreferredId.isEmpty, entryMatches.contains(where: { $0.id == normPreferredId }) {
+                return normPreferredId
+            }
+            if entryMatches.count == 1 {
+                return preferredMatchesWindow ? normPreferredId : entryMatches[0].id
+            }
+            return preferredMatchesWindow ? normPreferredId : nil
+        }
+
+        let cacheMatches = cachedTitleById.filter {
+            !$0.key.isEmpty && AXHelper.windowTitleMatchesConversation(convTitle: $0.value, windowTitles: windowTitles)
+        }
+        if !cacheMatches.isEmpty {
+            if !normPreferredId.isEmpty, cacheMatches[normPreferredId] != nil {
+                return normPreferredId
+            }
+            if cacheMatches.count == 1 {
+                return preferredMatchesWindow ? normPreferredId : cacheMatches.first?.key
+            }
+            return preferredMatchesWindow ? normPreferredId : nil
+        }
+
+        return preferredMatchesWindow ? normPreferredId : nil
+    }
+
+    static func isEntryOpenCandidate(
+        id: String,
+        title: String,
+        isSelected: Bool,
+        openConvId: String?,
+        windowTitles: [String],
+        entries: [OpenConversationCandidate] = []
+    ) -> Bool {
+        if isSelected { return true }
+        if !id.isEmpty, let openId = openConvId, !openId.isEmpty {
+            return openId == id
+        }
+        if !entries.isEmpty {
+            let titleMatchCount = entries.reduce(0) { count, entry in
+                AXHelper.windowTitleMatchesConversation(convTitle: entry.title, windowTitles: windowTitles) ? count + 1 : count
+            }
+            if titleMatchCount > 1 && AXHelper.windowTitleMatchesConversation(convTitle: title, windowTitles: windowTitles) {
+                return false
+            }
+        }
+        return AXHelper.windowTitleMatchesConversation(convTitle: title, windowTitles: windowTitles)
+    }
+
     private func isEntryCurrentlyOpen(
         _ info: SidebarConversationInfo,
         openConvId: String?,
-        windowTitles: [String]
+        windowTitles: [String],
+        entries: [(info: SidebarConversationInfo, element: AXUIElement)] = []
     ) -> Bool {
-        if info.isSelected { return true }
-        if !info.id.isEmpty, let openId = openConvId, !openId.isEmpty {
-            return openId == info.id
-        }
-        return isConversationCurrentlyOpen(convTitle: info.title, windowTitles: windowTitles)
+        let candidates = entries.map { OpenConversationCandidate(id: $0.info.id, title: $0.info.title, isSelected: $0.info.isSelected) }
+        return Self.isEntryOpenCandidate(
+            id: info.id,
+            title: info.title,
+            isSelected: info.isSelected,
+            openConvId: openConvId,
+            windowTitles: windowTitles,
+            entries: candidates
+        )
     }
 
     func findOpenConversationId(
         in entries: [(info: SidebarConversationInfo, element: AXUIElement)],
-        windowTitles: [String]
+        windowTitles: [String],
+        preferredId: String? = nil,
+        preferredTitle: String? = nil
     ) -> String? {
-        if let selected = entries.first(where: { $0.info.isSelected }) {
-            return selected.info.id
-        }
-        for entry in entries where isConversationCurrentlyOpen(convTitle: entry.info.title, windowTitles: windowTitles) {
-            return entry.info.id
-        }
         uiLock.lock()
         let cachedMap = uiSnapshot.titleById
         uiLock.unlock()
-        for (cid, title) in cachedMap where isConversationCurrentlyOpen(convTitle: title, windowTitles: windowTitles) {
-            return cid
-        }
-        return nil
+        let candidates = entries.map { OpenConversationCandidate(id: $0.info.id, title: $0.info.title, isSelected: $0.info.isSelected) }
+        return Self.resolveOpenConversationId(
+            entries: candidates,
+            cachedTitleById: cachedMap,
+            windowTitles: windowTitles,
+            preferredId: preferredId,
+            preferredTitle: preferredTitle
+        )
     }
 
     private func isConversationCurrentlyOpen(convTitle: String, windowTitles: [String]) -> Bool {
@@ -1772,7 +1865,7 @@ final class AppWatcher {
         var prevId: String? = pendingReturnTarget?.id
         var prevTitle: String? = pendingReturnTarget?.title
         if prevId == nil {
-            if let openEntry = allSidebarEntries.first(where: { isEntryCurrentlyOpen($0.info, openConvId: openConvId, windowTitles: windowTitles) }) {
+            if let openEntry = allSidebarEntries.first(where: { isEntryCurrentlyOpen($0.info, openConvId: openConvId, windowTitles: windowTitles, entries: allSidebarEntries) }) {
                 prevId = openEntry.info.id
                 prevTitle = openEntry.info.title
             }
@@ -1786,7 +1879,7 @@ final class AppWatcher {
             let cand = entry.info
             if quarantinedConversations[cand.id] != nil { continue }
             if let failAt = failedSwitchCooldown[cand.id], now.timeIntervalSince(failAt) < 12.0 { continue }
-            if isEntryCurrentlyOpen(cand, openConvId: openConvId, windowTitles: windowTitles) { continue }
+            if isEntryCurrentlyOpen(cand, openConvId: openConvId, windowTitles: windowTitles, entries: allSidebarEntries) { continue }
 
             // 若目标红旗恰好就是原会话，说明我们正在回到原会话，清空自指返回目标避免日志出现「原会话: 自己」
             var effectivePrevId = prevId

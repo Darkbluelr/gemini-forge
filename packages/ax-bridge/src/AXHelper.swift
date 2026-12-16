@@ -583,6 +583,9 @@ enum AXHelper {
         windowTitlesProvider: (() -> [String])? = nil
     ) -> AXError {
         let beforeTitles = windowTitlesProvider?() ?? []
+        let beforeAlreadyMatchedExpected = expectedTitle.map {
+            !$0.isEmpty && windowTitleMatchesConversation(convTitle: $0, windowTitles: beforeTitles)
+        } ?? false
 
         var rowElem: AXUIElement? = nil
         var outlineElem: AXUIElement? = nil
@@ -613,7 +616,7 @@ enum AXHelper {
                     usleep(80_000)
                 }
                 if let titles = windowTitlesProvider?() {
-                    if let exp = expectedTitle, !exp.isEmpty {
+                    if let exp = expectedTitle, !exp.isEmpty, !beforeAlreadyMatchedExpected {
                         if windowTitleMatchesConversation(convTitle: exp, windowTitles: titles) {
                             return true
                         }

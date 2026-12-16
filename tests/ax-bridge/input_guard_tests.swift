@@ -207,6 +207,126 @@ do {
     check("IG-14 foreground 0 uses 5s threshold", !rapid6s.userInteracting && rapid6s.reason == "idle", "got interacting=\(rapid6s.userInteracting), reason=\(rapid6s.reason)")
 }
 
+// 6. Duplicate-title conversation resolution & open-entry disambiguation
+do {
+    let dupEntries = [
+        AppWatcher.OpenConversationCandidate(id: "c_1", title: "Wavec 加时补洞采集", isSelected: false),
+        AppWatcher.OpenConversationCandidate(id: "c_2", title: "Wavec 加时补洞采集", isSelected: false),
+        AppWatcher.OpenConversationCandidate(id: "c_3", title: "Wavec 加时补洞采集", isSelected: false),
+        AppWatcher.OpenConversationCandidate(id: "c_4", title: "Kortex", isSelected: false),
+    ]
+
+    let oc1 = AppWatcher.resolveOpenConversationId(
+        entries: dupEntries,
+        cachedTitleById: [:],
+        windowTitles: ["Wavec 加时补洞采集"],
+        preferredId: "c_3",
+        preferredTitle: "Wavec 加时补洞采集"
+    )
+    check("OC-01 duplicate titles preserve activeSwitched preferredId c_3", oc1 == "c_3", "got \(oc1 ?? "nil")")
+
+    let selectedSibling = [
+        AppWatcher.OpenConversationCandidate(id: "c_1", title: "Wavec 加时补洞采集", isSelected: true),
+        AppWatcher.OpenConversationCandidate(id: "c_3", title: "Wavec 加时补洞采集", isSelected: false),
+    ]
+    let oc2 = AppWatcher.resolveOpenConversationId(
+        entries: selectedSibling,
+        cachedTitleById: [:],
+        windowTitles: ["Wavec 加时补洞采集"],
+        preferredId: "c_3",
+        preferredTitle: "Wavec 加时补洞采集"
+    )
+    check("OC-02 isSelected sibling overrides preferredId", oc2 == "c_1", "got \(oc2 ?? "nil")")
+
+    let oc3 = AppWatcher.resolveOpenConversationId(
+        entries: dupEntries,
+        cachedTitleById: [:],
+        windowTitles: ["Wavec 加时补洞采集"],
+        preferredId: nil,
+        preferredTitle: nil
+    )
+    check("OC-03 ambiguous duplicate titles without selection or preferred return nil", oc3 == nil, "got \(oc3 ?? "nil")")
+
+    let oc4 = AppWatcher.resolveOpenConversationId(
+        entries: dupEntries,
+        cachedTitleById: [:],
+        windowTitles: ["Gemini - Kortex"],
+        preferredId: "c_3",
+        preferredTitle: "Wavec 加时补洞采集"
+    )
+    check("OC-04 switching to distinct title returns c_4", oc4 == "c_4", "got \(oc4 ?? "nil")")
+
+    let partialEntries = [
+        AppWatcher.OpenConversationCandidate(id: "c_1", title: "Wavec 加时补洞采集", isSelected: false),
+    ]
+    let oc5 = AppWatcher.resolveOpenConversationId(
+        entries: partialEntries,
+        cachedTitleById: [:],
+        windowTitles: ["Wavec 加时补洞采集"],
+        preferredId: "c_3",
+        preferredTitle: "Wavec 加时补洞采集"
+    )
+    check("OC-05 partial scan with only sibling keeps preferred c_3", oc5 == "c_3", "got \(oc5 ?? "nil")")
+
+    let cacheDup = [
+        "c_1": "Wavec 加时补洞采集",
+        "c_3": "Wavec 加时补洞采集",
+    ]
+    let oc6Nil = AppWatcher.resolveOpenConversationId(
+        entries: [],
+        cachedTitleById: cacheDup,
+        windowTitles: ["Wavec 加时补洞采集"],
+        preferredId: nil,
+        preferredTitle: nil
+    )
+    let oc6Pref = AppWatcher.resolveOpenConversationId(
+        entries: [],
+        cachedTitleById: cacheDup,
+        windowTitles: ["Wavec 加时补洞采集"],
+        preferredId: "c_3",
+        preferredTitle: nil
+    )
+    check("OC-06 cache-only duplicate returns nil unless preferredId matches", oc6Nil == nil && oc6Pref == "c_3", "got nil=\(oc6Nil ?? "nil"), pref=\(oc6Pref ?? "nil")")
+
+    let isC1OpenWhenC3Open = AppWatcher.isEntryOpenCandidate(
+        id: "c_1",
+        title: "Wavec 加时补洞采集",
+        isSelected: false,
+        openConvId: "c_3",
+        windowTitles: ["Wavec 加时补洞采集"],
+        entries: dupEntries
+    )
+    let isC3OpenWhenC3Open = AppWatcher.isEntryOpenCandidate(
+        id: "c_3",
+        title: "Wavec 加时补洞采集",
+        isSelected: false,
+        openConvId: "c_3",
+        windowTitles: ["Wavec 加时补洞采集"],
+        entries: dupEntries
+    )
+    let isC1OpenWhenAmbiguousNil = AppWatcher.isEntryOpenCandidate(
+        id: "c_1",
+        title: "Wavec 加时补洞采集",
+        isSelected: false,
+        openConvId: nil,
+        windowTitles: ["Wavec 加时补洞采集"],
+        entries: dupEntries
+    )
+    let isC4OpenWhenUniqueNil = AppWatcher.isEntryOpenCandidate(
+        id: "c_4",
+        title: "Kortex",
+        isSelected: false,
+        openConvId: nil,
+        windowTitles: ["Gemini - Kortex"],
+        entries: dupEntries
+    )
+    check(
+        "OC-07 isEntryOpenCandidate avoids duplicate-title sibling confusion",
+        !isC1OpenWhenC3Open && isC3OpenWhenC3Open && !isC1OpenWhenAmbiguousNil && isC4OpenWhenUniqueNil,
+        "c1_c3=\(isC1OpenWhenC3Open), c3_c3=\(isC3OpenWhenC3Open), ambig=\(isC1OpenWhenAmbiguousNil), uniq=\(isC4OpenWhenUniqueNil)"
+    )
+}
+
 print("INPUT GUARD TESTS: \(passed) passed, \(failed) failed (total \(passed + failed))")
 if failed > 0 {
     exit(1)
