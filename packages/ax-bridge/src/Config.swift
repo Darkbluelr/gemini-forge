@@ -33,6 +33,7 @@ let DEFAULT_RETURN_TO_PREVIOUS: Bool = true
 let DEFAULT_AUTO_EXPAND_SIDEBAR: Bool = true
 let DEFAULT_AUTO_SELECT_FIRST_QUESTION_OPTION: Bool = true
 let DEFAULT_IDLE_BEFORE_SWITCH_MS: Int = 5000
+let DEFAULT_FOREGROUND_IDLE_BEFORE_SWITCH_MS: Int = -1
 let DEFAULT_SIDEBAR_SWITCH_COOLDOWN_MS: Int = 5000
 let DEFAULT_STALE_ALERT_MINUTES: Int = 10
 
@@ -284,6 +285,7 @@ struct FileConfig: Codable {
     var auto_expand_collapsed_sidebar: Bool?
     var auto_select_first_question_option: Bool?
     var idle_before_switch_ms: Int?
+    var foreground_idle_before_switch_ms: Int?
     var sidebar_switch_cooldown_ms: Int?
     var excluded_conversations: [String]?
     var excluded_conversation_keywords: [String]?
@@ -315,6 +317,7 @@ struct FileConfig: Codable {
             auto_expand_collapsed_sidebar: DEFAULT_AUTO_EXPAND_SIDEBAR,
             auto_select_first_question_option: DEFAULT_AUTO_SELECT_FIRST_QUESTION_OPTION,
             idle_before_switch_ms: DEFAULT_IDLE_BEFORE_SWITCH_MS,
+            foreground_idle_before_switch_ms: DEFAULT_FOREGROUND_IDLE_BEFORE_SWITCH_MS,
             sidebar_switch_cooldown_ms: DEFAULT_SIDEBAR_SWITCH_COOLDOWN_MS,
             excluded_conversations: [],
             excluded_conversation_keywords: [],
@@ -349,6 +352,7 @@ struct Config {
     var autoExpandCollapsedSidebar: Bool = DEFAULT_AUTO_EXPAND_SIDEBAR
     var autoSelectFirstQuestionOption: Bool = DEFAULT_AUTO_SELECT_FIRST_QUESTION_OPTION
     var idleBeforeSwitchMs: Int = DEFAULT_IDLE_BEFORE_SWITCH_MS
+    var foregroundIdleBeforeSwitchMs: Int = DEFAULT_FOREGROUND_IDLE_BEFORE_SWITCH_MS
     var sidebarSwitchCooldownMs: Int = DEFAULT_SIDEBAR_SWITCH_COOLDOWN_MS
     var excludedConversations: [String] = []
     var excludedConversationKeywords: [String] = []
@@ -387,6 +391,7 @@ struct Config {
         if let v = fc.auto_expand_collapsed_sidebar { self.autoExpandCollapsedSidebar = v }
         if let v = fc.auto_select_first_question_option { self.autoSelectFirstQuestionOption = v }
         if let v = fc.idle_before_switch_ms { self.idleBeforeSwitchMs = max(0, v) }
+        if let v = fc.foreground_idle_before_switch_ms { self.foregroundIdleBeforeSwitchMs = (v < 0) ? -1 : v }
         if let v = fc.sidebar_switch_cooldown_ms { self.sidebarSwitchCooldownMs = max(500, v) }
         if let v = fc.excluded_conversations { self.excludedConversations = v }
         if let v = fc.excluded_conversation_keywords { self.excludedConversationKeywords = v }
@@ -425,6 +430,7 @@ struct Config {
             auto_expand_collapsed_sidebar: autoExpandCollapsedSidebar,
             auto_select_first_question_option: autoSelectFirstQuestionOption,
             idle_before_switch_ms: idleBeforeSwitchMs,
+            foreground_idle_before_switch_ms: foregroundIdleBeforeSwitchMs,
             sidebar_switch_cooldown_ms: sidebarSwitchCooldownMs,
             excluded_conversations: excludedConversations,
             excluded_conversation_keywords: excludedConversationKeywords,

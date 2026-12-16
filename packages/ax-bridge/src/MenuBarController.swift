@@ -496,8 +496,40 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         autoSwitchItem.target = self
         autoSwitchItem.state = config.autoSwitchFlaggedConversations ? .on : .off
-        autoSwitchItem.toolTip = "后台自动切换；操作鼠标、滚动或键盘时暂停切换，停顿 5 秒后再切"
+        autoSwitchItem.toolTip = "后台无障碍静默切页审批；配合下方前台防抢切策略，避免你在阅览或思考时被切走"
         menu.addItem(autoSwitchItem)
+
+        let fgModeDesc: String = {
+            if config.foregroundIdleBeforeSwitchMs < 0 {
+                return "仅后台切换"
+            } else if config.foregroundIdleBeforeSwitchMs == 0 {
+                return "5秒全切"
+            } else {
+                return "前台\(max(1, config.foregroundIdleBeforeSwitchMs / 1000))秒"
+            }
+        }()
+        let fgGuardItem = NSMenuItem(title: "前台防抢切 (\(fgModeDesc))", action: nil, keyEquivalent: "")
+        fgGuardItem.toolTip = "控制 Target App 在系统前台时是否允许自动切去别的对话（不影响当前对话内的按钮放行）"
+        let fgSubmenu = NSMenu()
+        let fgChoices: [(title: String, value: Int, tip: String)] = [
+            ("仅后台切换（前台不抢切 · 推荐）", -1, "只要目标 App 在前台，绝不切走当前对话；切到其他软件后立即恢复后台自动切页"),
+            ("前台静置 30 秒后再切", 30000, "停留在目标 App 且键鼠完全不动满 30 秒后，才允许后台切走"),
+            ("极速模式（前后台均 5 秒）", 0, "前后台统一使用 idle_before_switch_ms（默认 5 秒）")
+        ]
+        for choice in fgChoices {
+            let item = NSMenuItem(title: choice.title, action: #selector(selectForegroundIdleSwitchMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = choice.value
+            item.toolTip = choice.tip
+            if choice.value < 0 {
+                item.state = (config.foregroundIdleBeforeSwitchMs < 0) ? .on : .off
+            } else {
+                item.state = (config.foregroundIdleBeforeSwitchMs == choice.value) ? .on : .off
+            }
+            fgSubmenu.addItem(item)
+        }
+        fgGuardItem.submenu = fgSubmenu
+        menu.addItem(fgGuardItem)
 
         let returnPrevItem = NSMenuItem(
             title: "审批后返回原对话",
@@ -699,6 +731,17 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         config.autoSwitchFlaggedConversations.toggle()
         ConfigStore.save(config.toFileConfig(), to: config.effectiveConfigURL)
         Logger.log("CONFIG", "已切换自动切换红旗会话: \(config.autoSwitchFlaggedConversations)")
+        if isAuthorized && !isPaused {
+            monitor.updateConfig(config, restartIfRunning: true)
+        }
+        updateStatusIcon()
+    }
+
+    @objc private func selectForegroundIdleSwitchMode(_ sender: NSMenuItem) {
+        let val = (sender.tag < 0) ? -1 : sender.tag
+        config.foregroundIdleBeforeSwitchMs = val
+        ConfigStore.save(config.toFileConfig(), to: config.effectiveConfigURL)
+        Logger.log("CONFIG", "已切换前台防抢切模式: foreground_idle_before_switch_ms=\(val)")
         if isAuthorized && !isPaused {
             monitor.updateConfig(config, restartIfRunning: true)
         }

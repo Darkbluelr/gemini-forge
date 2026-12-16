@@ -366,10 +366,15 @@ extension AppWatcher {
 
             let cacheAge = Date().timeIntervalSince(updatedAt)
             if !cached.isEmpty && cacheAge <= 12.0 {
+                let isActive = app.isActive
+                let fgElapsed = currentForegroundActiveElapsed(appIsActive: isActive, now: Date())
                 let guardSnap = AXHelper.captureInputGuardSnapshot(
                     graceSeconds: keyboardGuardSeconds(),
-                    appIsActive: app.isActive,
+                    appIsActive: isActive,
                     idleBeforeSwitchMs: config.idleBeforeSwitchMs,
+                    foregroundIdleBeforeSwitchMs: config.foregroundIdleBeforeSwitchMs,
+                    respectForegroundGuard: true,
+                    foregroundActiveElapsed: fgElapsed,
                     candidateWindows: cachedWins,
                     ownerPid: pid,
                     checkDraft: false
@@ -404,10 +409,15 @@ extension AppWatcher {
                 return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "no_target_windows"])
             }
             let winTitles = wins.map { AXHelper.normalizeText(AXHelper.title($0)) }
+            let isActive = self.app.isActive
+            let fgElapsed = self.currentForegroundActiveElapsed(appIsActive: isActive, now: Date())
             let guardSnap = AXHelper.captureInputGuardSnapshot(
                 graceSeconds: self.keyboardGuardSeconds(),
-                appIsActive: self.app.isActive,
+                appIsActive: isActive,
                 idleBeforeSwitchMs: self.config.idleBeforeSwitchMs,
+                foregroundIdleBeforeSwitchMs: self.config.foregroundIdleBeforeSwitchMs,
+                respectForegroundGuard: true,
+                foregroundActiveElapsed: fgElapsed,
                 candidateWindows: wins,
                 ownerPid: self.pid,
                 checkDraft: true

@@ -444,11 +444,100 @@ extension AXHelper {
         return checkCursorOverVisibleWindow(windows, ownerPid: ownerPid, windowList: nil)
     }
 
+    struct InputGuardEvaluation {
+        let userInteracting: Bool
+        let reason: String
+        let idleSeconds: TimeInterval
+    }
+
+    /// 纯决策函数：统一判定切页防打扰状态，将「后台空闲切换」与「前台阅读保护（支持 -1 永不抢切或长阈值）」解耦
+    static func evaluateInputGuard(
+        appIsActive: Bool,
+        voiceActive: Bool,
+        keyHeld: Bool,
+        kbIdle: TimeInterval,
+        effectiveGrace: TimeInterval,
+        hasUnsentDraft: Bool,
+        cursorOverVisibleWindow: Bool,
+        activeInputIdle: TimeInterval,
+        clickIdle: TimeInterval,
+        pointerMotionIdle: TimeInterval,
+        idleBeforeSwitchMs: Int,
+        foregroundIdleBeforeSwitchMs: Int,
+        respectForegroundGuard: Bool = true,
+        foregroundActiveElapsed: TimeInterval? = nil
+    ) -> InputGuardEvaluation {
+        let idleSeconds: TimeInterval
+        if keyHeld || voiceActive {
+            idleSeconds = 0.0
+        } else if cursorOverVisibleWindow {
+            idleSeconds = min(activeInputIdle, pointerMotionIdle)
+        } else {
+            idleSeconds = activeInputIdle
+        }
+
+        let userInteracting: Bool
+        let reason: String
+        if voiceActive {
+            userInteracting = true
+            reason = "voice_active"
+        } else if keyHeld {
+            userInteracting = true
+            reason = "key_held"
+        } else if kbIdle < effectiveGrace {
+            userInteracting = true
+            reason = "keyboard_recent"
+        } else if hasUnsentDraft {
+            userInteracting = true
+            reason = "unsent_draft"
+        } else if respectForegroundGuard && appIsActive && foregroundIdleBeforeSwitchMs != 0 {
+            if foregroundIdleBeforeSwitchMs < 0 {
+                userInteracting = true
+                reason = "foreground_app_active"
+            } else {
+                let fgThresholdSec = Double(foregroundIdleBeforeSwitchMs) / 1000.0
+                let fgIdle = foregroundActiveElapsed.map { min(idleSeconds, max(0.0, $0)) } ?? idleSeconds
+                if fgIdle < fgThresholdSec {
+                    userInteracting = true
+                    reason = "foreground_reading"
+                } else {
+                    userInteracting = false
+                    reason = "idle"
+                }
+            }
+        } else if idleBeforeSwitchMs > 0 {
+            let thresholdSec = Double(idleBeforeSwitchMs) / 1000.0
+            if cursorOverVisibleWindow && min(activeInputIdle, pointerMotionIdle) < thresholdSec {
+                userInteracting = true
+                reason = (clickIdle < thresholdSec) ? "mouse_click_in_window" : "cursor_active_in_window"
+            } else if appIsActive && activeInputIdle < thresholdSec {
+                // 当 Gemini 处于前台但鼠标在另一块屏幕/窗口外时，被动 mouseMoved/scrollWheel 绝不触发 user_interacting；仅主动点击/按键才计入
+                userInteracting = true
+                reason = "active_input_recent"
+            } else {
+                userInteracting = false
+                reason = "idle"
+            }
+        } else {
+            userInteracting = false
+            reason = "idle"
+        }
+
+        return InputGuardEvaluation(
+            userInteracting: userInteracting,
+            reason: reason,
+            idleSeconds: idleSeconds
+        )
+    }
+
     /// 单遍采集完整防打扰状态快照（每次调用最多触发 1 次 HID 扫描、1 次 CoreAudio 查询、1 次 CGWindowListCopyWindowInfo）
     static func captureInputGuardSnapshot(
         graceSeconds: TimeInterval = 5.0,
         appIsActive: Bool,
         idleBeforeSwitchMs: Int,
+        foregroundIdleBeforeSwitchMs: Int = DEFAULT_FOREGROUND_IDLE_BEFORE_SWITCH_MS,
+        respectForegroundGuard: Bool = true,
+        foregroundActiveElapsed: TimeInterval? = nil,
         candidateWindows: [AXUIElement],
         ownerPid: pid_t,
         checkDraft: Bool = true
@@ -492,55 +581,31 @@ extension AXHelper {
             hasUnsentDraft = false
         }
 
-        let idleSeconds: TimeInterval
-        if keyHeld || voiceActive {
-            idleSeconds = 0.0
-        } else if cursorOverVisibleWindow {
-            idleSeconds = min(activeInputIdle, pointerMotionIdle)
-        } else {
-            idleSeconds = activeInputIdle
-        }
-
-        let userInteracting: Bool
-        let reason: String
-        if voiceActive {
-            userInteracting = true
-            reason = "voice_active"
-        } else if keyHeld {
-            userInteracting = true
-            reason = "key_held"
-        } else if kbIdle < effectiveGrace {
-            userInteracting = true
-            reason = "keyboard_recent"
-        } else if hasUnsentDraft {
-            userInteracting = true
-            reason = "unsent_draft"
-        } else if idleBeforeSwitchMs > 0 {
-            let thresholdSec = Double(idleBeforeSwitchMs) / 1000.0
-            if cursorOverVisibleWindow && min(activeInputIdle, pointerMotionIdle) < thresholdSec {
-                userInteracting = true
-                reason = (clickIdle < thresholdSec) ? "mouse_click_in_window" : "cursor_active_in_window"
-            } else if appIsActive && activeInputIdle < thresholdSec {
-                // 当 Gemini 处于前台但鼠标在另一块屏幕/窗口外时，被动 mouseMoved/scrollWheel 绝不触发 user_interacting；仅主动点击/按键才计入
-                userInteracting = true
-                reason = "active_input_recent"
-            } else {
-                userInteracting = false
-                reason = "idle"
-            }
-        } else {
-            userInteracting = false
-            reason = "idle"
-        }
+        let eval = evaluateInputGuard(
+            appIsActive: appIsActive,
+            voiceActive: voiceActive,
+            keyHeld: keyHeld,
+            kbIdle: kbIdle,
+            effectiveGrace: effectiveGrace,
+            hasUnsentDraft: hasUnsentDraft,
+            cursorOverVisibleWindow: cursorOverVisibleWindow,
+            activeInputIdle: activeInputIdle,
+            clickIdle: clickIdle,
+            pointerMotionIdle: pointerMotionIdle,
+            idleBeforeSwitchMs: idleBeforeSwitchMs,
+            foregroundIdleBeforeSwitchMs: foregroundIdleBeforeSwitchMs,
+            respectForegroundGuard: respectForegroundGuard,
+            foregroundActiveElapsed: foregroundActiveElapsed
+        )
 
         return InputGuardSnapshot(
-            idleSeconds: idleSeconds,
+            idleSeconds: eval.idleSeconds,
             keyboardActive: keyboardActive,
             voiceActive: voiceActive,
             hasUnsentDraft: hasUnsentDraft,
             cursorOverVisibleWindow: cursorOverVisibleWindow,
-            userInteracting: userInteracting,
-            reason: reason
+            userInteracting: eval.userInteracting,
+            reason: eval.reason
         )
     }
 }

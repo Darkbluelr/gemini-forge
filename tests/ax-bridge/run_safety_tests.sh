@@ -46,3 +46,15 @@ swiftc \
 
 echo "[2/2] Running exhaustive red-team security suite (config: ${CONFIG_PATH})"
 "${TMP_DIR}/safety_guard_redteam_bin" "${CONFIG_PATH}"
+
+cp "${SCRIPT_DIR}/input_guard_tests.swift" "${TMP_DIR}/main.swift"
+echo "[3/3] Compiling and running foreground input-guard test suite against ${SRC_DIR}"
+swiftc \
+  -framework AppKit \
+  -framework ApplicationServices \
+  -framework CoreAudio \
+  -framework Security \
+  "${SRCS[@]}" \
+  "${TMP_DIR}/main.swift" \
+  -o "${TMP_DIR}/input_guard_tests_bin"
+"${TMP_DIR}/input_guard_tests_bin"

@@ -11,6 +11,7 @@
   "excluded_conversations": [],
   "extra_dangerous_keywords": [],
   "fallback_poll_ms": 1000,
+  "foreground_idle_before_switch_ms": -1,
   "human_delay_max_ms": 3800,
   "human_delay_min_ms": 1000,
   "idle_before_switch_ms": 5000,

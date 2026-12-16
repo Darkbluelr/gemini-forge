@@ -202,6 +202,8 @@ final class AppWatcher {
     var pendingRescanReason: String? = nil
     private var lastGlobalClickTime: Date = .distantPast
     private var lastSidebarSwitchTime: Date = .distantPast
+    private var lastObservedAppIsActive: Bool = false
+    private var foregroundBecameActiveAt: Date? = nil
     private var _hasActiveApprovalSwitch: Bool = false
     var hasActiveApprovalSwitch: Bool {
         uiLock.lock()
@@ -1485,8 +1487,8 @@ final class AppWatcher {
                 DispatchQueue.main.async { [weak self] in
                     self?.scheduleScan(reason: "defer_return_launcher_lock", delayMs: 2200)
                 }
-            } else if isUserActivelyInteracting(with: candidateWindows) {
-                // 若用户在 Gemini 中主动点击了界面，取消自动切回，尊重人工浏览；仅移动/滚轮则顺延等待
+            } else if isUserActivelyInteracting(with: candidateWindows, respectForegroundGuard: false) {
+                // 若用户在 Gemini 中主动点击了界面，取消自动切回，尊重人工浏览；仅移动/滚轮则顺延等待（且切回原会话不被“前台不抢切”卡死）
                 let clickIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
                 if app.isActive && clickIdle < 2.0 {
                     pendingReturnTarget = nil
@@ -1705,16 +1707,41 @@ final class AppWatcher {
         return AXHelper.windowTitleMatchesConversation(convTitle: convTitle, windowTitles: windowTitles)
     }
 
+    func currentForegroundActiveElapsed(appIsActive: Bool, now: Date = Date()) -> TimeInterval? {
+        uiLock.lock()
+        defer { uiLock.unlock() }
+        if appIsActive {
+            if !lastObservedAppIsActive || foregroundBecameActiveAt == nil {
+                foregroundBecameActiveAt = now
+            }
+            lastObservedAppIsActive = true
+            return max(0.0, now.timeIntervalSince(foregroundBecameActiveAt ?? now))
+        } else {
+            lastObservedAppIsActive = false
+            foregroundBecameActiveAt = nil
+            return nil
+        }
+    }
+
     func keyboardGuardSeconds() -> TimeInterval {
         return max(5.0, Double(max(0, config.idleBeforeSwitchMs)) / 1000.0)
     }
 
-    /// 判断用户当前是否正在操作键盘/语音输入（全局任意 App）、在目标应用输入框起草内容，或与目标应用进行鼠标/触控板交互（与 /sidebar 共用单一快照口径）
-    func isUserActivelyInteracting(with candidateWindows: [AXUIElement], checkDraft: Bool = true) -> Bool {
+    /// 判断用户当前是否正在操作键盘/语音输入（全局任意 App）、在目标应用输入框起草内容，或处于前台阅读保护/鼠标交互期（与 /sidebar 共用单一快照口径）
+    func isUserActivelyInteracting(
+        with candidateWindows: [AXUIElement],
+        checkDraft: Bool = true,
+        respectForegroundGuard: Bool = true
+    ) -> Bool {
+        let isActive = app.isActive
+        let fgElapsed = respectForegroundGuard ? currentForegroundActiveElapsed(appIsActive: isActive, now: Date()) : nil
         let snap = AXHelper.captureInputGuardSnapshot(
             graceSeconds: keyboardGuardSeconds(),
-            appIsActive: app.isActive,
+            appIsActive: isActive,
             idleBeforeSwitchMs: config.idleBeforeSwitchMs,
+            foregroundIdleBeforeSwitchMs: config.foregroundIdleBeforeSwitchMs,
+            respectForegroundGuard: respectForegroundGuard,
+            foregroundActiveElapsed: fgElapsed,
             candidateWindows: candidateWindows,
             ownerPid: pid,
             checkDraft: checkDraft
