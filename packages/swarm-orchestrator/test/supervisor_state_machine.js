@@ -1101,6 +1101,91 @@ try {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // 12. Anti-avalanche wave_relay guards: flagged permission wait freeze,
+  //     unclaimed boot cap (=2) across >95s windows, and unmerged worktree check on shared board
+  // -------------------------------------------------------------------------
+  {
+    const { home, proj } = mkEnv("t12-anti-avalanche");
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("git", ["-C", proj, "init", "-q"]);
+    execFileSync("git", ["-C", proj, "config", "user.name", "Test"]);
+    execFileSync("git", ["-C", proj, "config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(proj, "README.md"), "init\n");
+    execFileSync("git", ["-C", proj, "add", "-A"]);
+    execFileSync("git", ["-C", proj, "commit", "-qm", "init"]);
+
+    const store = await openBoard("防雪崩验证", proj);
+    const nowIso = new Date().toISOString();
+    await store.update((st) => {
+      st.goal = "Prevent runaway window launches";
+      st.project = proj;
+      st.isolationMode = "shared";
+      st.agents["防雪崩验证-w1"] = { name: "防雪崩验证-w1", role: "worker", status: "online", lastSeen: nowIso };
+      st.tasks.push(
+        { id: 1, title: "已做完但未合入", status: "done", assignee: "防雪崩验证-w1", dependsOn: [], worktree: { status: "active", branch: "swarm/t1", path: path.join(proj, ".swarm", "worktrees", "t1") }, updatedAt: nowIso },
+        { id: 2, title: "独立可领1", status: "todo", assignee: null, dependsOn: [], updatedAt: nowIso },
+        { id: 3, title: "独立可领2", status: "todo", assignee: null, dependsOn: [], updatedAt: nowIso },
+        { id: 4, title: "独立可领3", status: "todo", assignee: null, dependsOn: [], updatedAt: nowIso },
+        { id: 5, title: "独立可领4", status: "todo", assignee: null, dependsOn: [], updatedAt: nowIso },
+        { id: 6, title: "依赖未合入#1的下游", status: "todo", assignee: null, dependsOn: [1], updatedAt: nowIso },
+      );
+    });
+
+    const spawned = [];
+    let mockSidebar = [
+      { id: "c_w2", title: "防雪崩验证-w2", is_in_progress: false, is_flagged: true },
+    ];
+    const supervisor = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "no-ax.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: "防雪崩验证", project: proj, label: "防雪崩验证" }],
+      openStoreFn: async () => store,
+      launchFn: async (opts) => {
+        spawned.push(...opts.workers.map((w) => w.name));
+        return { ok: true, code: "OK", results: opts.workers.map((w) => ({ name: w.name, status: "launched", conversationId: `c_${w.name}` })) };
+      },
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async () => ({ ok: true, user_interacting: false, idle_seconds: 120, entries: mockSidebar }),
+      },
+    });
+
+    const ops0 = supervisor.store.readBoardOps(proj, "防雪崩验证");
+    ops0.conversationIdByAgent = { "防雪崩验证-w2": "c_w2", "防雪崩验证-w3": "c_w3" };
+    ops0.pendingLaunches = [
+      { name: "防雪崩验证-w2", at: Date.now() - 360_000, conversationId: "c_w2", role: "worker" }, // 6m ago, flagged on folder permission
+      { name: "防雪崩验证-w3", at: Date.now() - 300_000, conversationId: "c_w3", role: "worker" }, // 5m ago, still streaming
+    ];
+    supervisor.store.writeBoardOps(proj, "防雪崩验证", ops0);
+
+    // Cycle 1: w2 is flagged (e.g. folder permission prompt) + #1 unmerged worktree blocks #6 even in shared mode
+    await supervisor.runCycle({ force: true });
+    assert.equal(spawned.length, 0, "MUST NOT spawn extra windows when a newly launched window is waiting on flagged approval");
+    const cards1 = supervisor.store.readCards();
+    assert.ok(cards1.some((c) => String(c.dedupKey).startsWith("approval_wait:")), "must surface approval_wait card");
+    assert.ok(cards1.some((c) => String(c.dedupKey).startsWith("upstream_unmerged:")), "must surface upstream_unmerged card even on shared board when ancestor has unmerged worktree");
+
+    // Cycle 2: User grants permission -> w2 & w3 both streaming (still unclaimed after 5-6m) -> unclaimed boot cap (=2) freezes 3rd window!
+    mockSidebar = [
+      { id: "c_w2", title: "防雪崩验证-w2", is_in_progress: true, is_flagged: false },
+      { id: "c_w3", title: "防雪崩验证-w3", is_in_progress: true, is_flagged: false },
+    ];
+    await supervisor.runCycle({ force: true });
+    assert.equal(spawned.length, 0, "MUST NOT spawn 3rd+ window while 2 unclaimed booting workers are still streaming past 95s");
+    assert.equal(supervisor.store.readCards().some((c) => String(c.dedupKey).startsWith("approval_wait:")), false, "approval_wait card must auto-dismiss once flag clears");
+
+    // Cycle 3: w2 stopped cleanly (not flagged, not streaming) -> only 1 streaming unclaimed (w3) < cap 2 -> spawns exactly 1 replacement!
+    mockSidebar = [
+      { id: "c_w2", title: "防雪崩验证-w2", is_in_progress: false, is_flagged: false },
+      { id: "c_w3", title: "防雪崩验证-w3", is_in_progress: true, is_flagged: false },
+    ];
+    await supervisor.runCycle({ force: true });
+    assert.equal(spawned.length, 1, "should spawn 1 replacement once dead launch clears and unclaimed count drops below cap");
+  }
+
   console.log("supervisor_state_machine tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

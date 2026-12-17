@@ -650,9 +650,14 @@ export class SwarmSupervisor {
         const sw = state.swarm || "default";
         const bKey = boardKey(proj, sw);
         const inProgCount = (state.tasks || []).filter((t) => t.status === "in_progress").length;
-        const workerPending = boardPolicy
-          .activePendingLaunches(ops, state, nowMs, 95_000, { role: "worker" })
-          .filter((p) => !p.role || p.role === "worker").length;
+        const bCtx = this.resolveBoardBridgeContext(ops, sidebarEntries, sidebarByPid);
+        const workerPending = boardPolicy.inspectBoardPendingWorkers(
+          ops,
+          state,
+          sidebarOk && !bCtx.missing ? bCtx.sidebarEntries : null,
+          nowMs,
+          { ttlMs: 120_000, sidebarPartial: bCtx.sidebarPartial },
+        ).count;
         perBoardActive[bKey] = inProgCount + workerPending;
         perBoardPending[bKey] = workerPending;
 
@@ -668,6 +673,11 @@ export class SwarmSupervisor {
         const counted = boardPolicy.countGlobalActiveWorkers(loadedBoards, {
           isManagedFn: (p, s) => this.isBoardManaged(p, s),
           readBoardOpsFn: (p, s) => this.store.readBoardOps(p, s),
+          sidebarEntriesForBoardFn: (_p, _s, bOps) => {
+            if (!sidebarOk) return null;
+            const bCtx = this.resolveBoardBridgeContext(bOps, sidebarEntries, sidebarByPid);
+            return bCtx.missing ? [] : { entries: bCtx.sidebarEntries, partial: bCtx.sidebarPartial };
+          },
           nowMs,
           maxBoardAgeHours,
           ignoreTempProjects: this.ignoreTempProjects,

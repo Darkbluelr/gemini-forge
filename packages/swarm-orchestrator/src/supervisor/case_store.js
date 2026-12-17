@@ -179,7 +179,13 @@ export class SupervisorCaseStore {
   writeBoardOps(project, swarm, ops) {
     const convEntries = Object.entries(ops.conversationIdByAgent || {}).slice(-50);
     const nowMs = Date.now();
-    const pending = (ops.pendingLaunches || []).filter((p) => p?.name && typeof p.at === "number" && nowMs - p.at < 180_000).slice(-20);
+    const pending = (ops.pendingLaunches || [])
+      .filter((p) => {
+        if (!p?.name || typeof p.at !== "number") return false;
+        if (p.failed === true || p.status === "failed" || p.status === "error") return false;
+        return nowMs - p.at < 30 * 60_000;
+      })
+      .slice(-30);
     const wakeFp = ops.lastManagerWakeFingerprint ?? ops.wakeFingerprint ?? null;
     const cleaned = {
       ...ops,

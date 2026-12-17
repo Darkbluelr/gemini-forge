@@ -29,6 +29,7 @@ import {
   countGlobalActiveWorkers,
   countWorkerRunnable,
   evaluateCloseoutReadiness,
+  inspectBoardPendingWorkers,
   nextFreshWorkerName,
 } from "../src/supervisor/board_policy.js";
 import {
@@ -725,6 +726,38 @@ try {
       ],
     };
     assert.equal(countWorkerRunnable(cancelledDepState), 1, "todo task depending on cancelled task must be runnable");
+
+    // Live-sidebar-aware pending tracking prevents 95s TTL amnesia while booting or flagged
+    const liveOps = {
+      spawnedNames: ["demo-w2", "demo-w3", "demo-w4", "demo-w5-old"],
+      conversationIdByAgent: {
+        "demo-w2": "c_w2",
+        "demo-w3": "c_w3",
+        "demo-w4": "c_w4",
+        "demo-w5-old": "c_w5_old",
+      },
+      pendingLaunches: [
+        { name: "demo-w2", at: nowMs - 400_000, conversationId: "c_w2", role: "worker" }, // >120s, flagged -> keep!
+        { name: "demo-w3", at: nowMs - 300_000, conversationId: "c_w3", role: "worker" }, // >120s, stopped cleanly -> drop!
+      ],
+    };
+    const liveState = {
+      swarm: "demo",
+      agents: {
+        "demo-w5-old": { name: "demo-w5-old", role: "worker", status: "online", lastSeen: recentIso },
+      },
+      tasks: [{ id: 1, status: "todo", assignee: null }],
+    };
+    const liveSidebar = [
+      { id: "c_w2", title: "demo-w2", is_in_progress: false, is_flagged: true },
+      { id: "c_w3", title: "demo-w3", is_in_progress: false, is_flagged: false },
+      { id: "c_w4", title: "demo-w4", is_in_progress: true, is_flagged: false }, // trimmed from pendingLaunches, still streaming pre-join!
+      { id: "c_w5_old", title: "demo-w5-old", is_in_progress: true, is_flagged: false }, // already joined previously -> excluded from unclaimed!
+    ];
+    const pendingInfo = inspectBoardPendingWorkers(liveOps, liveState, liveSidebar, nowMs);
+    assert.deepEqual(pendingInfo.activeWorkers.map((w) => w.name).sort(), ["demo-w2", "demo-w4"]);
+    assert.equal(pendingInfo.hasFlaggedWait, true);
+    assert.deepEqual(pendingInfo.flaggedWorkers.map((w) => w.name), ["demo-w2"]);
   }
 
   console.log("supervisor_modules tests passed");

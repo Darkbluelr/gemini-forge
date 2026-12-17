@@ -183,6 +183,10 @@ export function activePendingLaunches(ops, state, nowMs = Date.now(), ttlMs = 95
   const list = Array.isArray(ops?.pendingLaunches) ? ops.pendingLaunches : [];
   if (!list.length || state?.finishedAt) return [];
   const wantRole = opts?.role ? String(opts.role).trim().toLowerCase() : null;
+  const sidebarEntries = Array.isArray(opts?.sidebarEntries) ? opts.sidebarEntries : null;
+  const sidebarPartial = Boolean(opts?.sidebarPartial);
+  const maxLiveTtlMs = Math.max(ttlMs, Number(opts?.maxLiveTtlMs ?? 30 * 60_000) || 30 * 60_000);
+  const convMap = ops?.conversationIdByAgent || {};
 
   // Drop a pending launch once the agent has actually claimed, completed, blocked, or submitted a task in state.tasks.
   // Do NOT drop it prematurely merely because the agent ran `swarmctl join` (which sets state.agents[name]) before `claim`!
@@ -196,12 +200,91 @@ export function activePendingLaunches(ops, state, nowMs = Date.now(), ttlMs = 95
   return list.filter((p) => {
     if (!p?.name || typeof p.at !== "number") return false;
     if (p.failed === true || p.status === "failed" || p.status === "error") return false;
-    if (nowMs - p.at > ttlMs) return false;
     if (wantRole && inferPendingLaunchRole(p) !== wantRole) return false;
     const norm = normalizeWorkerName(p.name);
     if (taskClaimedOrDoneAssignees.has(norm)) return false;
-    return true;
+
+    const age = nowMs - p.at;
+    if (age <= ttlMs) return true;
+    if (!sidebarEntries || age > maxLiveTtlMs) return false;
+
+    // Past initial boot window: keep active if its Gemini chat is still streaming or waiting on human approval (flagged)!
+    const directId = p.conversationId || convMap[p.name] || convMap[norm];
+    let entry = directId ? sidebarEntries.find((e) => e?.id === directId) || null : null;
+    if (!entry) {
+      entry = matchSidebarForAssignee(sidebarEntries, p.name, convMap)?.entry || null;
+    }
+    if (entry) {
+      return Boolean(entry.is_in_progress || entry.is_flagged);
+    }
+    return sidebarPartial && age <= 10 * 60_000;
   });
+}
+
+export function inspectBoardPendingWorkers(
+  ops,
+  state,
+  sidebarEntries = null,
+  nowMs = Date.now(),
+  opts = {},
+) {
+  const ttlMs = Number(opts?.ttlMs ?? 120_000);
+  const hasSidebar = Array.isArray(sidebarEntries);
+  const baseList = activePendingLaunches(ops, state, nowMs, ttlMs, {
+    role: "worker",
+    sidebarEntries: hasSidebar ? sidebarEntries : null,
+    sidebarPartial: Boolean(opts?.sidebarPartial),
+    maxLiveTtlMs: opts?.maxLiveTtlMs ?? 30 * 60_000,
+  }).filter((p) => !p.role || p.role === "worker");
+
+  const activeNames = new Set(baseList.map((p) => normalizeWorkerName(p.name)).filter(Boolean));
+  const convMap = ops?.conversationIdByAgent || {};
+  const claimedSet = new Set();
+  for (const t of state?.tasks || []) {
+    if (!t?.assignee || t.status === "cancelled" || t.status === "todo") continue;
+    const norm = normalizeWorkerName(t.assignee);
+    if (norm) claimedSet.add(norm);
+  }
+  const joinedSet = new Set(Object.keys(state?.agents || {}).map((k) => normalizeWorkerName(k)).filter(Boolean));
+
+  const extraLive = [];
+  if (hasSidebar && !state?.finishedAt) {
+    for (const rawName of ops?.spawnedNames || []) {
+      const name = String(rawName || "").trim();
+      const norm = normalizeWorkerName(name);
+      if (!norm || activeNames.has(norm) || claimedSet.has(norm) || joinedSet.has(norm)) continue;
+      if (inferPendingLaunchRole({ name }) !== "worker") continue;
+      const cid = convMap[name] || convMap[norm];
+      if (!cid) continue;
+      const entry = sidebarEntries.find((e) => e?.id === cid);
+      if (entry && (entry.is_in_progress || entry.is_flagged)) {
+        activeNames.add(norm);
+        extraLive.push({ name, conversationId: cid, role: "worker", fromSpawnedLedger: true });
+      }
+    }
+  }
+
+  const activeWorkers = [...baseList, ...extraLive];
+  const flaggedWorkers = [];
+  if (hasSidebar) {
+    for (const w of activeWorkers) {
+      const cid = w.conversationId || convMap[w.name] || convMap[normalizeWorkerName(w.name)];
+      const entry = (cid ? sidebarEntries.find((e) => e?.id === cid) : null)
+        || matchSidebarForAssignee(sidebarEntries, w.name, convMap)?.entry
+        || null;
+      if (entry?.is_flagged) {
+        flaggedWorkers.push({ name: w.name, conversationId: entry.id || cid || null, title: entry.title || "" });
+      }
+    }
+  }
+
+  return {
+    activeWorkers,
+    activeNames,
+    count: activeWorkers.length,
+    flaggedWorkers,
+    hasFlaggedWait: flaggedWorkers.length > 0,
+  };
 }
 
 export function countGlobalActiveWorkers(
@@ -209,6 +292,7 @@ export function countGlobalActiveWorkers(
   {
     isManagedFn = null,
     readBoardOpsFn = null,
+    sidebarEntriesForBoardFn = null,
     nowMs = Date.now(),
     maxBoardAgeHours = 6,
     ignoreTempProjects = true,
@@ -224,9 +308,20 @@ export function countGlobalActiveWorkers(
 
     const elig = isEligibleAutoBoard(state, { nowMs, maxBoardAgeHours, ignoreTempProjects });
     const ops = item?.ops || (typeof readBoardOpsFn === "function" ? readBoardOpsFn(proj, sw) : null);
-    const pendingWorkerCount = ops
-      ? activePendingLaunches(ops, state, nowMs, 95_000, { role: "worker" }).length
-      : 0;
+    let pendingWorkerCount = 0;
+    if (ops) {
+      if (typeof sidebarEntriesForBoardFn === "function") {
+        const sbInfo = sidebarEntriesForBoardFn(proj, sw, ops);
+        const sbList = Array.isArray(sbInfo) ? sbInfo : sbInfo?.entries;
+        const sbPartial = Array.isArray(sbInfo) ? false : Boolean(sbInfo?.partial);
+        pendingWorkerCount = inspectBoardPendingWorkers(ops, state, Array.isArray(sbList) ? sbList : null, nowMs, {
+          ttlMs: 120_000,
+          sidebarPartial: sbPartial,
+        }).count;
+      } else {
+        pendingWorkerCount = activePendingLaunches(ops, state, nowMs, 95_000, { role: "worker" }).length;
+      }
+    }
 
     if (!elig.ok) {
       // Allow counting an in-flight worker launch on a fresh non-temp, non-stale managed board right before its first join/claim

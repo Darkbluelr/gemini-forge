@@ -14,9 +14,23 @@ function isTimeoutFailure(res) {
   return /timed?\s*out/i.test(String(res?.message || ""));
 }
 
-function getActivePendingWorkers(ops, state, nowMs) {
-  const list = boardPolicy.activePendingLaunches(ops, state, nowMs, 95_000, { role: "worker" });
-  return list.filter((p) => !p.role || p.role === "worker");
+function getActivePendingWorkersInfo(ops, state, sidebarEntries, nowMs, sidebarPartial = false) {
+  if (typeof boardPolicy.inspectBoardPendingWorkers === "function") {
+    return boardPolicy.inspectBoardPendingWorkers(ops, state, sidebarEntries, nowMs, {
+      ttlMs: 120_000,
+      sidebarPartial,
+    });
+  }
+  const activeWorkers = boardPolicy
+    .activePendingLaunches(ops, state, nowMs, 95_000, { role: "worker" })
+    .filter((p) => !p.role || p.role === "worker");
+  return {
+    activeWorkers,
+    activeNames: new Set(activeWorkers.map((p) => String(p.name || "").trim().toLowerCase()).filter(Boolean)),
+    count: activeWorkers.length,
+    flaggedWorkers: [],
+    hasFlaggedWait: false,
+  };
 }
 
 export async function runWaveRelayPhase(
@@ -119,14 +133,30 @@ export async function runWaveRelayPhase(
       return (t.dependsOn || []).every((id) => allTasks.find((x) => x.id === id)?.status === "done");
     });
     const boardIsoMode = isolationPolicy(state).mode;
-    const needsUpCheck = proj && candidateTodos.some((t) => (t.isolation || boardIsoMode) === "worktree" && (t.dependsOn?.length > 0));
+    const byTaskId = new Map(allTasks.map((t) => [t.id, t]));
+    const hasUnmergedAncestorWorktree = (task) => {
+      const seen = new Set();
+      const stack = [...(task.dependsOn || [])];
+      while (stack.length) {
+        const id = stack.pop();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const up = byTaskId.get(id);
+        if (!up) continue;
+        if (up.worktree && up.worktree.status !== "merged" && up.worktree.status !== "cancelled") return true;
+        if (up.worktree && !up.worktree.noChanges && !up.mergeCommit && !up.worktree.mergeCommit) return true;
+        for (const depId of up.dependsOn || []) stack.push(depId);
+      }
+      return false;
+    };
+    const needsUpCheck = proj && candidateTodos.some((t) => ((t.isolation || boardIsoMode) === "worktree" && (t.dependsOn?.length > 0)) || hasUnmergedAncestorWorktree(t));
     const gitInfo = needsUpCheck ? isGitRepoWithHead(proj) : null;
     const dirtyMain = gitInfo?.ok ? listMainDirtyFiles(proj) : [];
     const runnableTodoTasks = [];
     const upstreamBlockedTodos = [];
     for (const t of candidateTodos) {
       const effIso = t.isolation || boardIsoMode;
-      if (effIso === "worktree" && (t.dependsOn?.length > 0) && gitInfo?.ok) {
+      if (((effIso === "worktree" && (t.dependsOn?.length > 0)) || hasUnmergedAncestorWorktree(t)) && gitInfo?.ok) {
         const up = verifyUpstreamLanded(proj, state, t, { gitInfo, dirtyMain });
         if (!up.ok) {
           upstreamBlockedTodos.push({ task: t, upstream: up });
@@ -168,8 +198,8 @@ export async function runWaveRelayPhase(
 
     // 2) P1-9: Unassign stale pre-assigned todo tasks REGARDLESS of claimableByFresh === 0,
     // sync in-memory state.tasks immediately, and release orphaned locks owned by the dead agent (even without taskId).
-    const activePendingWorkers = getActivePendingWorkers(ops, state, nowMs);
-    const activePendingWorkerNames = new Set(activePendingWorkers.map((p) => String(p.name || "").trim().toLowerCase()));
+    const pendingInfo = getActivePendingWorkersInfo(ops, state, boardSidebarEntries, nowMs, Boolean(boardBridge.sidebarPartial));
+    const activePendingWorkerNames = pendingInfo.activeNames;
     const preAssignedTodos = runnableTodoTasks.filter((t) => Boolean(String(t.assignee || "").trim()));
     if (preAssignedTodos.length > 0 && typeof store?.update === "function") {
       const staleTaskIds = [];
@@ -244,10 +274,48 @@ export async function runWaveRelayPhase(
 
     // ---- FOREGROUND LAUNCH DECISION ----
     const claimableByFresh = runnableTodoTasks.filter((t) => !t.assignee).length;
-    // P1-9: Count only worker-role pending launches so in-flight Manager launches never starve Worker wave relay!
-    const pendingCount = activePendingWorkers.length;
+    // P1-9: Count only worker-role pending launches (plus live/flagged unclaimed chats in sidebar)
+    const pendingCount = pendingInfo.count;
     const effectiveRunnable = Math.max(0, claimableByFresh - pendingCount);
     if (effectiveRunnable <= 0) continue;
+
+    // Anti-avalanche guard 1: If any freshly launched worker on this board is still unclaimed AND flagged in Gemini
+    // (e.g. waiting on OS folder permission or manual tool confirmation), freeze further auto-spawns immediately.
+    const approvalCardKey = `approval_wait:${bKey}`;
+    if (pendingInfo.hasFlaggedWait) {
+      const namesStr = pendingInfo.flaggedWorkers.map((w) => w.name).join("、");
+      const { isNew } = ctx.store.upsertCard({
+        dedupKey: approvalCardKey,
+        severity: "warn",
+        swarm: sw,
+        project: proj,
+        title: `看板「${sw}」有新窗等待授权，已暂停继续自动开窗`,
+        summary: `已拉起的新窗口（${namesStr}）尚未认领任务并在 Gemini 中触发红旗等待确认（常见为文件夹访问权限弹窗），避免重复开出多个同类弹窗窗口已自动暂停接力。`,
+        recommendation: "请在 Gemini 中处理该窗口的授权/确认弹窗后等待其认领任务，随后会自动恢复接力。",
+        actions: [{ id: "dismiss", label: "知道了" }],
+      });
+      if (isNew) {
+        ctx.store.appendTimeline({
+          kind: "warn",
+          swarm: sw,
+          summary: `检测到 ${namesStr} 等待 Gemini 授权确认，已暂停继续自动开新窗防堆积`,
+        });
+      }
+      if (typeof ctx._noteSkip === "function") ctx._noteSkip("pending_flagged_wait");
+      continue;
+    } else if (typeof ctx.store.readCards === "function") {
+      const staleWaitCard = ctx.store.readCards().find((c) => c.dedupKey === approvalCardKey);
+      if (staleWaitCard && typeof ctx.store.dismissCard === "function") {
+        ctx.store.dismissCard(staleWaitCard.id);
+      }
+    }
+
+    // Anti-avalanche guard 2: Cap concurrent unclaimed booting workers per board (default 2) so slow startups never pile up 4-5+ extra windows.
+    const maxUnclaimedPending = Math.max(1, Number(ctx.config.maxUnclaimedPendingPerBoard ?? 2));
+    if (pendingCount >= maxUnclaimedPending) {
+      if (typeof ctx._noteSkip === "function") ctx._noteSkip("pending_boot_cap");
+      continue;
+    }
 
     const boardActive = perBoardActive[bKey] || 0;
     if (boardActive >= ctx.config.maxPerBoardWorkers) {
