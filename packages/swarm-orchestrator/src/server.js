@@ -928,7 +928,7 @@ export function createServer() {
           parts.splice(
             1,
             0,
-            `HOST LAUNCH COMMAND (quote verbatim to the user when asking them to start local workers; change only the count 1..5, NEVER omit --swarm or invent flags):\n${launchCmd}`,
+            `HOST LAUNCH COMMAND (quote verbatim to the user when asking them to start local workers; change only the count 1..15, NEVER omit --swarm or invent flags):\n${launchCmd}`,
           );
           // The dashboard starts with the manager, and the user gets its link in the manager's first reply.
           const url = await ensureDashboard({ swarm: session.store.swarm, project: session.store.project });

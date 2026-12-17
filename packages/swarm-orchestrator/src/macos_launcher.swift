@@ -16,7 +16,7 @@ import Foundation
 //      (e) Edit -> Paste menu item (Cmd+V) owned by Gemini's PID
 //      (f) Native send_button AXPress (or single Return keystroke while Gemini is frontmost)
 //      (g) Post-launch conversation Rename sheet ONLY after verifying "重命名此对话"/"Rename" static title + AXTextField + Cancel/Confirm buttons
-//   3. Hard cap of 5 workers per host CLI invocation (paced in waves of 2).
+//   3. Hard cap of 15 workers per host CLI invocation (paced in waves of 2).
 //   4. Preserves and restores the user's clipboard text via defer.
 
 let GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
@@ -24,7 +24,7 @@ let KNOWN_GEMINI_BUNDLE_IDS: Set<String> = [
     "com.google.geminimacos",
     "com.custom.gemini.second",
 ]
-let HARD_MAX_WORKERS = 5
+let HARD_MAX_WORKERS = 15
 
 struct WorkerSpec: Decodable {
     let name: String

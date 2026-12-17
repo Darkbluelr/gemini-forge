@@ -1004,6 +1004,16 @@ footer{margin-top:40px;padding-top:12px;border-top:1px solid var(--rule);display
       <option value="3">3 个窗口</option>
       <option value="4">4 个窗口</option>
       <option value="5">5 个窗口</option>
+      <option value="6">6 个窗口</option>
+      <option value="7">7 个窗口</option>
+      <option value="8">8 个窗口</option>
+      <option value="9">9 个窗口</option>
+      <option value="10">10 个窗口</option>
+      <option value="11">11 个窗口</option>
+      <option value="12">12 个窗口</option>
+      <option value="13">13 个窗口</option>
+      <option value="14">14 个窗口</option>
+      <option value="15">15 个窗口</option>
     </select>
     <button class="btn primary" id="launchBtn" type="button">启动本波</button>
     <button class="btn" id="notifyBtn" type="button" aria-pressed="true" title="波次完成/全部done/受阻时弹 macOS 系统通知">🔔 通知: 开</button>

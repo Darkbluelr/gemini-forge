@@ -1,6 +1,6 @@
 // Scenario A one-shot macOS desktop launcher bridge for Swarm Board.
 // Hard guardrails:
-//   - Max 5 workers per host CLI call (HARD_MAX_WORKERS = 5), paced in waves of 2.
+//   - Max 15 workers per host CLI call (HARD_MAX_WORKERS = 15), paced in waves of 2.
 //   - Strictly one-shot: no loops, no auto-"continue", no approval/permission dialog clicking.
 //   - Always returns copy-ready fallback prompts and actionable diagnostics on permission/sandbox errors.
 
@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const HARD_MAX_WORKERS = 5;
+export const HARD_MAX_WORKERS = 15;
 function resolveDefaultLauncherBin() {
   const candidates = [
     "/opt/homebrew/lib/gemini-mcp/bin/swarm-window-launcher",

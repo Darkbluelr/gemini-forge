@@ -54,16 +54,16 @@ const entry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "
   assert.match(rp, /Pass agent="rev-1", swarm="default", project="\/tmp\/demo-repo"/);
 }
 
-// 2. Hard worker cap (1..5), duplicate name, and invalid role checks
+// 2. Hard worker cap (1..15), duplicate name, and invalid role checks
 {
-  assert.equal(HARD_MAX_WORKERS, 5);
-  await assert.rejects(() => launchDesktopWorkers({ workers: [] }), /Provide 1 to 5 workers/);
+  assert.equal(HARD_MAX_WORKERS, 15);
+  await assert.rejects(() => launchDesktopWorkers({ workers: [] }), /Provide 1 to 15 workers/);
   await assert.rejects(
     () =>
       launchDesktopWorkers({
-        workers: [{ name: "w1" }, { name: "w2" }, { name: "w3" }, { name: "w4" }, { name: "w5" }, { name: "w6" }],
+        workers: Array.from({ length: 16 }, (_, i) => ({ name: `w${i + 1}` })),
       }),
-    /at most 5 workers/,
+    /at most 15 workers/,
   );
   await assert.rejects(
     () => launchDesktopWorkers({ workers: [{ name: "Worker 1" }, { name: "worker-1" }] }),
@@ -162,35 +162,22 @@ if (process.platform === "darwin" && fs.existsSync(DEFAULT_LAUNCHER_BIN)) {
   assert.equal(sbJson.ok, false);
   assert.equal(sbJson.code, "SANDBOX_BLOCKED");
 
-  const dry5 = spawnSync(DEFAULT_LAUNCHER_BIN, ["--launch"], {
+  const dry15 = spawnSync(DEFAULT_LAUNCHER_BIN, ["--launch"], {
     input: JSON.stringify({
-      workers: [
-        { name: "w1", prompt: "a" },
-        { name: "w2", prompt: "b" },
-        { name: "w3", prompt: "c" },
-        { name: "w4", prompt: "d" },
-        { name: "w5", prompt: "e" },
-      ],
+      workers: Array.from({ length: 15 }, (_, i) => ({ name: `w${i + 1}`, prompt: "a" })),
       dryRun: true,
     }),
     encoding: "utf8",
   });
-  assert.equal(dry5.status, 0, `dryRun 5 failed: ${dry5.stderr || dry5.stdout}`);
-  const dry5Json = JSON.parse(dry5.stdout.trim());
-  assert.equal(dry5Json.ok, true);
-  assert.equal(dry5Json.code, "DRY_RUN_OK");
-  assert.equal(dry5Json.results.length, 5);
+  assert.equal(dry15.status, 0, `dryRun 15 failed: ${dry15.stderr || dry15.stdout}`);
+  const dry15Json = JSON.parse(dry15.stdout.trim());
+  assert.equal(dry15Json.ok, true);
+  assert.equal(dry15Json.code, "DRY_RUN_OK");
+  assert.equal(dry15Json.results.length, 15);
 
   const tooMany = spawnSync(DEFAULT_LAUNCHER_BIN, ["--launch"], {
     input: JSON.stringify({
-      workers: [
-        { name: "w1", prompt: "a" },
-        { name: "w2", prompt: "b" },
-        { name: "w3", prompt: "c" },
-        { name: "w4", prompt: "d" },
-        { name: "w5", prompt: "e" },
-        { name: "w6", prompt: "f" },
-      ],
+      workers: Array.from({ length: 16 }, (_, i) => ({ name: `w${i + 1}`, prompt: "a" })),
       dryRun: true,
     }),
     encoding: "utf8",
@@ -201,15 +188,18 @@ if (process.platform === "darwin" && fs.existsSync(DEFAULT_LAUNCHER_BIN)) {
   assert.equal(tooManyJson.code, "INVALID_WORKER_COUNT");
 }
 
-// 5. Host CLI: 1..5 args, auto latest active board, 60s launch reservation anti-collision, TTL expiry
+// 5. Host CLI: 1..15 args, auto latest active board, 60s launch reservation anti-collision, TTL expiry
 {
   assert.equal(parseLaunchCliArgs([]).count, 1);
   assert.equal(parseLaunchCliArgs(["3"]).count, 3);
-  assert.equal(parseLaunchCliArgs(["5", "/tmp/x", "--paste-only"]).autoSend, false);
+  assert.equal(parseLaunchCliArgs(["15", "/tmp/x", "--paste-only"]).autoSend, false);
   assert.deepEqual(parseLaunchCliArgs(["--names", "Worker A,worker-b,worker-c"]).names, ["worker-a", "worker-b", "worker-c"]);
-  assert.throws(() => parseLaunchCliArgs(["6"]), /between 1 and 5/);
-  assert.throws(() => parseLaunchCliArgs(["0"]), /between 1 and 5/);
-  assert.throws(() => parseLaunchCliArgs(["--names", "w1,w2,w3,w4,w5,w6"]), /At most 5/);
+  assert.throws(() => parseLaunchCliArgs(["16"]), /between 1 and 15/);
+  assert.throws(() => parseLaunchCliArgs(["0"]), /between 1 and 15/);
+  assert.throws(
+    () => parseLaunchCliArgs(["--names", Array.from({ length: 16 }, (_, i) => `w${i + 1}`).join(",")]),
+    /At most 15/,
+  );
 
   const nowIso = new Date().toISOString();
   const picked = pickNextWorkerNames(

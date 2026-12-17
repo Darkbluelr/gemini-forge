@@ -175,6 +175,7 @@ try {
       const html = await (await fetch(`${baseUrl}/`)).text();
       assert.ok(html.includes(csrfToken), "CSRF token should be embedded in HTML");
       assert.match(html, /启动本波/);
+      assert.match(html, /<option value="15">15 个窗口<\/option>/);
       assert.doesNotMatch(html, /copyMgrBtn/);
 
       // GET /api returns wave.runnable=1 (#3 is unlocked!), default isolationMode="worktree", and managerPrompt
@@ -201,13 +202,22 @@ try {
       });
       assert.equal(badOrig.status, 403);
 
-      // POST /api/launch WITH invalid count 9 -> 400
+      // POST /api/launch WITH invalid count 16 -> 400
       const badCnt = await fetch(`${baseUrl}/api/launch`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
-        body: JSON.stringify({ swarm: "wave-demo", project: proj, count: 9 }),
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, count: 16 }),
       });
       assert.equal(badCnt.status, 400);
+
+      // POST /api/launch WITH valid manual count 15 -> 200
+      const ok15 = await fetch(`${baseUrl}/api/launch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm-token": csrfToken },
+        body: JSON.stringify({ swarm: "wave-demo", project: proj, count: 15, role: "worker", dryRun: true }),
+      });
+      assert.equal(ok15.status, 200);
+      assert.equal((await ok15.json()).launchedNames.length, 15);
 
       // POST /api/launch VALID auto count -> 200, launches 1 worker in cli mode
       const okRes = await fetch(`${baseUrl}/api/launch`, {

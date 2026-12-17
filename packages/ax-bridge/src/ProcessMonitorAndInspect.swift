@@ -493,8 +493,8 @@ final class ProcessMonitor {
     /// 代理运行本地 swarm-window-launcher：继承 GeminiAXBridge.app 的 macOS 辅助功能 TCC 授权，
     /// 使 launchd 常驻的 swarm-dashboard 无需给 /usr/local/bin/node 单独授 TCC 即可稳定开窗。
     private func handleBridgeLaunchWorkers(body: [String: Any]) -> BridgeResponse {
-        guard let workers = body["workers"] as? [[String: Any]], !workers.isEmpty, workers.count <= 5 else {
-            return BridgeResponse(statusCode: 400, body: ["ok": false, "code": "INVALID_WORKER_COUNT", "message": "workers must contain 1..5 items"])
+        guard let workers = body["workers"] as? [[String: Any]], !workers.isEmpty, workers.count <= 15 else {
+            return BridgeResponse(statusCode: 400, body: ["ok": false, "code": "INVALID_WORKER_COUNT", "message": "workers must contain 1..15 items"])
         }
         let binPath = BrandDefaults.launcherBinaryPath
         guard FileManager.default.isExecutableFile(atPath: binPath) else {
