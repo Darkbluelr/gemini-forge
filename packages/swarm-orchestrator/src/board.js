@@ -12,9 +12,9 @@ import { pushEvent } from "./store.js";
 // A task whose holder has made no swarm call (and, with the hooks, used no tool) for this long goes back on the board.
 export const REASSIGN_MS = (Number(process.env.SWARM_REASSIGN_MINUTES) || 20) * 60_000;
 // Zero-MCP swarmctl workers execute autonomously via gbatch without mid-task polling heartbeats;
-// give them a generous 90-minute silence threshold so active 20-45 min tasks & file locks are never reclaimed prematurely.
+// give them a generous 180-minute fallback threshold and never let CLI `claim` invoke this without `--reclaim-stale`.
 export const CLI_REASSIGN_MS =
-  (Number(process.env.SWARM_CLI_REASSIGN_MINUTES) || Number(process.env.SWARM_REASSIGN_MINUTES) || 90) * 60_000;
+  (Number(process.env.SWARM_CLI_REASSIGN_MINUTES) || Number(process.env.SWARM_REASSIGN_MINUTES) || 180) * 60_000;
 // Workers post progress at least this often; past it they get a reminder, and at twice it (with the hooks)
 // their other tools are paused until they post one.
 export const HEARTBEAT_MS = (Number(process.env.SWARM_HEARTBEAT_MINUTES) || 5) * 60_000;
@@ -96,15 +96,17 @@ export function returnStalledTasks(state) {
   for (const t of state.tasks) {
     const a = t.assignee && state.agents[t.assignee];
     if (!a || !OPEN(t)) continue;
-    const quiet = Date.now() - Date.parse(a.lastSeen);
+    if (t.status !== "in_progress" && t.status !== "todo") continue;
+    const quiet = Math.max(0, Date.now() - Date.parse(a.lastSeen));
     const threshold = a.client === "swarmctl" ? CLI_REASSIGN_MS : REASSIGN_MS;
-    const gone = a.status === "offline" || quiet > threshold;
+    // Never let a transient offline status instantly forfeit an active in_progress task at 0-1 min.
+    const gone = t.status === "in_progress" ? quiet > threshold : a.status === "offline" || quiet > threshold;
     if (!gone || isWaiting(a)) continue;
     const mins = Math.round(quiet / 60_000);
-    if (t.status === "in_progress" || t.status === "blocked") {
+    if (t.status === "in_progress") {
       t.notes.push({ by: "swarm", at: nowIso(), text: `Returned to the board: ${a.name} was silent for ${mins} min.${t.progress ? ` It had reported ${t.progress}%.` : ""}` });
       t.status = "todo";
-    } else if (t.status !== "todo") continue;
+    }
     t.assignee = null;
     t.updatedAt = nowIso();
     for (const [p, l] of Object.entries(state.locks)) if (l.taskId === t.id) delete state.locks[p];

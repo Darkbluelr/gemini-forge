@@ -844,6 +844,77 @@ try {
     }
   }
 
+  // 16. Anti-duplicate-claim ownership & returnStalledTasks guards
+  {
+    const { returnStalledTasks } = await import("../src/board.js");
+    const { openBoard } = await import("../src/store.js");
+    const guardProj = path.join(tmp, "proj-ownership-guard");
+    fs.mkdirSync(guardProj, { recursive: true });
+    const guardBase = ["--project", guardProj, "--swarm", "own-guard"];
+
+    await ctl(["join", ...guardBase, "--agent", "mgr", "--role", "manager", "--goal", "Prevent duplicate claims"]);
+    await ctl(["create", ...guardBase, "--agent", "mgr", "--title", "Long task 1"]);
+    await ctl(["create", ...guardBase, "--agent", "mgr", "--title", "Unclaimed task 2"]);
+
+    assert.equal((await ctl(["claim", ...guardBase, "--agent", "w1"])).code, 0);
+    assert.equal((await ctl(["done", ...guardBase, "--agent", "w1", "--task", "1", "--status", "todo", "--summary", "handoff"])).code, 0);
+    assert.equal((await ctl(["claim", ...guardBase, "--agent", "w2", "--task", "1"])).code, 0);
+
+    const hijackTodo = await ctl(["done", ...guardBase, "--agent", "w1", "--task", "1", "--status", "todo", "--summary", "late overwrite"]);
+    assert.equal(hijackTodo.code, 1, "former owner MUST NOT reset new owner's in_progress task to todo");
+    assert.match(hijackTodo.out, /SWARM_NOT_ASSIGNEE/);
+
+    const hijackDone = await ctl(["done", ...guardBase, "--agent", "w1", "--task", "1", "--status", "done", "--summary", "late done"]);
+    assert.equal(hijackDone.code, 1, "former owner MUST NOT mark new owner's task done");
+    assert.match(hijackDone.out, /SWARM_NOT_ASSIGNEE/);
+
+    const hijackProg = await ctl(["progress", ...guardBase, "--agent", "w1", "--task", "1", "--pct", "99"]);
+    assert.equal(hijackProg.code, 1, "former owner MUST NOT update progress on another owner's task");
+    assert.match(hijackProg.out, /SWARM_NOT_ASSIGNEE/);
+
+    const hijackLock = await ctl(["lock", ...guardBase, "--agent", "w1", "--task", "1", "src/shared.js"]);
+    assert.equal(hijackLock.code, 1, "former owner MUST NOT acquire lock under another owner's task");
+    assert.match(hijackLock.out, /SWARM_NOT_ASSIGNEE/);
+
+    const unclaimedWorkerDone = await ctl(["done", ...guardBase, "--agent", "w1", "--task", "2", "--status", "done", "--summary", "skip claim"]);
+    assert.equal(unclaimedWorkerDone.code, 1, "worker MUST NOT close unclaimed todo task without claiming it");
+    assert.match(unclaimedWorkerDone.out, /SWARM_NOT_ASSIGNEE/);
+
+    const mgrCancel = await ctl(["done", ...guardBase, "--agent", "mgr", "--task", "2", "--status", "cancelled", "--summary", "dropped"]);
+    assert.equal(mgrCancel.code, 0, "manager MUST still be allowed to cancel any task");
+
+    // Verify w2 still holds #1 cleanly
+    const ownStore = await openBoard("own-guard", guardProj);
+    const stAfterHijack = await ownStore.view();
+    assert.equal(stAfterHijack.tasks.find((t) => t.id === 1)?.status, "in_progress");
+    assert.equal(stAfterHijack.tasks.find((t) => t.id === 1)?.assignee, "w2");
+
+    // Simulate w2 silent for 120m + offline status, and a blocked task #3
+    const ago120 = new Date(Date.now() - 120 * 60_000).toISOString();
+    const ago1 = new Date(Date.now() - 60_000).toISOString();
+    await ownStore.update((st) => {
+      st.agents.w2.lastSeen = ago120;
+      st.agents.w2.status = "offline";
+      st.agents.w3 = { name: "w3", role: "worker", client: "swarmctl", status: "offline", joinedAt: ago120, lastSeen: ago1 };
+      st.tasks.push({ id: 3, title: "Blocked external", status: "blocked", assignee: "w3", dependsOn: [], notes: [], createdAt: ago120, updatedAt: ago1 });
+    });
+
+    // Normal `swarmctl claim` without --reclaim-stale MUST NOT steal w2's in_progress task or w3's blocked task!
+    const clIdle = await ctl(["claim", ...guardBase, "--agent", "w4"]);
+    assert.equal(clIdle.code, 0);
+    assert.match(clIdle.out, /SWARM_IDLE/);
+
+    // Direct returnStalledTasks must NEVER return blocked tasks or offline in_progress tasks under CLI_REASSIGN_MS (180m)
+    const stDirect = await ownStore.view();
+    const movedShort = returnStalledTasks(stDirect);
+    assert.equal(movedShort.length, 0, "blocked and <180m offline cli in_progress tasks must NOT be reclaimed");
+
+    // Verify reserved task prompt targets --task <id> and includes SWARM_NOT_ASSIGNEE stop rule
+    const reservedPrompt = buildWorkerLaunchPrompt({ name: "own-guard-w5", role: "worker", project: guardProj, swarm: "own-guard", mode: "cli", taskId: 7 });
+    assert.match(reservedPrompt, /swarmctl claim.*--task 7/);
+    assert.match(reservedPrompt, /SWARM_NOT_ASSIGNEE/);
+  }
+
   console.log("swarmctl & dashboard launch tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

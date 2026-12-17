@@ -14,6 +14,85 @@ import * as taskDiagnostics from "../task_diagnostics.js";
 
 const MAX_CALLBACK_RECOVERIES_PER_TASK = Number(supervisorConstants.MAX_CALLBACK_RECOVERIES_PER_TASK) || 6;
 const MAX_CONSECUTIVE_DEFERS_PER_TASK = Number(supervisorConstants.MAX_CONSECUTIVE_DEFERS_PER_TASK) || 3;
+const WORKSPACE_ACTIVE_WINDOW_MS = 10 * 60_000;
+const SKIP_WALK_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", ".next", ".swarm"]);
+
+function newestMtimeInDir(rootDir, { maxDepth = 4, maxEntries = 300, cutoffMs = 0 } = {}) {
+  if (!rootDir || !fs.existsSync(rootDir)) return null;
+  let newestMs = 0;
+  let newestPath = null;
+  let seen = 0;
+  const stack = [{ dir: rootDir, depth: 0 }];
+  while (stack.length > 0 && seen < maxEntries) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (seen >= maxEntries) break;
+      seen++;
+      if (ent.isDirectory()) {
+        if (depth < maxDepth && !SKIP_WALK_DIRS.has(ent.name)) {
+          stack.push({ dir: path.join(dir, ent.name), depth: depth + 1 });
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const full = path.join(dir, ent.name);
+      try {
+        const st = fs.statSync(full);
+        if (st.mtimeMs > newestMs) {
+          newestMs = st.mtimeMs;
+          newestPath = path.relative(rootDir, full) || ent.name;
+          if (cutoffMs > 0 && newestMs >= cutoffMs) {
+            return { newestMs, newestPath };
+          }
+        }
+      } catch {
+        // ignore vanished temp file
+      }
+    }
+  }
+  return newestMs > 0 ? { newestMs, newestPath } : null;
+}
+
+function hasRecentWorkspaceActivity(project, state, task, nowMs, windowMs = WORKSPACE_ACTIVE_WINDOW_MS) {
+  const cutoffMs = nowMs - windowMs;
+  if (task?.worktree?.path) {
+    const wtHit = newestMtimeInDir(task.worktree.path, { cutoffMs });
+    if (wtHit && wtHit.newestMs >= cutoffMs) {
+      return {
+        active: true,
+        ageMin: Math.max(0, Math.round((nowMs - wtHit.newestMs) / 60_000)),
+        sample: wtHit.newestPath,
+      };
+    }
+  }
+  const baseRoot = task?.worktree?.path || project;
+  if (baseRoot && state?.locks && typeof state.locks === "object") {
+    for (const [lockPath, lockInfo] of Object.entries(state.locks)) {
+      if (!lockInfo) continue;
+      if (lockInfo.taskId !== task?.id && lockInfo.by !== task?.assignee) continue;
+      const full = path.isAbsolute(lockPath) ? lockPath : path.join(baseRoot, lockPath);
+      try {
+        const st = fs.statSync(full);
+        if (st.mtimeMs >= cutoffMs) {
+          return {
+            active: true,
+            ageMin: Math.max(0, Math.round((nowMs - st.mtimeMs) / 60_000)),
+            sample: lockPath,
+          };
+        }
+      } catch {
+        // file may not exist on disk
+      }
+    }
+  }
+  return { active: false, ageMin: null, sample: null };
+}
 
 function parseMs(val) {
   if (!val) return 0;
@@ -313,7 +392,7 @@ export async function launchHandoverWorker(
     const releaseRes = await ctx._releaseTaskForHandover(store, taskId, reason, { reserveFor: nextName });
 
     const res = await ctx.launchFn({
-      workers: [{ name: nextName, role: "worker", mode: "cli", focus: handoffBrief }],
+      workers: [{ name: nextName, role: "worker", mode: "cli", focus: handoffBrief, ...(taskId != null ? { taskId } : {}) }],
       project: proj,
       swarm: sw,
       mode: "cli",
@@ -687,7 +766,20 @@ export async function runRecoveryPhase(
             continue;
           }
 
-          // P0-2 & P0-6: Do NOT let !boardHasStreamingChat block parallel-wave handover when a dead worker truly vanished!
+          // P0-2 & P0-6: Do NOT let !boardHasStreamingChat block parallel-wave handover when a dead worker truly vanished,
+          // EXCEPT refuse to steal a task whose worktree/locked files were modified on disk within the last 10 min!
+          const wsMissing = !force ? hasRecentWorkspaceActivity(proj, state, task, nowMs) : { active: false };
+          if (wsMissing.active) {
+            ctx.store.appendTaskEvent(
+              proj,
+              sw,
+              task,
+              "defer_wait",
+              `工作区近 ${wsMissing.ageMin}m 仍有文件修改 (${wsMissing.sample})，暂缓失联换窗`,
+              { lastActionAt: nowMs, lastActionKind: "defer_wait" },
+            );
+            continue;
+          }
           if ((caseFile?.handoverCount || 0) < 1 && hasHandoverSlot) {
             if (!canLaunchForeground) {
               wantedForegroundLaunch = true;
@@ -794,8 +886,13 @@ export async function runRecoveryPhase(
           summary: `检查 ${task.assignee} (#${task.id}) 失败 (${errCode}，第 ${nextFails} 次)`,
         });
 
+        const wsInspect = !force ? hasRecentWorkspaceActivity(proj, state, task, nowMs) : { active: false };
+        const pastInspectSilence = force || silentMinutes >= ctx.config.staleSilenceMinutes;
+        const requiredFails = errCode === "window_title_mismatch" ? 3 : 2;
         const wantsAutoHandover =
-          (nextFails >= 2 || (errCode === "scan_queue_timeout" && silentMinutes >= ctx.config.staleSilenceMinutes)) &&
+          !wsInspect.active &&
+          pastInspectSilence &&
+          (nextFails >= requiredFails || errCode === "scan_queue_timeout") &&
           (curCase.handoverCount || 0) < 1 &&
           hasHandoverSlot;
 
@@ -1180,8 +1277,36 @@ export async function runRecoveryPhase(
         const lastNudgeAt = Number(updatedCase.lastNudgeAt || 0);
         const movedSinceNudge = lastNudgeAt > 0 && lastMovedMs > lastNudgeAt;
         const nudgesSinceMove = movedSinceNudge ? 0 : totalNudges;
+        const isFinalReport = taskDiagnostics.looksLikeFinalReport(insp.last_assistant_reply || "");
+        const effMoved = lastMovedMs || nowMs;
+        const pastStaleSilence = force || nowMs - effMoved >= ctx.config.staleSilenceMinutes * 60_000;
+        const wsActivity = !force ? hasRecentWorkspaceActivity(proj, state, task, nowMs) : { active: false };
 
-        if (nudgesSinceMove < 1 && totalNudges < maxNudgesPerTask) {
+        if (wsActivity.active) {
+          ctx.store.appendTaskEvent(
+            proj,
+            sw,
+            task,
+            "defer_wait",
+            `工作区近 ${wsActivity.ageMin}m 仍有文件修改 (${wsActivity.sample})，原窗口/后台任务仍在执行，暂缓催单与换窗`,
+            { lastActionAt: actionDoneAt, lastActionKind: "defer_wait" },
+          );
+          ctx.store.appendTimeline({
+            kind: "defer",
+            swarm: sw,
+            taskId: task.id,
+            summary: `检测到 ${task.assignee} (#${task.id}) 工作区近 ${wsActivity.ageMin}m 仍有写入，已防误抢暂缓换窗`,
+          });
+          continue;
+        }
+
+        const shouldNudge =
+          totalNudges < maxNudgesPerTask &&
+          (nudgesSinceMove < 1 || (!isFinalReport && !pastStaleSilence));
+        const readyForAutoHandover =
+          isFinalReport || (pastStaleSilence && totalNudges >= maxNudgesPerTask) || force;
+
+        if (shouldNudge) {
           const nudgeText = taskDiagnostics.buildDoneOrContinueNudge(task.id);
           const nudged = await ctx.bridge.sendReply({
             conversationId: entry.id,
@@ -1234,7 +1359,7 @@ export async function runRecoveryPhase(
             });
             if (isNew) ctx.notifyFn(`AI Supervisor · ${sw} 未结单提醒`, card.title);
           }
-        } else {
+        } else if (readyForAutoHandover) {
           if (hasHandoverSlot && (updatedCase.handoverCount || 0) < 1) {
             if (!canLaunchForeground) {
               wantedForegroundLaunch = true;
@@ -1283,6 +1408,12 @@ export async function runRecoveryPhase(
             lastActionKind: "zombie_escalated",
           });
           if (isNew) ctx.notifyFn(`AI Supervisor · ${sw} 待核验收口`, card.title);
+        } else {
+          // Ambiguous mid-task silence before staleSilenceMinutes even after reaching nudge cap: wait cleanly instead of hijacking early.
+          ctx.store.appendTaskEvent(proj, sw, task, "defer_wait", `已达催单次数上限 (${totalNudges}/${maxNudgesPerTask}) 但未满静默阈值 ${ctx.config.staleSilenceMinutes}m，暂缓换窗`, {
+            lastActionAt: actionDoneAt,
+            lastActionKind: "defer_wait",
+          });
         }
       } else if (verdict.action === "escalate_human") {
         const { card, isNew } = ctx.store.upsertCard({

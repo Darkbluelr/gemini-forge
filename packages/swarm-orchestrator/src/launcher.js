@@ -115,6 +115,7 @@ export function buildWorkerLaunchPrompt({
   mode = "mcp",
   requireReview = false,
   isolationMode = "worktree",
+  taskId = null,
 }) {
   const cleanName = normalizeWorkerName(name);
   const cleanRole = String(role || "worker").trim().toLowerCase() || "worker";
@@ -138,8 +139,11 @@ export function buildWorkerLaunchPrompt({
         cleanIsolation === "worktree"
           ? `   - 【Worktree 隔离与分层校验】若 \`swarmctl claim\` 输出 \`WORKTREE ISOLATION: ACTIVE\` 与 \`WorktreePath: <dir>\`，**所有**代码阅读、编辑（\`gbatch\` / \`run_command\`）与测试校验都必须在 \`WorktreePath\` 内执行（**禁止**修改主项目根目录中的文件！）。执行 \`swarmctl done\` 时你的任务分支会自动提交并串行合流回主干；若返回 \`[SWARM_MERGE_CONFLICT]\`，在你的 worktree 内运行 \`git -C "<WorktreePath>" merge <baseBranch>\` 解决冲突、复跑验证后再重新执行 \`swarmctl done\`。并行任务在 worktree 内运行完整局部/包测试（若仓库存在 \`.devbox/devbox.py\`，可运行 \`python3 .devbox/devbox.py lint-files <files>\`），将全仓严格门禁（如 \`devbox.py check <slice-id> --strict\` 与 \`archive --recheck\`）留给最终集成/归档任务。`
           : `   - 【共享工作区与分层校验】当前看板为共享工作目录（shared）模式：**必须先用 \`swarmctl lock\` 严格锁定归属文件**再改码；仅运行归属文件范围内的局部单测/类型检查（若仓库存在 \`.devbox/devbox.py\`，仅运行 \`python3 .devbox/devbox.py lint-files <files>\`）；并发改码期间**严禁**运行全仓严格门禁（如 \`devbox.py check --strict\`），避免并发校验 TOCTOU 与队友编译冲突（将完整全仓校验与归档留给最终集成阶段）。`;
+      const targetTaskId = Number.isInteger(Number(taskId)) && Number(taskId) > 0 ? Number(taskId) : null;
       lines.push(
-        `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明；如果输出包含 \`[SWARM_IDLE]\`，说明当前暂无可领任务，直接回复结束本轮即可。`,
+        targetTaskId
+          ? `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags} --task ${targetTaskId}\` 认领已为你预留的接力任务 #${targetTaskId}；如果输出包含 \`[SWARM_IDLE]\` 或提示该任务已被他人认领/完成，直接回复并结束本轮，禁止转抢其他任务。`
+          : `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明；如果输出包含 \`[SWARM_IDLE]\`，说明当前暂无可领任务，直接回复结束本轮即可。`,
         `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> <文件路径...>\` 登记要修改的文件。`,
         isolationRule,
         `3. 严禁调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`（避免云端上传与大仓检索超时）：代码阅读/检索/符号定位/校验统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / sym / outline / check）；改码按形态选工具（单文件含引号/反斜杠/模板字符串/正则或多处改动优先用原生 \`multi_replace_file_content\` / \`replace_file_content\` / \`write_to_file\`，禁止写 \`python3 - <<'PY' .replace()\` 改码脚本；跨文件或须原子生效用 \`gbatch patch\`）；查看截图使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
@@ -148,7 +152,7 @@ export function buildWorkerLaunchPrompt({
           requireReview
             ? `【本看板已开启强制必审门禁】本地双门禁（测试 + 静态检查）全绿后，**严禁直接结单**！必须先调用可读取本地目录的外部 Harness（按当前已启用的本地外部 Harness Skill / CLI / 工具协议执行，**严禁使用内置云端子代理**）执行只读独立审查（传入工作区路径、任务 AC、改动文件范围与真实门禁退出码，并显式要求只读不得改码）拿到 \`VERDICT: PASS\`（若为 \`PASS_WITH_MINOR_FIXES\` 则原地修完 Minor 并复跑绿灯；严禁用本窗自审或内置子代理顶替），随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --review PASS --review-ref <外部审查会话或任务ID> --summary "<改动说明、验证退出码与审查结论>"\` 提交结单；缺少有效 \`--review\` / \`--review-ref\` 会被直接拒单（exit 1）。`
             : `验证通过后，若看板说明/技能要求独立审查（或 \`claim\` 输出提示 \`REVIEW GATE: REQUIRED\`），须先调用可读取本地目录的外部 Harness（按当前已启用的本地外部 Harness Skill / CLI / 工具协议执行，**禁止内置云端子代理**）执行只读独立审查拿到 \`VERDICT: PASS\`（或修完 Minor 复跑绿灯）并带 \`--review PASS --review-ref <外部审查会话或任务ID>\`；随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --summary "<改动说明与验证退出码>"\` 提交结单。`
-        }看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status todo/blocked），禁止只写总结汇报而不结单。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
+        }看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status todo/blocked），禁止只写总结汇报而不结单。若任何 \`swarmctl\` 命令返回 \`[SWARM_NOT_ASSIGNEE]\`（说明任务已交接给其他窗口），必须立即停止修改文件与合并操作并结束本轮。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
         `5. 跨代理协作消息（保持看板 Conversations 有效互通）：改动公共接口/Schema/导出符号、踩到影响并行或下游任务的坑、或需要给后续波次留交接提醒时，运行 \`/opt/homebrew/bin/swarmctl msg${baseFlags} --to "*" --text "<简短契约/踩坑提醒>"\`（或在结单时直接附带 \`--broadcast "<提醒>"\`）；\`claim\` / \`lock\` / \`progress\` 输出中若附带 \`Unread messages\`，必须优先阅读并遵守队友约定。`,
         `6. 异常停靠与接力铁律（严格区分三类场景）：`,
         `   - 本机命令通道临时断连，或窗口仍健康仅触及单回合 120 步上限 → 保持 \`in_progress\`（不要解锁、不要标 blocked），简洁列出检查点并请回复「继续」由 Supervisor 原地续跑；`,
@@ -567,6 +571,7 @@ export async function launchDesktopWorkers({
       mode: w?.mode || mode,
       requireReview: w?.requireReview ?? requireReview,
       isolationMode: w?.isolationMode ?? isolationMode,
+      taskId: w?.taskId ?? null,
     });
     return { name, role, prompt };
   });

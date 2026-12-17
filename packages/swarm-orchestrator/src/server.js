@@ -1176,6 +1176,12 @@ export function createServer() {
             `[WORKTREE_UNMERGED] Task #${task_id} has an unmerged git worktree (${task.worktree.branch || task.worktree.path}). Close it with \`swarmctl done --task ${task_id}\` so its branch merges cleanly into main HEAD before marking done.`,
           );
         }
+        const role = String(member(state, s.name).role || "worker").toLowerCase();
+        if (role === "worker" && task.assignee && task.assignee !== s.name) {
+          throw new Error(
+            `[SWARM_NOT_ASSIGNEE] Task #${task_id} is currently assigned to ${task.assignee} (status=${task.status}), not ${s.name}. Stop modifying it.`,
+          );
+        }
         const changes = [];
         if (title) task.title = title;
         if (description) task.description = description;

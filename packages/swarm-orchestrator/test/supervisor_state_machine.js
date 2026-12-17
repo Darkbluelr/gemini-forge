@@ -1186,6 +1186,123 @@ try {
     assert.equal(spawned.length, 1, "should spawn 1 replacement once dead launch clears and unclaimed count drops below cap");
   }
 
+  // 14. Anti-premature-handover guards: active workspace mtime, mid-task silence < staleSilenceMinutes, and window_title_mismatch
+  {
+    const home = path.join(tmpRoot, "home-anti-steal");
+    const proj = path.join(tmpRoot, "proj-anti-steal");
+    const wtDir = path.join(proj, ".swarm", "worktrees", "t1");
+    fs.mkdirSync(wtDir, { recursive: true });
+    fs.writeFileSync(path.join(wtDir, "active_work.py"), "print('running')\n");
+    const store = await openBoard("防抢单保护", proj);
+    const min15Ago = new Date(Date.now() - 15 * 60_000).toISOString();
+    await store.update((st) => {
+      st.goal = "防抢单测试";
+      st.project = proj;
+      st.agents["防抢单保护-w1"] = { name: "防抢单保护-w1", role: "worker", client: "swarmctl", status: "online", lastSeen: min15Ago };
+      st.agents["防抢单保护-w2"] = { name: "防抢单保护-w2", role: "worker", client: "swarmctl", status: "online", lastSeen: min15Ago };
+      st.agents["防抢单保护-w3"] = { name: "防抢单保护-w3", role: "worker", client: "swarmctl", status: "online", lastSeen: min15Ago };
+      st.tasks.push(
+        {
+          id: 1,
+          title: "活跃工作树长任务",
+          status: "in_progress",
+          assignee: "防抢单保护-w1",
+          dependsOn: [],
+          claimedAt: min15Ago,
+          updatedAt: min15Ago,
+          progressAt: min15Ago,
+          worktree: { path: wtDir, branch: "swarm/anti/t1", status: "active" },
+        },
+        {
+          id: 2,
+          title: "标题错配长任务",
+          status: "in_progress",
+          assignee: "防抢单保护-w2",
+          dependsOn: [],
+          claimedAt: min15Ago,
+          updatedAt: min15Ago,
+          progressAt: min15Ago,
+        },
+        {
+          id: 3,
+          title: "中途静默未收尾任务",
+          status: "in_progress",
+          assignee: "防抢单保护-w3",
+          dependsOn: [],
+          claimedAt: min15Ago,
+          updatedAt: min15Ago,
+          progressAt: min15Ago,
+        },
+      );
+    });
+
+    const handovers = [];
+    const sup = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "no-ax.json"),
+      supervisorConfigPath: path.join(home, "no-sup.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: "防抢单保护", project: proj, label: "防抢单保护" }],
+      openStoreFn: async () => store,
+      launchFn: async (opts) => {
+        handovers.push(opts);
+        return { ok: true, code: "OK", results: opts.workers.map((w) => ({ name: w.name, status: "launched" })) };
+      },
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async () => ({
+          ok: true,
+          user_interacting: false,
+          idle_seconds: 120,
+          entries: [
+            { id: "c_w1", title: "防抢单保护-w1", is_in_progress: false, is_flagged: false, is_ready: true },
+            { id: "c_w2", title: "防抢单保护-w2", is_in_progress: false, is_flagged: false, is_ready: true },
+            { id: "c_w3", title: "防抢单保护-w3", is_in_progress: false, is_flagged: false, is_ready: true },
+          ],
+        }),
+        inspectChat: async ({ conversationId }) => {
+          if (conversationId === "c_w2") {
+            return { ok: false, error: "window_title_mismatch" };
+          }
+          return {
+            ok: true,
+            is_streaming: false,
+            has_composer: true,
+            composer_draft_empty: true,
+            last_assistant_reply: "正在执行中等时长步骤，尚未进入收尾阶段。",
+            error_banner: "",
+          };
+        },
+        sendReply: async () => ({ ok: true, sent: true }),
+      },
+    });
+    sup.config.staleSilenceMinutes = 25;
+    sup.config.maxNudgesPerTask = 2;
+    sup.config.taskCooldownSec = 30;
+
+    sup.store.writeTaskCase(proj, "防抢单保护", 1, {
+      taskId: 1, swarm: "防抢单保护", project: proj, assignee: "防抢单保护-w1",
+      status: "in_progress", nudgeCount: 1, lastNudgeAt: Date.now() - 200_000, lastActionAt: Date.now() - 200_000,
+    });
+    sup.store.writeTaskCase(proj, "防抢单保护", 2, {
+      taskId: 2, swarm: "防抢单保护", project: proj, assignee: "防抢单保护-w2",
+      status: "in_progress", inspectFailCount: 1, lastActionAt: Date.now() - 200_000,
+    });
+    sup.store.writeTaskCase(proj, "防抢单保护", 3, {
+      taskId: 3, swarm: "防抢单保护", project: proj, assignee: "防抢单保护-w3",
+      status: "in_progress", nudgeCount: 1, lastNudgeAt: Date.now() - 200_000, lastActionAt: Date.now() - 200_000,
+    });
+
+    await sup.runCycle({ force: false });
+    assert.equal(handovers.length, 0, "MUST NOT handover #1 (active worktree mtime), #2 (window_title_mismatch < staleSilenceMinutes), or #3 (ambiguous mid-task idle < staleSilenceMinutes)");
+    const c1 = sup.store.readTaskCase(proj, "防抢单保护", 1);
+    assert.equal(c1.handoverCount || 0, 0);
+    assert.equal(c1.lastActionKind, "defer_wait", "#1 active worktree must defer cleanly");
+    const c3 = sup.store.readTaskCase(proj, "防抢单保护", 3);
+    assert.equal(c3.nudgeCount, 2, "#3 must send 2nd nudge instead of hijacking mid-task");
+  }
+
   console.log("supervisor_state_machine tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

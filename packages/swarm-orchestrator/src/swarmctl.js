@@ -110,6 +110,22 @@ export function countWaveRunnable(state) {
   return (state.tasks || []).filter((t) => t.status === "todo" && depsDone(state, t) && cache.check(t).ok).length;
 }
 
+function assertTaskOwnership(state, task, agent, { force = false } = {}) {
+  if (force) return { ok: true };
+  const role = String(state.agents?.[agent]?.role || "worker").trim().toLowerCase();
+  if (role === "manager") return { ok: true };
+  if (role === "reviewer" && (task.status === "review" || !task.assignee || task.assignee === agent)) {
+    return { ok: true };
+  }
+  if (task.assignee && task.assignee !== agent) {
+    return { ok: false, code: "NOT_ASSIGNEE", owner: task.assignee, status: task.status };
+  }
+  if (!task.assignee && task.status === "todo") {
+    return { ok: false, code: "NOT_ASSIGNEE", owner: null, status: task.status };
+  }
+  return { ok: true };
+}
+
 function ensureAgent(state, name, role = "worker") {
   if (!name) throw new Error("--agent <name> is required");
   let a = state.agents[name];
@@ -356,7 +372,7 @@ Commands:
   config    [--require-review on|off|auto] [--isolation worktree|shared|auto]   (Inspect or update board policy toggles)
   status    Show board totals, runnable count, agents, tasks, locks, and notes
   create    --agent <name> (--file <json> | stdin JSON | --title "..." [--desc "..."] [--depends 1,2] [--isolation worktree|shared])
-  claim     --agent <name> [--task <id>] [--isolation worktree|shared | --shared | --no-worktree]   (Non-blocking! Prints [SWARM_IDLE] if nothing runnable -> STOP TURN)
+  claim     --agent <name> [--task <id>] [--isolation worktree|shared | --shared | --no-worktree] [--reclaim-stale]   (Non-blocking! Prints [SWARM_IDLE] if nothing runnable -> STOP TURN)
   lock      --agent <name> <file1> [file2 ...] [--task <id>]
   unlock    --agent <name> [file1 ...]
   progress  --agent <name> --task <id> --pct <0-100> [--eta "..."] [--note "..."]
@@ -669,7 +685,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const claimIsolationOverride = parseIsolationFlag(flags, { allowAuto: false, allowShorthand: true });
     const res = await store.update((state) => {
       ensureAgent(state, agent, "worker");
-      returnStalledTasks(state);
+      if (flags["reclaim-stale"]) returnStalledTasks(state);
       const msgs = takeUnread(state, agent);
 
       const busy = state.tasks.find((t) => t.assignee === agent && t.status === "in_progress");
@@ -898,6 +914,13 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const allowShared = Boolean(flags["allow-shared"] || flags.shared);
     const res = await store.update((state) => {
       ensureAgent(state, agent, "worker");
+      if (taskId != null) {
+        const t = state.tasks.find((x) => x.id === taskId);
+        if (t) {
+          const own = assertTaskOwnership(state, t, agent, { force: Boolean(flags.force) });
+          if (!own.ok) return { ok: false, notAssignee: own, taskId, taskTitle: t.title, conflicts: [], crossBoardConflicts: [] };
+        }
+      }
       const projRoot = state.project || project || null;
       const conflicts = [];
       const keys = rest.map((p) => normalizePathKey(p, projRoot)).filter(Boolean);
@@ -935,6 +958,13 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       return { ok: true, locked: keys, sharedWith: crossBoardConflicts, messages: msgs };
     });
     if (!res.ok) {
+      if (res.notAssignee) {
+        emit(
+          res,
+          `[SWARM_NOT_ASSIGNEE] Refused to lock files for #${res.taskId} ("${res.taskTitle || ""}"): currently owned by ${res.notAssignee.owner || "(unclaimed)"} (status=${res.notAssignee.status}). Stop editing and do NOT override another window's task.`,
+        );
+        return 1;
+      }
       if (res.crossBoardConflicts?.length) {
         const lines = res.crossBoardConflicts.map(
           (c) => `  - ${c.file} (locked by ${c.swarm}/${c.by}${c.taskId != null ? `#${c.taskId}` : ""}, ${c.ageMin}m ago)`,
@@ -989,14 +1019,25 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       ensureAgent(state, agent, "worker");
       const t = state.tasks.find((x) => x.id === taskId);
       if (!t) throw new Error(`No task #${taskId}`);
+      const own = assertTaskOwnership(state, t, agent, { force: Boolean(flags.force) });
+      if (!own.ok) {
+        return { ok: false, code: "NOT_ASSIGNEE", id: t.id, title: t.title, owner: own.owner, status: own.status };
+      }
       if (pct != null && !Number.isNaN(pct)) t.progress = Math.max(0, Math.min(100, Math.round(pct)));
       if (flags.eta) t.eta = String(flags.eta);
       if (flags.note) t.notes.push({ by: agent, at: now(), text: String(flags.note) });
       t.updatedAt = t.progressAt = now();
       pushEvent(state, agent, "task_updated", `${agent} updated #${t.id} (${t.progress}%)`);
       const msgs = takeUnread(state, agent);
-      return { id: t.id, progress: t.progress, eta: t.eta, messages: msgs };
+      return { ok: true, id: t.id, progress: t.progress, eta: t.eta, messages: msgs };
     });
+    if (!res.ok && res.code === "NOT_ASSIGNEE") {
+      emit(
+        res,
+        `[SWARM_NOT_ASSIGNEE] Refused to update progress on #${res.id} ("${res.title || ""}"): task is assigned to ${res.owner || "(unclaimed)"} (status=${res.status}), not ${agent}. Stop editing this task immediately.`,
+      );
+      return 1;
+    }
     emit(res, `[SWARM_PROGRESS] #${res.id} ${res.progress}%${res.eta ? ` eta=${res.eta}` : ""}${formatUnreadBlock(res.messages)}`);
     return 0;
   }
@@ -1031,6 +1072,17 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           id: t.id,
           assignee: t.assignee || null,
           status: t.status,
+        };
+      }
+      const own = assertTaskOwnership(state, t, agent, { force });
+      if (!own.ok) {
+        return {
+          ok: false,
+          code: "NOT_ASSIGNEE",
+          id: t.id,
+          title: t.title,
+          owner: own.owner,
+          status: own.status,
         };
       }
       const existingRole = state.agents[agent]?.role || "worker";
@@ -1077,6 +1129,14 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       emit(
         preflight,
         `[SWARM_ALREADY_DONE] Task #${preflight.id} is already done (by ${preflight.assignee || "unknown"}); pass --force to overwrite`,
+      );
+      return 1;
+    }
+
+    if (!preflight.ok && preflight.code === "NOT_ASSIGNEE") {
+      emit(
+        preflight,
+        `[SWARM_NOT_ASSIGNEE] Refused to modify #${preflight.id} ("${preflight.title || ""}"): currently owned by ${preflight.owner || "(unclaimed)"} (status=${preflight.status}), not ${agent}. Stop editing/merging this task immediately (pass --force only if intentionally overriding).`,
       );
       return 1;
     }
@@ -1218,6 +1278,17 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           status: t.status,
         };
       }
+      const own = assertTaskOwnership(state, t, agent, { force });
+      if (!own.ok) {
+        return {
+          ok: false,
+          code: "NOT_ASSIGNEE",
+          id: t.id,
+          title: t.title,
+          owner: own.owner,
+          status: own.status,
+        };
+      }
       const a = ensureAgent(state, agent, "worker");
       const policy = reviewPolicy(state);
       const needsReviewGate = nextStatus === "done" && policy.required && String(a.role || "worker").toLowerCase() !== "reviewer";
@@ -1357,6 +1428,14 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       emit(
         res,
         `[SWARM_ALREADY_DONE] Task #${res.id} is already done (by ${res.assignee || "unknown"}); pass --force to overwrite`,
+      );
+      return 1;
+    }
+
+    if (!res.ok && res.code === "NOT_ASSIGNEE") {
+      emit(
+        res,
+        `[SWARM_NOT_ASSIGNEE] Refused to modify #${res.id} ("${res.title || ""}"): currently owned by ${res.owner || "(unclaimed)"} (status=${res.status}), not ${agent}.`,
       );
       return 1;
     }
