@@ -1303,6 +1303,119 @@ try {
     assert.equal(c3.nudgeCount, 2, "#3 must send 2nd nudge instead of hijacking mid-task");
   }
 
+  // 15. Multi-Gemini unbound board pooling + active worktree subprocess protection (e.g. read-only codex-run in t5)
+  {
+    const home = path.join(tmpRoot, "home-multi-proc");
+    const proj = path.join(tmpRoot, "proj-multi-proc");
+    const wtDir = path.join(proj, ".swarm", "worktrees", "t5");
+    fs.mkdirSync(wtDir, { recursive: true });
+    const oldFile = path.join(wtDir, "stale_edit.py");
+    fs.writeFileSync(oldFile, "x = 1\n");
+    const min30AgoMs = Date.now() - 30 * 60_000;
+    fs.utimesSync(oldFile, min30AgoMs / 1000, min30AgoMs / 1000);
+    const min30AgoIso = new Date(min30AgoMs).toISOString();
+
+    const store = await openBoard("多实例护航", proj);
+    await store.update((st) => {
+      st.goal = "多实例+只读子进程保护";
+      st.project = proj;
+      st.agents["多实例护航-w2"] = { name: "多实例护航-w2", role: "worker", client: "swarmctl", status: "online", lastSeen: min30AgoIso };
+      st.agents["多实例护航-w5"] = { name: "多实例护航-w5", role: "worker", client: "swarmctl", status: "online", lastSeen: min30AgoIso };
+      st.tasks.push(
+        {
+          id: 2,
+          title: "后台Gemini实例活跃任务",
+          status: "in_progress",
+          assignee: "多实例护航-w2",
+          dependsOn: [],
+          claimedAt: min30AgoIso,
+          updatedAt: min30AgoIso,
+          progressAt: min30AgoIso,
+        },
+        {
+          id: 5,
+          title: "只读Codex审查进行中任务",
+          status: "in_progress",
+          assignee: "多实例护航-w5",
+          dependsOn: [],
+          claimedAt: min30AgoIso,
+          updatedAt: min30AgoIso,
+          progressAt: min30AgoIso,
+          worktree: { path: wtDir, branch: "swarm/multi/t5", status: "active" },
+        },
+      );
+    });
+
+    const inspectPids = [];
+    const launched = [];
+    const multiSup = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "no-ax.json"),
+      supervisorConfigPath: path.join(home, "no-sup.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: "多实例护航", project: proj, label: "多实例护航" }],
+      openStoreFn: async () => store,
+      launchFn: async (opts) => {
+        launched.push(opts);
+        return { ok: true, code: "OK", results: opts.workers.map((w) => ({ name: w.name, status: "launched" })) };
+      },
+      listWorktreeProcessesFn: () => `38370 /opt/homebrew/bin/codex-run -C ${wtDir} -e xhigh -t 900`,
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({
+          ok: true,
+          authorized: true,
+          launcher_lock_active: false,
+          attached_instances: [
+            { pid: 96620, bundle_id: "com.custom.gemini.second", bundle_path: "/Applications/Gemini-2.app", app_name: "Gemini-2.app", frontmost: true },
+            { pid: 93363, bundle_id: "com.google.GeminiMacOS", bundle_path: "/Applications/Gemini.app", app_name: "Gemini.app", frontmost: false },
+          ],
+        }),
+        listSidebar: async ({ targetPid = null } = {}) => {
+          if (targetPid === 93363) {
+            return {
+              ok: true,
+              gemini_pid: 93363,
+              user_interacting: false,
+              idle_seconds: 120,
+              entries: [
+                { id: "c_bg_w2", title: "多实例护航-w2", is_in_progress: true, is_flagged: false, is_ready: false },
+              ],
+            };
+          }
+          // Default / frontmost PID 96620 has unrelated chats only (neither w2 nor w5)
+          return {
+            ok: true,
+            gemini_pid: 96620,
+            user_interacting: false,
+            idle_seconds: 120,
+            entries: [{ id: "c_other", title: "PainRadar", is_in_progress: false, is_flagged: false }],
+          };
+        },
+        inspectChat: async ({ targetPid }) => {
+          inspectPids.push(targetPid);
+          return { ok: true, is_streaming: false, has_composer: true, composer_draft_empty: true, last_assistant_reply: "" };
+        },
+      },
+    });
+
+    const opsMulti = multiSup.store.readBoardOps(proj, "多实例护航");
+    opsMulti.conversationIdByAgent = { "多实例护航-w2": "c_bg_w2", "多实例护航-w5": "c_missing_w5" };
+    multiSup.store.writeBoardOps(proj, "多实例护航", opsMulti);
+
+    // Run 3 cycles so #5 crosses missingStreaks >= 3 threshold and hits Case A2 deep-scroll + active process check
+    for (let i = 0; i < 3; i++) {
+      await multiSup.runCycle({ force: false });
+    }
+
+    assert.equal(launched.length, 0, "MUST NOT handover #2 (streaming in background Gemini PID 93363) or #5 (active codex-run subprocess in wtDir)");
+    assert.equal(multiSup.store.readTaskCase(proj, "多实例护航", 2), null, "#2 found streaming in background Gemini PID 93363 must NOT become missing_sidebar");
+    const c5 = multiSup.store.readTaskCase(proj, "多实例护航", 5);
+    assert.equal(c5.lastActionKind, "defer_wait", "#5 with active codex-run process on worktree MUST defer cleanly");
+    assert.ok(c5.lastWorkActivityAt > min30AgoMs, "must record lastWorkActivityAt when active process detected");
+    assert.equal(c5.handoverCount || 0, 0);
+  }
+
   console.log("supervisor_state_machine tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

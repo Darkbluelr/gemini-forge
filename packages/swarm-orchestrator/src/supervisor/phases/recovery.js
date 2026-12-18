@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { pushEvent } from "../../store.js";
 import { isReviewRequired, isolationPolicy } from "../../board.js";
 import { checkpointHandoverWorktree } from "../../worktree.js";
@@ -14,8 +15,42 @@ import * as taskDiagnostics from "../task_diagnostics.js";
 
 const MAX_CALLBACK_RECOVERIES_PER_TASK = Number(supervisorConstants.MAX_CALLBACK_RECOVERIES_PER_TASK) || 6;
 const MAX_CONSECUTIVE_DEFERS_PER_TASK = Number(supervisorConstants.MAX_CONSECUTIVE_DEFERS_PER_TASK) || 3;
-const WORKSPACE_ACTIVE_WINDOW_MS = 10 * 60_000;
+const WORKSPACE_ACTIVE_WINDOW_MS = 15 * 60_000;
 const SKIP_WALK_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", ".next", ".swarm"]);
+
+function listLiveOsProcesses() {
+  try {
+    return execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8", timeout: 1500 });
+  } catch {
+    return "";
+  }
+}
+
+function findActiveWorktreeProcess(worktreePath, { listProcessesFn = null } = {}) {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return null;
+  const resolved = path.resolve(String(worktreePath)).replace(/\\/g, "/").replace(/\/+$/, "");
+  if (resolved.length < 8) return null;
+  const wtSegmentMatch = resolved.match(/\.swarm\/worktrees\/([^/]+)$/);
+  const wtSegment = wtSegmentMatch ? `.swarm/worktrees/${wtSegmentMatch[1]}` : null;
+  const raw = typeof listProcessesFn === "function" ? String(listProcessesFn() || "") : listLiveOsProcesses();
+  if (!raw.trim()) return null;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const sp = trimmed.search(/\s+/);
+    if (sp <= 0) continue;
+    const pid = Number(trimmed.slice(0, sp));
+    const cmd = trimmed.slice(sp).trim();
+    if (!pid || pid === process.pid) continue;
+    if (cmd.includes("MacAXAutoClicker") || cmd.includes("GeminiAXBridge") || cmd.includes("index.js dashboard")) continue;
+    const normCmd = cmd.replace(/\\/g, "/");
+    if (normCmd.includes(resolved) || (wtSegment && normCmd.includes(wtSegment))) {
+      const exeName = path.basename(cmd.split(/\s+/)[0] || "proc");
+      return { pid, command: exeName };
+    }
+  }
+  return null;
+}
 
 function newestMtimeInDir(rootDir, { maxDepth = 4, maxEntries = 300, cutoffMs = 0 } = {}) {
   if (!rootDir || !fs.existsSync(rootDir)) return null;
@@ -59,9 +94,17 @@ function newestMtimeInDir(rootDir, { maxDepth = 4, maxEntries = 300, cutoffMs = 
   return newestMs > 0 ? { newestMs, newestPath } : null;
 }
 
-function hasRecentWorkspaceActivity(project, state, task, nowMs, windowMs = WORKSPACE_ACTIVE_WINDOW_MS) {
+function hasRecentWorkspaceActivity(project, state, task, nowMs, { windowMs = WORKSPACE_ACTIVE_WINDOW_MS, listProcessesFn = null } = {}) {
   const cutoffMs = nowMs - windowMs;
   if (task?.worktree?.path) {
+    const activeProc = findActiveWorktreeProcess(task.worktree.path, { listProcessesFn });
+    if (activeProc) {
+      return {
+        active: true,
+        ageMin: 0,
+        sample: `process:${activeProc.command} (pid ${activeProc.pid})`,
+      };
+    }
     const wtHit = newestMtimeInDir(task.worktree.path, { cutoffMs });
     if (wtHit && wtHit.newestMs >= cutoffMs) {
       return {
@@ -546,6 +589,7 @@ export async function runRecoveryPhase(
     const boardSidebarEntries = boardBridge.sidebarEntries;
     const boardSidebarPartial = boardBridge.sidebarPartial;
     const targetPid = boardBridge.targetPid;
+    const allTargetPids = Array.isArray(boardBridge.allTargetPids) ? boardBridge.allTargetPids : [];
     const poisonedSet = new Set((ops.poisonedConversations || []).map((x) => x.toLowerCase()));
     const knownWorkers = boardPolicy.getKnownWorkers(state);
     const boardHasStreamingChat = sidebarMatcher.sidebarHasStreamingForBoard(boardSidebarEntries, state, ops, knownWorkers);
@@ -556,8 +600,9 @@ export async function runRecoveryPhase(
       const trackKey = `${bKey}#${task.id}@${String(task.assignee).toLowerCase()}`;
 
       // P1-5: Accurate lastMovedMs across progressAt, updatedAt, claimedAt, and agent.lastSeen
-      const lastMovedMs = taskLastMovedMs(task, state);
+      const rawLastMovedMs = taskLastMovedMs(task, state);
       const caseFile = ctx.store.readTaskCase(proj, sw, task.id);
+      const lastMovedMs = Math.max(rawLastMovedMs, Number(caseFile?.lastWorkActivityAt || 0));
 
       // Board heartbeat guard: if task moved within the last 120s, worker is actively alive
       if (!force && lastMovedMs > 0 && nowMs - lastMovedMs < 120_000) {
@@ -657,13 +702,14 @@ export async function runRecoveryPhase(
           { includeStopped: true, taskId: task.id, projectName: proj ? path.basename(proj) : "" },
         );
         for (const cand of candidates) {
+          const candTargetPid = targetPid || cand?._geminiPid || null;
           const candInsp = await ctx.bridge.inspectChat({
             conversationId: cand.id,
             title: cand.title,
             force,
             returnToPrevious: true,
             allowScroll: false,
-            targetPid,
+            targetPid: candTargetPid,
           });
           if (!candInsp?.ok) {
             if (candInsp?.busy) {
@@ -704,30 +750,51 @@ export async function runRecoveryPhase(
         const hitThreshold = boardSidebarPartial ? nextMiss.partialCount >= 3 : nextMiss.count >= 3;
         if (!force && !hitThreshold) continue;
 
-        // Full-scroll sidebar verification
+        // Full-scroll sidebar verification (for unbound boards with >1 Gemini app, check ALL instances before assuming missing!)
         let deepVerifiedMissing = true;
         try {
-          const deepSb = await ctx.bridge.listSidebar({ allowScroll: true, targetPid });
-          if (!deepSb?.ok || !Array.isArray(deepSb.entries)) {
+          const scanPids = !boardBridge.bound && allTargetPids.length > 1 ? allTargetPids : [targetPid];
+          let deepMatch = { entry: null, matchType: "none", matchedBy: "none", offscreenMappedId: null };
+          let deepScanFailed = false;
+          for (const scanPid of scanPids) {
+            const deepSb = await ctx.bridge.listSidebar({
+              allowScroll: true,
+              ...(scanPid ? { targetPid: scanPid } : {}),
+            });
+            if (!deepSb?.ok || !Array.isArray(deepSb.entries)) {
+              deepScanFailed = true;
+              break;
+            }
+            let candRaw = sidebarMatcher.matchSidebarForAssignee(deepSb.entries, task.assignee, ops.conversationIdByAgent);
+            let candMatch = extractSidebarMatch(candRaw, task.assignee, ops.conversationIdByAgent);
+            // If the pinned mappedId does not exist ANYWHERE even after a full-scroll scan, it is stale/dead:
+            // retry exact title/mention match without self's dead mappedId (still excluding all other agents' bound IDs!)
+            if (!candMatch.entry && candMatch.matchType === "mapped_id_offscreen") {
+              const targetLow = String(task.assignee || "").trim().toLowerCase();
+              const convWithoutSelf = Object.fromEntries(
+                Object.entries(ops.conversationIdByAgent || {}).filter(
+                  ([ag]) => String(ag || "").trim().toLowerCase() !== targetLow,
+                ),
+              );
+              const healedRaw = sidebarMatcher.matchSidebarForAssignee(deepSb.entries, task.assignee, convWithoutSelf);
+              const healedMatch = extractSidebarMatch(healedRaw, task.assignee, convWithoutSelf);
+              if (healedMatch.entry && ["title", "title_mention", "live_title_rebind"].includes(healedMatch.matchedBy)) {
+                candMatch = { ...healedMatch, matchedBy: "live_title_rebind" };
+              }
+            }
+            if (candMatch.entry) {
+              deepMatch = {
+                ...candMatch,
+                entry: scanPid && candMatch.entry._geminiPid == null
+                  ? { ...candMatch.entry, _geminiPid: scanPid }
+                  : candMatch.entry,
+              };
+              break;
+            }
+          }
+          if (deepScanFailed) {
             // Fail-closed: never emit false missing-worker alarms when deep sidebar verification fails/times out
             continue;
-          }
-          let deepRaw = sidebarMatcher.matchSidebarForAssignee(deepSb.entries, task.assignee, ops.conversationIdByAgent);
-          let deepMatch = extractSidebarMatch(deepRaw, task.assignee, ops.conversationIdByAgent);
-          // If the pinned mappedId does not exist ANYWHERE even after a full-scroll scan, it is stale/dead:
-          // retry exact title/mention match without self's dead mappedId (still excluding all other agents' bound IDs!)
-          if (!deepMatch.entry && deepMatch.matchType === "mapped_id_offscreen") {
-            const targetLow = String(task.assignee || "").trim().toLowerCase();
-            const convWithoutSelf = Object.fromEntries(
-              Object.entries(ops.conversationIdByAgent || {}).filter(
-                ([ag]) => String(ag || "").trim().toLowerCase() !== targetLow,
-              ),
-            );
-            const healedRaw = sidebarMatcher.matchSidebarForAssignee(deepSb.entries, task.assignee, convWithoutSelf);
-            const healedMatch = extractSidebarMatch(healedRaw, task.assignee, convWithoutSelf);
-            if (healedMatch.entry && ["title", "title_mention", "live_title_rebind"].includes(healedMatch.matchedBy)) {
-              deepMatch = { ...healedMatch, matchedBy: "live_title_rebind" };
-            }
           }
           if (deepMatch.entry) {
             deepVerifiedMissing = false;
@@ -767,16 +834,18 @@ export async function runRecoveryPhase(
           }
 
           // P0-2 & P0-6: Do NOT let !boardHasStreamingChat block parallel-wave handover when a dead worker truly vanished,
-          // EXCEPT refuse to steal a task whose worktree/locked files were modified on disk within the last 10 min!
-          const wsMissing = !force ? hasRecentWorkspaceActivity(proj, state, task, nowMs) : { active: false };
+          // EXCEPT refuse to steal a task whose worktree/locked files were modified on disk within 15 min or have a live subprocess!
+          const wsMissing = !force
+            ? hasRecentWorkspaceActivity(proj, state, task, nowMs, { listProcessesFn: ctx.listWorktreeProcessesFn })
+            : { active: false };
           if (wsMissing.active) {
             ctx.store.appendTaskEvent(
               proj,
               sw,
               task,
               "defer_wait",
-              `工作区近 ${wsMissing.ageMin}m 仍有文件修改 (${wsMissing.sample})，暂缓失联换窗`,
-              { lastActionAt: nowMs, lastActionKind: "defer_wait" },
+              `工作区仍有活跃进度 (${wsMissing.sample}${wsMissing.ageMin > 0 ? `, ${wsMissing.ageMin}m 前` : ""})，暂缓失联换窗`,
+              { lastActionAt: nowMs, lastWorkActivityAt: nowMs, lastActionKind: "defer_wait" },
             );
             continue;
           }
@@ -851,13 +920,14 @@ export async function runRecoveryPhase(
       }
 
       // Inspect live chat via frozen AX Bridge (reuse preInspected if already inspected during fuzzy discovery)
+      const entryTargetPid = targetPid || entry?._geminiPid || null;
       const insp = preInspected || (await ctx.bridge.inspectChat({
         conversationId: entry.id,
         title: entry.title,
         force,
         returnToPrevious: true,
         allowScroll: foundViaDeepScroll,
-        targetPid,
+        targetPid: entryTargetPid,
       }));
       if (!insp?.ok) {
         if (insp?.busy) {
@@ -886,7 +956,9 @@ export async function runRecoveryPhase(
           summary: `检查 ${task.assignee} (#${task.id}) 失败 (${errCode}，第 ${nextFails} 次)`,
         });
 
-        const wsInspect = !force ? hasRecentWorkspaceActivity(proj, state, task, nowMs) : { active: false };
+        const wsInspect = !force
+          ? hasRecentWorkspaceActivity(proj, state, task, nowMs, { listProcessesFn: ctx.listWorktreeProcessesFn })
+          : { active: false };
         const pastInspectSilence = force || silentMinutes >= ctx.config.staleSilenceMinutes;
         const requiredFails = errCode === "window_title_mismatch" ? 3 : 2;
         const wantsAutoHandover =
@@ -1155,7 +1227,7 @@ export async function runRecoveryPhase(
           text: replyText,
           force,
           returnToPrevious: true,
-          targetPid,
+          targetPid: entryTargetPid,
         });
         if (sent?.ok) {
           ctx.store.clearCardsFor({ project: proj, swarm: sw, taskId: task.id });
@@ -1275,12 +1347,14 @@ export async function runRecoveryPhase(
         // when a worker is waiting on a host background job and ticks updatedAt/lastSeen.
         const totalNudges = Number(updatedCase.nudgeCount || 0);
         const lastNudgeAt = Number(updatedCase.lastNudgeAt || 0);
-        const movedSinceNudge = lastNudgeAt > 0 && lastMovedMs > lastNudgeAt;
+        const movedSinceNudge = lastNudgeAt > 0 && rawLastMovedMs > lastNudgeAt;
         const nudgesSinceMove = movedSinceNudge ? 0 : totalNudges;
         const isFinalReport = taskDiagnostics.looksLikeFinalReport(insp.last_assistant_reply || "");
         const effMoved = lastMovedMs || nowMs;
         const pastStaleSilence = force || nowMs - effMoved >= ctx.config.staleSilenceMinutes * 60_000;
-        const wsActivity = !force ? hasRecentWorkspaceActivity(proj, state, task, nowMs) : { active: false };
+        const wsActivity = !force
+          ? hasRecentWorkspaceActivity(proj, state, task, nowMs, { listProcessesFn: ctx.listWorktreeProcessesFn })
+          : { active: false };
 
         if (wsActivity.active) {
           ctx.store.appendTaskEvent(
@@ -1288,14 +1362,14 @@ export async function runRecoveryPhase(
             sw,
             task,
             "defer_wait",
-            `工作区近 ${wsActivity.ageMin}m 仍有文件修改 (${wsActivity.sample})，原窗口/后台任务仍在执行，暂缓催单与换窗`,
-            { lastActionAt: actionDoneAt, lastActionKind: "defer_wait" },
+            `工作区仍有活跃进度 (${wsActivity.sample}${wsActivity.ageMin > 0 ? `, ${wsActivity.ageMin}m 前` : ""})，原窗口/后台任务仍在执行，暂缓催单与换窗`,
+            { lastActionAt: actionDoneAt, lastWorkActivityAt: nowMs, lastActionKind: "defer_wait" },
           );
           ctx.store.appendTimeline({
             kind: "defer",
             swarm: sw,
             taskId: task.id,
-            summary: `检测到 ${task.assignee} (#${task.id}) 工作区近 ${wsActivity.ageMin}m 仍有写入，已防误抢暂缓换窗`,
+            summary: `检测到 ${task.assignee} (#${task.id}) 工作区仍活跃 (${wsActivity.sample})，已防误抢暂缓换窗`,
           });
           continue;
         }
@@ -1314,7 +1388,7 @@ export async function runRecoveryPhase(
             text: nudgeText,
             force,
             returnToPrevious: true,
-            targetPid,
+            targetPid: entryTargetPid,
           });
           const nextNudgeCount = totalNudges + 1;
           if (nudged?.ok) {

@@ -433,6 +433,22 @@ if (process.platform === "darwin" && fs.existsSync(DEFAULT_LAUNCHER_BIN)) {
     assert.equal(targetRes.geminiPid, 30835);
     assert.equal(targetRes.geminiAppName, "Gemini-2.app");
 
+    // Verify AX Bridge {"ok":false,"error":"target_app_not_attached"} surfaces error code/message/remediation cleanly (not blank "FAILED")
+    const errRes = await launchDesktopWorkers({
+      workers: [{ name: "w-err", role: "worker", focus: "Err check", mode: "cli" }],
+      project: proj,
+      swarm: "multi-gemini",
+      platform: "darwin",
+      runBinary: async () => ({
+        exitCode: 1,
+        stdout: JSON.stringify({ ok: false, error: "target_app_not_attached" }),
+      }),
+    });
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.code, "TARGET_APP_NOT_ATTACHED");
+    assert.equal(errRes.message, "target_app_not_attached");
+    assert.ok(errRes.remediation && errRes.remediation.includes("GeminiAXBridge"));
+
     console.log("launcher & host CLI tests passed");
   } finally {
     await client.close();

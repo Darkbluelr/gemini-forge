@@ -429,6 +429,11 @@ final class ProcessMonitor {
         guard AXIsProcessTrusted() else {
             return BridgeResponse(statusCode: 503, body: ["ok": false, "error": "accessibility_not_authorized"])
         }
+        // /launch-workers delegates to swarm-window-launcher (resolves NSWorkspace Gemini instances directly)
+        // so manual "启动本波" keeps working even when auto-click monitoring is paused or detached.
+        if (method, path) == ("POST", "/launch-workers") {
+            return handleBridgeLaunchWorkers(body: body)
+        }
         let requestedPid = Self.parseTargetPid(body)
         let resolvedWatcher = watcherFor(targetPid: requestedPid)
         if let wantedPid = requestedPid, resolvedWatcher == nil {

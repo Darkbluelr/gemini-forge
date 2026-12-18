@@ -200,6 +200,8 @@ export function remediationForCode(code) {
       return "Launch Gemini.app first, then retry or paste the fallback prompts below.";
     case "TARGET_GEMINI_NOT_RUNNING":
       return "Specified target Gemini instance is not running or closed. Re-select a running Gemini instance in Swarm Dashboard or launch that Gemini.app.";
+    case "TARGET_APP_NOT_ATTACHED":
+      return "GeminiAXBridge has not attached to Gemini.app (e.g. auto-clicker is paused). Resume auto-click in MacAXAutoClicker menu bar if needed.";
     case "LAUNCHER_BINARY_MISSING":
       return "Compile macos_launcher.swift to /opt/homebrew/lib/gemini-mcp/bin/swarm-window-launcher or set SWARM_LAUNCHER_BIN.";
     case "UNSUPPORTED_PLATFORM":
@@ -212,6 +214,24 @@ export function remediationForCode(code) {
     default:
       return null;
   }
+}
+
+function buildLauncherOutcome(parsed, prompts) {
+  const ok = Boolean(parsed?.ok);
+  const rawErr = parsed?.error ? String(parsed.error).trim() : "";
+  const code = parsed?.code || (ok ? "OK" : (rawErr ? rawErr.toUpperCase() : "FAILED"));
+  const message = parsed?.message || rawErr || "";
+  return {
+    ok,
+    code,
+    message,
+    remediation: ok ? null : remediationForCode(code),
+    geminiPid: parsed?.geminiPid ?? null,
+    geminiAppName: parsed?.geminiAppName ?? null,
+    returnedToPreviousChat: Boolean(parsed?.returnedToPreviousChat),
+    results: Array.isArray(parsed?.results) ? parsed.results : [],
+    prompts,
+  };
 }
 
 function defaultRunBinary(binPath, args, stdinText, timeoutMs = 30_000) {
@@ -660,17 +680,7 @@ export async function launchDesktopWorkers({
     };
   }
 
-  return {
-    ok: Boolean(parsed.ok),
-    code: parsed.code || (parsed.ok ? "OK" : "FAILED"),
-    message: parsed.message || "",
-    remediation: parsed.ok ? null : remediationForCode(parsed.code),
-    geminiPid: parsed.geminiPid ?? null,
-    geminiAppName: parsed.geminiAppName ?? null,
-    returnedToPreviousChat: Boolean(parsed.returnedToPreviousChat),
-    results: Array.isArray(parsed.results) ? parsed.results : [],
-    prompts: prepared,
-  };
+  return buildLauncherOutcome(parsed, prepared);
 }
 
 export async function launchManagerCloseoutWindow({
@@ -768,17 +778,7 @@ export async function launchManagerCloseoutWindow({
     };
   }
 
-  return {
-    ok: Boolean(parsed.ok),
-    code: parsed.code || (parsed.ok ? "OK" : "FAILED"),
-    message: parsed.message || "",
-    remediation: parsed.ok ? null : remediationForCode(parsed.code),
-    geminiPid: parsed.geminiPid ?? null,
-    geminiAppName: parsed.geminiAppName ?? null,
-    returnedToPreviousChat: Boolean(parsed.returnedToPreviousChat),
-    results: Array.isArray(parsed.results) ? parsed.results : [],
-    prompts: prepared,
-  };
+  return buildLauncherOutcome(parsed, prepared);
 }
 
 export function formatLaunchOutcome(res) {

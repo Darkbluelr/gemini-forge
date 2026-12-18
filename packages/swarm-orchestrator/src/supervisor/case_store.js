@@ -58,6 +58,7 @@ export function compactCaseFile(caseObj) {
     inspectFailCount: Number(caseObj.inspectFailCount || 0),
     consecutiveDeferCount: Number(caseObj.consecutiveDeferCount || 0),
     lastActionAt: Number(caseObj.lastActionAt || 0),
+    lastWorkActivityAt: Number(caseObj.lastWorkActivityAt || 0),
     lastActionKind: String(caseObj.lastActionKind || "").slice(0, 32),
     lastNudgeAt: Number(caseObj.lastNudgeAt || 0),
     lastChatSummary: String(caseObj.lastChatSummary || "").slice(0, 700),

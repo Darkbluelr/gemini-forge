@@ -44,9 +44,11 @@ export class SwarmSupervisor {
     openStoreFn = null,
     bridgeClient = null,
     ignoreTempProjects = true,
+    listWorktreeProcessesFn = null,
   } = {}) {
     this.homeDir = homeDir;
     this.ignoreTempProjects = Boolean(ignoreTempProjects);
+    this.listWorktreeProcessesFn = listWorktreeProcessesFn;
     this.axConfigPath = axConfigPath;
     this.supervisorConfigPath = path.join(homeDir, "supervisor-config.json");
     this.store = new SupervisorCaseStore(homeDir);
@@ -181,13 +183,37 @@ export class SwarmSupervisor {
 
   resolveBoardBridgeContext(ops, fallbackSidebar = this.lastSidebarEntries, sidebarByPid = this.lastSidebarByPid) {
     const spec = resolveTargetGeminiSpec(ops?.targetGemini, this.lastLiveGeminiInstances || []);
+    const map = sidebarByPid instanceof Map ? sidebarByPid : this.lastSidebarByPid;
     if (!spec.bound) {
+      if (map && map.size > 0) {
+        const pooledEntries = [];
+        const allTargetPids = [];
+        let anyPartial = false;
+        for (const [pid, item] of map.entries()) {
+          allTargetPids.push(pid);
+          if (item?.partial) anyPartial = true;
+          for (const e of (item?.entries || [])) {
+            pooledEntries.push(e && typeof e === "object" && e._geminiPid == null ? { ...e, _geminiPid: pid } : e);
+          }
+        }
+        return {
+          targetPid: null,
+          targetBundleId: null,
+          targetAppPath: null,
+          bound: false,
+          missing: false,
+          allTargetPids,
+          sidebarEntries: pooledEntries.length > 0 ? pooledEntries : (Array.isArray(fallbackSidebar) ? fallbackSidebar : []),
+          sidebarPartial: anyPartial || Boolean(this.lastDefaultSidebarPartial),
+        };
+      }
       return {
         targetPid: null,
         targetBundleId: null,
         targetAppPath: null,
         bound: false,
         missing: false,
+        allTargetPids: this.lastDefaultSidebarPid ? [this.lastDefaultSidebarPid] : [],
         sidebarEntries: Array.isArray(fallbackSidebar) ? fallbackSidebar : [],
         sidebarPartial: Boolean(this.lastDefaultSidebarPartial),
       };
@@ -199,11 +225,11 @@ export class SwarmSupervisor {
         targetAppPath: spec.targetAppPath || null,
         bound: true,
         missing: true,
+        allTargetPids: spec.targetPid ? [spec.targetPid] : [],
         sidebarEntries: [],
         sidebarPartial: false,
       };
     }
-    const map = sidebarByPid instanceof Map ? sidebarByPid : this.lastSidebarByPid;
     const hit = map?.get(spec.targetPid);
     return {
       targetPid: spec.targetPid,
@@ -211,6 +237,7 @@ export class SwarmSupervisor {
       targetAppPath: spec.targetAppPath || null,
       bound: true,
       missing: false,
+      allTargetPids: spec.targetPid ? [spec.targetPid] : [],
       sidebarEntries: hit ? hit.entries : (Array.isArray(fallbackSidebar) ? fallbackSidebar : []),
       sidebarPartial: hit ? Boolean(hit.partial) : Boolean(this.lastDefaultSidebarPartial),
     };
@@ -594,8 +621,13 @@ export class SwarmSupervisor {
         }
       }
 
-      // Fetch sidebars for any additional bound Gemini instances referenced by active managed boards
+      // Fetch sidebars for ALL live Gemini instances (so unbound boards never miss workers in background Gemini apps)
+      // plus any additional explicitly bound Gemini instances referenced by active managed boards.
       if (bridgeReady && sidebarOk) {
+        const wantedPids = new Set();
+        for (const inst of this.lastLiveGeminiInstances) {
+          if (inst?.pid && !sidebarByPid.has(inst.pid)) wantedPids.add(inst.pid);
+        }
         for (const { state, ops } of loadedBoards) {
           if (!state || state.finishedAt || !ops?.targetGemini) continue;
           const proj = state.project || null;
@@ -603,13 +635,16 @@ export class SwarmSupervisor {
           if (!this.isBoardManaged(proj, sw)) continue;
           const spec = resolveTargetGeminiSpec(ops.targetGemini, this.lastLiveGeminiInstances);
           if (!spec.missing && spec.targetPid && !sidebarByPid.has(spec.targetPid)) {
-            const extraSb = await this.bridge.listSidebar({ allowScroll: false, targetPid: spec.targetPid });
-            if (extraSb?.ok && Array.isArray(extraSb.entries)) {
-              sidebarByPid.set(spec.targetPid, {
-                entries: extraSb.entries,
-                partial: Boolean(extraSb.sidebar_partial),
-              });
-            }
+            wantedPids.add(spec.targetPid);
+          }
+        }
+        for (const pid of wantedPids) {
+          const extraSb = await this.bridge.listSidebar({ allowScroll: false, targetPid: pid });
+          if (extraSb?.ok && Array.isArray(extraSb.entries)) {
+            sidebarByPid.set(pid, {
+              entries: extraSb.entries,
+              partial: Boolean(extraSb.sidebar_partial),
+            });
           }
         }
       }
