@@ -202,23 +202,42 @@ extension AppWatcher {
 
         if isCancelled() || isStopped { return nil }
 
-        // 快速路径 1：扫描侧边栏顶部 55 行（同样遵守显式 conversationId 仅按 ID 匹配原则）
+        // 快速路径 1：先扫侧边栏可视行（0 漂移），未命中再通过非滚动 kAXRowsAttribute 扫描最多 120 行（绝不拖动滚动条）
+        var exposedOffscreenWithoutScroll = false
         if let containers = SwarmSidebarScanner.findSidebarContainers(in: wins) {
-            let topEntries = SwarmSidebarScanner.readOutlineEntries(outline: containers.outline, scrollPosition: nil, maxRows: 55)
-            if let hit = matchBridgeEntry(in: topEntries, conversationId: hasExplicitCid ? cid : nil, title: hasExplicitCid ? nil : title) {
+            let visibleEntries = SwarmSidebarScanner.readOutlineEntries(
+                outline: containers.outline,
+                scrollPosition: nil,
+                maxRows: 55,
+                preferVisibleRowsOnly: true
+            )
+            if let hit = matchBridgeEntry(in: visibleEntries, conversationId: hasExplicitCid ? cid : nil, title: hasExplicitCid ? nil : title) {
+                return (hit, containers.scrollBar)
+            }
+            let allNonScrollEntries = SwarmSidebarScanner.readOutlineRowsNonScrolling(
+                outline: containers.outline,
+                scrollPosition: nil,
+                maxRows: 120
+            )
+            if allNonScrollEntries.count > visibleEntries.count {
+                exposedOffscreenWithoutScroll = true
+            }
+            if let hit = matchBridgeEntry(in: allNonScrollEntries, conversationId: hasExplicitCid ? cid : nil, title: hasExplicitCid ? nil : title) {
                 return (hit, containers.scrollBar)
             }
         }
 
         if isCancelled() || isStopped { return nil }
 
-        // 深扫路径 2：缓存与顶部 55 行未命中时允许滚扫定位目标（传入 targetConversationId / targetTitle 提前精确收敛）
-        if allowScroll && !SwarmLauncherLock.isActive() {
+        // 深扫路径 2：仅当 kAXRowsAttribute 未暴露离屏行、显式启用自动滚动且用户空闲时才允许温和滚扫
+        let allowProgScroll = allowScroll && !exposedOffscreenWithoutScroll && config.swarmAutoResume.isAutoScrollSidebarEnabled && !isUserActivelyInteracting(with: wins)
+        if allowProgScroll && !SwarmLauncherLock.isActive() {
             let deep = SwarmSidebarScanner.collectAllEntries(
                 in: wins,
                 fallbackEntries: [],
                 allowScroll: true,
                 ensureStartAtTop: false,
+                allowProgrammaticScroll: true,
                 targetConversationId: hasExplicitCid ? cid : nil,
                 targetTitle: hasExplicitCid ? nil : title,
                 isCancelled: { [weak self] in (self?.isStopped ?? true) || isCancelled() },
@@ -428,8 +447,9 @@ extension AppWatcher {
             let scanned = SwarmSidebarScanner.collectAllEntries(
                 in: wins,
                 fallbackEntries: [],
-                allowScroll: allowScroll && !launcherBusy && !guardSnap.userInteracting,
+                allowScroll: allowScroll && !launcherBusy,
                 ensureStartAtTop: false,
+                allowProgrammaticScroll: allowScroll && self.config.swarmAutoResume.isAutoScrollSidebarEnabled && !launcherBusy && !guardSnap.userInteracting,
                 targetConversationId: nil,
                 targetTitle: nil,
                 isCancelled: { [weak self] in (self?.isStopped ?? true) || isCancelled() },

@@ -19,7 +19,17 @@ process.env.SWARM_MCP_HOME = path.join(tmp, ".swarm-mcp");
 process.env.SWARM_NO_DASHBOARD = "1";
 process.env.SWARM_NO_NOTIFY = "1";
 
-async function ctl(args, stdinText = null) {
+const claimedTokens = new Map();
+
+function flagVal(args, name) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === `--${name}` && i + 1 < args.length) return args[i + 1];
+    if (args[i].startsWith(`--${name}=`)) return args[i].slice(name.length + 3);
+  }
+  return "";
+}
+
+async function rawCtl(args, stdinText = null) {
   let out = "";
   let err = "";
   const code = await runSwarmCtl(args, {
@@ -28,6 +38,33 @@ async function ctl(args, stdinText = null) {
     stdinText,
   });
   return { code, out, err };
+}
+
+async function ctl(args, stdinText = null) {
+  const cmd = args[0];
+  const finalArgs = [...args];
+  const hasExplicitToken = finalArgs.some((a) => a === "--claim-token" || a.startsWith("--claim-token=") || a === "--token" || a.startsWith("--token="));
+  const proj = flagVal(finalArgs, "project");
+  const sw = flagVal(finalArgs, "swarm") || "default";
+  const ag = flagVal(finalArgs, "agent");
+  const tid = flagVal(finalArgs, "task") || flagVal(finalArgs, "id");
+  if (!hasExplicitToken && ["lock", "unlock", "progress", "done", "update"].includes(cmd)) {
+    const tok = claimedTokens.get(`${proj}|${sw}|${ag}|${tid}`) || (!tid ? claimedTokens.get(`${proj}|${sw}|${ag}|*`) : null);
+    if (tok) finalArgs.push("--claim-token", tok);
+  }
+  const res = await rawCtl(finalArgs, stdinText);
+  if (cmd === "claim" && res.code === 0) {
+    const mTok = res.out.match(/ClaimToken\s*:\s*([a-f0-9]+)/i);
+    const mTask = res.out.match(/TASK #(\d+)/);
+    if (mTok && mTask) {
+      claimedTokens.set(`${proj}|${sw}|${ag}|${mTask[1]}`, mTok[1]);
+      claimedTokens.set(`${proj}|${sw}|${ag}|*`, mTok[1]);
+    }
+  } else if ((cmd === "done" || cmd === "update") && res.code === 0 && tid) {
+    claimedTokens.delete(`${proj}|${sw}|${ag}|${tid}`);
+    claimedTokens.delete(`${proj}|${sw}|${ag}|*`);
+  }
+  return res;
 }
 
 try {
@@ -909,10 +946,73 @@ try {
     const movedShort = returnStalledTasks(stDirect);
     assert.equal(movedShort.length, 0, "blocked and <180m offline cli in_progress tasks must NOT be reclaimed");
 
-    // Verify reserved task prompt targets --task <id> and includes SWARM_NOT_ASSIGNEE stop rule
+    // Verify reserved task prompt targets --task <id> and includes SWARM_NOT_ASSIGNEE / SWARM_STALE_CLAIM / --claim-token rules
     const reservedPrompt = buildWorkerLaunchPrompt({ name: "own-guard-w5", role: "worker", project: guardProj, swarm: "own-guard", mode: "cli", taskId: 7 });
     assert.match(reservedPrompt, /swarmctl claim.*--task 7/);
     assert.match(reservedPrompt, /SWARM_NOT_ASSIGNEE/);
+    assert.match(reservedPrompt, /SWARM_STALE_CLAIM/);
+    assert.match(reservedPrompt, /--claim-token/);
+
+    // 18. Regression (T19 exact reproduction): Claim lease tokens prevent same-agent zombie hijacking & dual-window claim reentry!
+    const leaseProj = path.join(tmp, "proj-claim-lease");
+    fs.mkdirSync(leaseProj, { recursive: true });
+    const leaseBase = ["--project", leaseProj, "--swarm", "lease-guard"];
+    assert.equal((await rawCtl(["join", ...leaseBase, "--agent", "mgr", "--role", "manager", "--goal", "Lease test"])).code, 0);
+    assert.equal((await rawCtl(["create", ...leaseBase, "--agent", "mgr", "--title", "Task 19 Repro"])).code, 0);
+
+    // Window A claims #1 as w2 -> gets tok1 (epoch=1)
+    const cA = await rawCtl(["claim", ...leaseBase, "--agent", "w2", "--json"]);
+    assert.equal(cA.code, 0);
+    const jA = JSON.parse(cA.out);
+    assert.ok(jA.claimToken && jA.claimToken.length >= 6, "claim must issue a non-empty claimToken");
+    assert.equal(jA.claimEpoch, 1);
+
+    // Anti-reentry: Window B accidentally calling `claim` with the SAME active --agent w2 WITHOUT tok1 MUST be rejected with [SWARM_AGENT_BUSY] (exit 1)!
+    const dupClaim = await rawCtl(["claim", ...leaseBase, "--agent", "w2"]);
+    assert.equal(dupClaim.code, 1, "second window reusing active --agent w2 must fail with exit 1");
+    assert.match(dupClaim.out, /\[SWARM_AGENT_BUSY\]/);
+    assert.doesNotMatch(dupClaim.out, /WorktreePath|ClaimToken\s*:/, "rejected busy claim must not leak WorktreePath or ClaimToken");
+
+    // Same window resuming WITH matching --claim-token succeeds (ALREADY_IN_PROGRESS)
+    const resumeA = await rawCtl(["claim", ...leaseBase, "--agent", "w2", "--claim-token", jA.claimToken]);
+    assert.equal(resumeA.code, 0);
+    assert.match(resumeA.out, /\[SWARM_ALREADY_IN_PROGRESS\]/);
+
+    // Window A marks #1 blocked using tok1 (retiring tok1)
+    assert.equal((await rawCtl(["done", ...leaseBase, "--agent", "w2", "--task", "1", "--claim-token", jA.claimToken, "--status", "blocked", "--summary", "R3 fail"])).code, 0);
+
+    // Window B manually reuses --agent w2 to reopen #1 and re-claim -> gets tok2 (epoch=2)
+    assert.equal((await rawCtl(["done", ...leaseBase, "--agent", "w2", "--task", "1", "--status", "todo", "--summary", "reopen"])).code, 0);
+    const cB = await rawCtl(["claim", ...leaseBase, "--agent", "w2", "--json"]);
+    assert.equal(cB.code, 0);
+    const jB = JSON.parse(cB.out);
+    assert.equal(jB.claimEpoch, 2);
+    assert.notEqual(jB.claimToken, jA.claimToken, "new claim must mint a brand-new claimToken");
+    assert.equal((await rawCtl(["lock", ...leaseBase, "--agent", "w2", "--task", "1", "--claim-token", jB.claimToken, "src/t19.rs"])).code, 0);
+
+    // Zombie Window A wakes up and tries to reset #1 to todo or unlock or lock with NO token or STALE tok1 -> ALL MUST BE REJECTED!
+    const zombNoTok = await rawCtl(["done", ...leaseBase, "--agent", "w2", "--task", "1", "--status", "todo", "--summary", "zombie handoff"]);
+    assert.equal(zombNoTok.code, 1, "missing claim-token must be rejected");
+    assert.match(zombNoTok.out, /\[SWARM_CLAIM_TOKEN_REQUIRED\]/);
+
+    const zombOldTok = await rawCtl(["done", ...leaseBase, "--agent", "w2", "--task", "1", "--claim-token", jA.claimToken, "--status", "todo", "--summary", "zombie stale tok"]);
+    assert.equal(zombOldTok.code, 1, "stale claim-token from epoch 1 must be rejected");
+    assert.match(zombOldTok.out, /\[SWARM_STALE_CLAIM\]/);
+
+    const zombUnlock = await rawCtl(["unlock", ...leaseBase, "--agent", "w2", "--claim-token", jA.claimToken]);
+    assert.equal(zombUnlock.code, 1, "zombie window must not unlock live window's files");
+    assert.match(zombUnlock.out, /\[SWARM_STALE_CLAIM\]/);
+
+    const zombLock = await rawCtl(["lock", ...leaseBase, "--agent", "w2", "--task", "1", "src/extra.rs"]);
+    assert.equal(zombLock.code, 1, "lock without claim-token must be rejected");
+    assert.match(zombLock.out, /\[SWARM_CLAIM_TOKEN_REQUIRED\]/);
+
+    // Verify Window B still holds #1 in_progress + lock intact, and completes cleanly with tok2
+    const leaseStore = await openBoard("lease-guard", leaseProj);
+    const stMid = await leaseStore.view();
+    assert.equal(stMid.tasks[0].status, "in_progress");
+    assert.equal(stMid.locks["src/t19.rs"]?.by, "w2");
+    assert.equal((await rawCtl(["done", ...leaseBase, "--agent", "w2", "--task", "1", "--claim-token", jB.claimToken, "--summary", "Window B cleanly finished"])).code, 0);
   }
 
   console.log("swarmctl & dashboard launch tests passed");

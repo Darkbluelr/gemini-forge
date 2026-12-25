@@ -14,6 +14,7 @@ import {
 import { atomicWriteJson } from "../src/supervisor/case_store.js";
 import { saveSupervisorOverride } from "../src/supervisor/config.js";
 import { createDashboardServer } from "../src/dashboard.js";
+import { parseLaunchCliArgs, runLaunchCli } from "../src/launch_cli.js";
 import { runSwarmCtl, runnableTasks } from "../src/swarmctl.js";
 import { openBoard } from "../src/store.js";
 
@@ -41,14 +42,46 @@ function mkEnv(tag) {
   return { home, proj };
 }
 
+const claimedTokens = new Map();
+
+function flagVal(args, name) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === `--${name}` && i + 1 < args.length) return args[i + 1];
+    if (args[i].startsWith(`--${name}=`)) return args[i].slice(name.length + 3);
+  }
+  return "";
+}
+
 async function ctl(args, stdinText = null) {
+  const cmd = args[0];
+  const finalArgs = [...args];
+  const hasExplicitToken = finalArgs.some((a) => a === "--claim-token" || a.startsWith("--claim-token=") || a === "--token" || a.startsWith("--token="));
+  const proj = flagVal(finalArgs, "project");
+  const sw = flagVal(finalArgs, "swarm") || "default";
+  const ag = flagVal(finalArgs, "agent");
+  const tid = flagVal(finalArgs, "task") || flagVal(finalArgs, "id");
+  if (!hasExplicitToken && ["lock", "unlock", "progress", "done", "update"].includes(cmd)) {
+    const tok = claimedTokens.get(`${proj}|${sw}|${ag}|${tid}`) || (!tid ? claimedTokens.get(`${proj}|${sw}|${ag}|*`) : null);
+    if (tok) finalArgs.push("--claim-token", tok);
+  }
   let out = "";
   let err = "";
-  const code = await runSwarmCtl(args, {
+  const code = await runSwarmCtl(finalArgs, {
     stdout: { write: (s) => { out += s; } },
     stderr: { write: (s) => { err += s; } },
     stdinText,
   });
+  if (cmd === "claim" && code === 0) {
+    const mTok = out.match(/ClaimToken\s*:\s*([a-f0-9]+)/i);
+    const mTask = out.match(/TASK #(\d+)/);
+    if (mTok && mTask) {
+      claimedTokens.set(`${proj}|${sw}|${ag}|${mTask[1]}`, mTok[1]);
+      claimedTokens.set(`${proj}|${sw}|${ag}|*`, mTok[1]);
+    }
+  } else if ((cmd === "done" || cmd === "update") && code === 0 && tid) {
+    claimedTokens.delete(`${proj}|${sw}|${ag}|${tid}`);
+    claimedTokens.delete(`${proj}|${sw}|${ag}|*`);
+  }
   return { code, out, err };
 }
 
@@ -1414,6 +1447,423 @@ try {
     assert.equal(c5.lastActionKind, "defer_wait", "#5 with active codex-run process on worktree MUST defer cleanly");
     assert.ok(c5.lastWorkActivityAt > min30AgoMs, "must record lastWorkActivityAt when active process detected");
     assert.equal(c5.handoverCount || 0, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // 13. Automated POLICY_DECISION_DENY handoff closed loop:
+  //     (a) recovery.js extracts <<<SWARM_HANDOFF>>> & passes real --session to fresh window;
+  //     (b) entry.is_error bypasses 120s heartbeat guard;
+  //     (c) first-time policy deny under full slots releases task & emits handover_queued (NOT false repeat-poison);
+  //     (d) wave_relay.js prioritizes checkpoint handover #5 over untouched #2, injects focus & rolls back on USER_KEYBOARD_ACTIVE;
+  //     (e) swarmctl done --status todo stores task.handover & claim prioritizes handover; launch_cli --task works!
+  // -------------------------------------------------------------------------
+  {
+    const { home, proj } = mkEnv("t13-policy-handoff-e2e");
+    const store = await openBoard("策略自动交接", proj);
+    const nowIso = new Date().toISOString();
+    const min10AgoIso = new Date(Date.now() - 10 * 60_000).toISOString();
+    await store.update((st) => {
+      st.goal = "Automated policy deny handover";
+      st.project = proj;
+      st.agents["策略自动交接-w1"] = { name: "策略自动交接-w1", role: "worker", status: "online", lastSeen: nowIso };
+      st.tasks.push(
+        { id: 1, title: "Untouched lower-id task", status: "todo", assignee: null, dependsOn: [], updatedAt: min10AgoIso, notes: [] },
+        {
+          id: 5,
+          title: "T05 verify",
+          status: "in_progress",
+          assignee: "策略自动交接-w1",
+          dependsOn: [],
+          updatedAt: nowIso, // < 120s ago! Must still be inspected immediately because entry.is_error === true
+          progressAt: nowIso,
+          notes: [],
+        },
+      );
+      st.locks["src/arch_fitness.rs"] = { by: "策略自动交接-w1", taskId: 5, at: nowIso };
+    });
+
+    const launchedSpecs = [];
+    const supA = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "none.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: "策略自动交接", project: proj, label: "策略自动交接" }],
+      openStoreFn: async () => store,
+      launchFn: async (opts) => {
+        launchedSpecs.push(opts);
+        return { ok: true, code: "OK", results: [{ name: opts.workers[0].name, submitted: true, conversationId: "c_fresh_w2" }] };
+      },
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async () => ({
+          ok: true,
+          user_interacting: false,
+          idle_seconds: 60,
+          entries: [
+            { id: "c_w1", title: "策略自动交接-w1", is_in_progress: false, is_flagged: false, is_ready: true, is_error: true },
+          ],
+        }),
+        inspectChat: async () => ({
+          ok: true,
+          is_streaming: false,
+          has_composer: true,
+          composer_draft_empty: true,
+          error_banner: "",
+          last_assistant_reply: [
+            "发起第 2 轮 codex-run 复审触发 POLICY_DECISION_DENY 策略误拦，连 swarmctl 也被拒绝，已停回合。",
+            "<<<SWARM_HANDOFF>>>",
+            "task: #5",
+            "worktree: /Volumes/SSD/Projects/Kortex/.swarm/worktrees/t5",
+            "review_session: 01a2a730-6c43-7173-b21f-91d4c5ded53e",
+            "completed: 7 条 Major 全部修复且 67/67 通过",
+            "next: 携带 --session 01a2a730-6c43-7173-b21f-91d4c5ded53e 跑第 2 轮只读复审拿 PASS 结单",
+            "<<<END_SWARM_HANDOFF>>>",
+          ].join("\n"),
+        }),
+      },
+    });
+    const opsA = supA.store.readBoardOps(proj, "策略自动交接");
+    opsA.conversationIdByAgent = { "策略自动交接-w1": "c_w1" };
+    supA.store.writeBoardOps(proj, "策略自动交接", opsA);
+
+    await supA.runCycle({ force: false });
+    assert.equal(launchedSpecs.length, 1, "entry.is_error=true poisoned worker MUST bypass 120s guard and auto-handover immediately");
+    assert.equal(launchedSpecs[0].workers[0].taskId, 5);
+    assert.match(launchedSpecs[0].workers[0].focus, /01a2a730-6c43-7173-b21f-91d4c5ded53e/, "fresh handover window MUST receive extracted --session ID");
+    assert.match(launchedSpecs[0].workers[0].focus, /\/\.swarm\/worktrees\/t5/);
+    const afterA = await store.view();
+    assert.equal(afterA.locks["src/arch_fitness.rs"], undefined, "poisoned worker lock must be released");
+    const t5AfterA = afterA.tasks.find((t) => t.id === 5);
+    assert.equal(t5AfterA.status, "todo");
+    assert.equal(t5AfterA.assignee, launchedSpecs[0].workers[0].name, "task #5 must be reserved for fresh handover worker");
+    assert.ok(t5AfterA.handover?.summary?.includes("01a2a730-6c43-7173-b21f-91d4c5ded53e"), "task.handover must persist extracted summary");
+
+    // (c) + (d): First-time POLICY_DECISION_DENY when slots exceed maxGlobal -> releases task & emits handover_queued card;
+    // then wave_relay prioritizes handover #5 over untouched #1, rolls back on USER_KEYBOARD_ACTIVE, and launches with focus once idle!
+    const { home: homeB, proj: projB } = mkEnv("t13-wave-handover");
+    const storeB = await openBoard("波次交接", projB);
+    await storeB.update((st) => {
+      st.goal = "Wave handover priority";
+      st.project = projB;
+      st.agents["波次交接-w1"] = { name: "波次交接-w1", role: "worker", status: "offline", lastSeen: min10AgoIso };
+      st.agents["波次交接-w2"] = { name: "波次交接-w2", role: "worker", status: "online", lastSeen: nowIso };
+      st.tasks.push(
+        { id: 1, title: "Untouched fresh task", status: "todo", assignee: null, dependsOn: [], updatedAt: min10AgoIso, notes: [] },
+        { id: 2, title: "Busy peer task", status: "in_progress", assignee: "波次交接-w2", dependsOn: [], updatedAt: nowIso, progressAt: nowIso, notes: [] },
+        {
+          id: 5,
+          title: "T05 checkpoint handover",
+          status: "todo",
+          assignee: null,
+          dependsOn: [],
+          updatedAt: nowIso,
+          worktree: { path: "/tmp/wt/t5", branch: "swarm/demo/t5", status: "handover", lastCheckpointSha: "abc12345" },
+          handover: {
+            from: "波次交接-w1",
+            at: nowIso,
+            summary: "【检查点接力】剩余：带 --session 99887766-aaaa-bbbb 跑第 2 轮复审拿 PASS 结单。",
+            worktreePath: "/tmp/wt/t5",
+            commitSha: "abc12345",
+          },
+          notes: [{ by: "波次交接-w1", at: nowIso, text: "【检查点接力】剩余：带 --session 99887766-aaaa-bbbb 跑第 2 轮复审拿 PASS 结单。" }],
+        },
+      );
+    });
+    // Force maxPerBoardWorkers=1 so #5 hits board_concurrency_cap first -> emits handover_queued card with copyPrompt!
+    saveSupervisorOverride({ maxPerBoardWorkers: 1, maxGlobalWorkers: 6 }, path.join(homeB, "supervisor-config.json"));
+    const waveLaunches = [];
+    let failKbOnce = true;
+    const supB = new SwarmSupervisor({
+      homeDir: homeB,
+      axConfigPath: path.join(homeB, "none.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: "波次交接", project: projB, label: "波次交接" }],
+      openStoreFn: async () => storeB,
+      launchFn: async (opts) => {
+        waveLaunches.push(opts);
+        if (failKbOnce) {
+          failKbOnce = false;
+          return { ok: false, code: "USER_KEYBOARD_ACTIVE", results: [] };
+        }
+        return { ok: true, code: "OK", results: [{ name: opts.workers[0].name, submitted: true, conversationId: "c_w3" }] };
+      },
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async () => ({
+          ok: true,
+          user_interacting: false,
+          idle_seconds: 60,
+          entries: [{ id: "c_w2", title: "波次交接-w2", is_in_progress: true, is_flagged: false, is_ready: false }],
+        }),
+        inspectChat: async () => ({ ok: true, is_streaming: true }),
+      },
+    });
+    await supB.runCycle({ force: false });
+    assert.equal(waveLaunches.length, 0, "board_concurrency_cap=1 must hold auto-spawn");
+    const queuedCards = supB.store.readCards().filter((c) => String(c.dedupKey || "").startsWith("handover_queued:"));
+    assert.equal(queuedCards.length, 1, "slot-capped checkpoint handover MUST emit handover_queued card");
+    assert.ok(queuedCards[0].copyPrompt?.includes("99887766-aaaa-bbbb"), "queued card must include ready-to-copy prompt with --session");
+    assert.ok(queuedCards[0].copyPrompt?.includes("--task 5"), "queued card prompt must pin --task 5");
+
+    // Raise cap to 4: first attempt hits USER_KEYBOARD_ACTIVE -> rolls back #5 reservation to assignee=null!
+    saveSupervisorOverride({ maxPerBoardWorkers: 4, maxGlobalWorkers: 6 }, path.join(homeB, "supervisor-config.json"));
+    supB.reloadConfig();
+    await supB.runCycle({ force: false });
+    assert.equal(waveLaunches.length, 1);
+    assert.equal(waveLaunches[0].workers[0].taskId, 5, "wave_relay MUST prioritize checkpoint handover #5 over untouched #1");
+    assert.match(waveLaunches[0].workers[0].focus, /99887766-aaaa-bbbb/);
+    const afterKb = await storeB.view();
+    assert.equal(afterKb.tasks.find((t) => t.id === 5).assignee, null, "USER_KEYBOARD_ACTIVE MUST roll back handover reservation cleanly");
+
+    // Next cycle succeeds -> reserves #5 and clears handover_queued card!
+    await supB.runCycle({ force: false });
+    assert.equal(waveLaunches.length, 2);
+    assert.equal(waveLaunches[1].workers[0].taskId, 5);
+    assert.equal(
+      supB.store.readCards().some((c) => String(c.dedupKey || "").startsWith("handover_queued:")),
+      false,
+      "successful handover wave_relay MUST clear handover_queued card",
+    );
+
+    // (e) swarmctl done --status todo + claim priority + launch_cli --task parsing & dry-run
+    const { proj: projC } = mkEnv("t13-swarmctl-handover");
+    const runCtl = (args) => ctl(args, "");
+    const baseC = ["--project", projC, "--swarm", "交接顺序"];
+    assert.equal((await runCtl(["join", ...baseC, "--agent", "manager", "--role", "manager", "--isolation", "shared"])).code, 0);
+    assert.equal((await runCtl(["create", ...baseC, "--agent", "manager", "--title", "Fresh task #1"])).code, 0);
+    assert.equal((await runCtl(["create", ...baseC, "--agent", "manager", "--title", "Handover task #2"])).code, 0);
+    assert.equal((await runCtl(["claim", ...baseC, "--agent", "w1", "--task", "2"])).code, 0);
+    const longHandoff = "【检查点接力】" + "完成大量修复。".repeat(85) + "剩余：携带 --session 11223344-5566-7788 跑第 2 轮复审拿 PASS 结单。";
+    const doneTodo = await runCtl(["done", ...baseC, "--agent", "w1", "--task", "2", "--status", "todo", "--summary", longHandoff]);
+    assert.equal(doneTodo.code, 0);
+    // Next fresh worker claiming without --task MUST receive handover #2 AHEAD of untouched #1 AND see full --session!
+    const claimNext = await runCtl(["claim", ...baseC, "--agent", "w2"]);
+    assert.equal(claimNext.code, 0);
+    assert.match(claimNext.out, /TASK #2\b/, "swarmctl claim MUST prioritize checkpoint handover #2 ahead of untouched #1");
+    assert.match(claimNext.out, /CHECKPOINT HANDOVER/, "claim output must highlight CHECKPOINT HANDOVER banner");
+    assert.match(claimNext.out, /11223344-5566-7788/, "long handoff summary & broadcast must preserve trailing --session past 500 chars");
+
+    const parsedCli = parseLaunchCliArgs(["1", projC, "--swarm", "交接顺序", "--task", "2", "--release-handover", "--dry-run"]);
+    assert.equal(parsedCli.taskId, 2);
+    assert.equal(parsedCli.releaseHandover, true);
+    const cliLogs = [];
+    const cliRc = await runLaunchCli(["1", projC, "--swarm", "交接顺序", "--task", "2", "--dry-run"], {
+      log: (s) => cliLogs.push(s),
+      errLog: (s) => cliLogs.push(s),
+    });
+    assert.equal(cliRc, 0);
+    assert.match(cliLogs.join("\n"), /--task 2/);
+    assert.match(cliLogs.join("\n"), /11223344-5566-7788/);
+
+    // Dashboard /api exposes isHandover + handoffPrompt for checkpoint todo task
+    assert.equal((await runCtl(["done", ...baseC, "--agent", "w2", "--task", "2", "--status", "todo", "--summary", "【检查点接力】带 --session aabbccdd-eeff 复审"])).code, 0);
+    const srvC = await createDashboardServer({ port: 0, enableWatcher: false, enableSupervisor: false });
+    try {
+      await new Promise((r) => srvC.server.listen(0, "127.0.0.1", r));
+      const port = srvC.server.address().port;
+      const apiJson = await (await fetch(`http://127.0.0.1:${port}/api?swarm=${encodeURIComponent("交接顺序")}&project=${encodeURIComponent(projC)}`)).json();
+      const apiT2 = apiJson.tasks.find((t) => t.id === 2);
+      assert.equal(apiT2.isHandover, true);
+      assert.ok(apiT2.handoffPrompt?.includes("--task 2"), "Dashboard /api must expose copyable handoffPrompt pinning --task 2");
+      assert.ok(apiT2.handoffPrompt?.includes("aabbccdd-eeff"), "Dashboard /api handoffPrompt must include extracted --session");
+    } finally {
+      await new Promise((r) => srvC.server.close(r));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 14. Anti-sidebar-scroll-loop guards:
+  //     (a) Active worktree process skips Case A2 deep-scroll & inspectChat completely (0 UI touches);
+  //     (b) Off-screen streaming worker triggers Case A2 at most ONCE per 5m cooldown (no 45s infinite scroll loop!).
+  // -------------------------------------------------------------------------
+  {
+    const { home, proj } = mkEnv("t14-no-scroll-loop");
+    const wtDir = path.join(proj, ".swarm", "worktrees", "t5");
+    fs.mkdirSync(wtDir, { recursive: true });
+    const store = await openBoard("防乱滚验证", proj);
+    const min10AgoIso = new Date(Date.now() - 10 * 60_000).toISOString();
+    await store.update((st) => {
+      st.goal = "Prevent repeated offscreen sidebar deep scrolls";
+      st.project = proj;
+      st.agents["防乱滚验证-w1"] = { name: "防乱滚验证-w1", role: "worker", status: "online", lastSeen: min10AgoIso };
+      st.agents["防乱滚验证-w2"] = { name: "防乱滚验证-w2", role: "worker", status: "online", lastSeen: min10AgoIso };
+      st.tasks.push(
+        {
+          id: 1,
+          title: "Offscreen active worktree task",
+          status: "in_progress",
+          assignee: "防乱滚验证-w1",
+          dependsOn: [],
+          updatedAt: min10AgoIso,
+          progressAt: min10AgoIso,
+          worktree: { path: wtDir, branch: "swarm/demo/t5", status: "active" },
+          notes: [],
+        },
+        {
+          id: 2,
+          title: "Offscreen streaming task without worktree",
+          status: "in_progress",
+          assignee: "防乱滚验证-w2",
+          dependsOn: [],
+          updatedAt: min10AgoIso,
+          progressAt: min10AgoIso,
+          notes: [],
+        },
+      );
+    });
+
+    let deepScrollCalls = 0;
+    let inspectCalls = 0;
+    const sup = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "none.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: "防乱滚验证", project: proj, label: "防乱滚验证" }],
+      openStoreFn: async () => store,
+      listWorktreeProcessesFn: () => `42424 /opt/homebrew/bin/codex-run --cwd ${wtDir}\n`,
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async ({ allowScroll = false } = {}) => {
+          if (allowScroll) {
+            deepScrollCalls++;
+            return {
+              ok: true,
+              user_interacting: false,
+              idle_seconds: 60,
+              entries: [
+                { id: "c_offscreen_w2", title: "防乱滚验证-w2", is_in_progress: true, is_flagged: false, is_ready: false },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            sidebar_partial: true,
+            user_interacting: false,
+            idle_seconds: 60,
+            entries: [{ id: "c_other", title: "Top visible chat", is_in_progress: false, is_flagged: false, is_ready: false }],
+          };
+        },
+        inspectChat: async () => {
+          inspectCalls++;
+          return { ok: true, is_streaming: false, has_composer: true, composer_draft_empty: true, last_assistant_reply: "" };
+        },
+      },
+    });
+    const ops = sup.store.readBoardOps(proj, "防乱滚验证");
+    ops.conversationIdByAgent = { "防乱滚验证-w1": "c_offscreen_w1", "防乱滚验证-w2": "c_offscreen_w2" };
+    sup.store.writeBoardOps(proj, "防乱滚验证", ops);
+
+    // Run 7 cycles (would have triggered deepScrollCalls = 2+ before cooldown fix!)
+    for (let i = 0; i < 7; i++) {
+      await sup.runCycle({ force: false });
+    }
+    assert.equal(inspectCalls, 0, "active worktree #1 and streaming offscreen #2 must incur ZERO inspectChat calls");
+    assert.equal(deepScrollCalls, 1, "offscreen streaming #2 must deep-check AT MOST ONCE per 5m cooldown (active worktree #1 triggers 0)");
+  }
+
+  // -------------------------------------------------------------------------
+  // 16. T19 Regression: Stale conversationIdByAgent after blocked->reopen->reclaim
+  //     MUST be unbound & retired so Supervisor NEVER nudges old zombie window!
+  //     Also freshly claimed tasks (<5m, no final report) MUST NOT get premature nudge_done.
+  // -------------------------------------------------------------------------
+  {
+    const { home, proj } = mkEnv("t16-stale-zombie-nudge");
+    const swName = "防僵尸错戳";
+    const store = await openBoard(swName, proj);
+    const nowMs = Date.now();
+    const tBlocked = new Date(nowMs - 25 * 60_000).toISOString();
+    const tReopened = new Date(nowMs - 3 * 60_000 - 1000).toISOString();
+    const tClaimed = new Date(nowMs - 3 * 60_000).toISOString(); // 3m ago (>120s heartbeat, <5m grace)
+
+    await store.update((st) => {
+      st.goal = "Prevent nudging stale pre-reopen conversation";
+      st.project = proj;
+      st.agents["防僵尸错戳-w2"] = { name: "防僵尸错戳-w2", role: "worker", status: "online", lastSeen: tClaimed };
+      st.tasks.push({
+        id: 19,
+        title: "T19 Reclaimed Task",
+        status: "in_progress",
+        assignee: "防僵尸错戳-w2",
+        dependsOn: [],
+        claimedAt: tClaimed,
+        progressAt: tClaimed,
+        updatedAt: tClaimed,
+        reopenedAt: tReopened,
+        claimEpoch: 2,
+        claimToken: "deadbeef",
+        claimHistory: [
+          { by: "防僵尸错戳-w2", from: "in_progress", to: "blocked", epoch: 1, at: tBlocked },
+          { by: "防僵尸错戳-w2", from: "blocked", to: "todo", epoch: 1, at: tReopened },
+        ],
+        notes: [],
+      });
+      st.events.push({ id: 1, at: tBlocked, by: "防僵尸错戳-w2", type: "task_blocked", text: "防僵尸错戳-w2 marked #19 blocked" });
+    });
+
+    const sentReplies = [];
+    const sup = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "none.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: swName, project: proj, label: swName }],
+      openStoreFn: async () => store,
+      launchFn: async () => ({ ok: false, code: "MOCK_NO_LAUNCH", results: [] }),
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async () => ({
+          ok: true,
+          user_interacting: false,
+          idle_seconds: 60,
+          entries: [
+            { id: "c_old_zombie_w2", title: "Demo项目开发任务处理", is_in_progress: false, is_ready: true, is_flagged: false },
+          ],
+        }),
+        inspectChat: async () => ({
+          ok: true,
+          is_streaming: false,
+          has_composer: true,
+          composer_draft_empty: true,
+          last_assistant_reply: "旧会话空闲停流",
+          error_banner: "",
+        }),
+        sendReply: async (r) => {
+          sentReplies.push(r);
+          return { ok: true };
+        },
+      },
+    });
+    const ops = sup.store.readBoardOps(proj, swName);
+    ops.conversationIdByAgent = { "防僵尸错戳-w2": "c_old_zombie_w2" };
+    ops.conversationBoundAtByAgent = { "防僵尸错戳-w2": nowMs - 120 * 60_000 };
+    sup.store.writeBoardOps(proj, swName, ops);
+
+    await sup.runCycle({ force: false });
+    assert.equal(sentReplies.length, 0, "Supervisor MUST NOT nudge stale pre-reopen conversation c_old_zombie_w2");
+    const opsAfter = sup.store.readBoardOps(proj, swName);
+    assert.equal(opsAfter.conversationIdByAgent["防僵尸错戳-w2"], undefined, "stale conversationIdByAgent binding must be cleared");
+    assert.ok(
+      (opsAfter.retiredConversationsByTask["19"] || []).includes("c_old_zombie_w2"),
+      "old zombie conversation must be recorded in retiredConversationsByTask['19']",
+    );
+
+    // Part B: Even when a fresh conversation IS validly bound after reclaim (3m ago, no final report),
+    // Supervisor MUST defer during the 5m startup grace instead of firing premature nudge_done!
+    opsAfter.conversationIdByAgent["防僵尸错戳-w2"] = "c_fresh_w2";
+    opsAfter.conversationBoundAtByAgent["防僵尸错戳-w2"] = nowMs - 3 * 60_000;
+    sup.store.writeBoardOps(proj, swName, opsAfter);
+    sup.bridge.listSidebar = async () => ({
+      ok: true,
+      user_interacting: false,
+      idle_seconds: 60,
+      entries: [{ id: "c_fresh_w2", title: "Demo Task 19 修复", is_in_progress: false, is_ready: true, is_flagged: false }],
+    });
+    sup.decideInterruptedTask = async () => ({ action: "mark_done_and_clear", reason: "空闲无信号", source: "rules" });
+    await sup.runCycle({ force: false });
+    assert.equal(sentReplies.length, 0, "freshly claimed task (<5m, no final report) must defer instead of premature nudge_done");
   }
 
   console.log("supervisor_state_machine tests passed");

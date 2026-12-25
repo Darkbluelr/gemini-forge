@@ -28,6 +28,32 @@ struct PendingReviewItem {
     let tier: String
     let reason: String
     let isErrorAlert: Bool
+    let handoffPrompt: String?
+    let handoffProjectPath: String?
+
+    init(
+        key: String,
+        timestamp: Date,
+        conversationId: String?,
+        conversationTitle: String,
+        toolName: String?,
+        tier: String,
+        reason: String,
+        isErrorAlert: Bool,
+        handoffPrompt: String? = nil,
+        handoffProjectPath: String? = nil
+    ) {
+        self.key = key
+        self.timestamp = timestamp
+        self.conversationId = conversationId
+        self.conversationTitle = conversationTitle
+        self.toolName = toolName
+        self.tier = tier
+        self.reason = reason
+        self.isErrorAlert = isErrorAlert
+        self.handoffPrompt = handoffPrompt
+        self.handoffProjectPath = handoffProjectPath
+    }
 }
 
 struct WatcherUISnapshot {
@@ -42,6 +68,7 @@ private enum MatchOutcome {
     case acted
     case waitingDelay
     case coolingDown
+    case pressFailed
     case blocked
     case skipped
 }
@@ -134,6 +161,8 @@ final class AppWatcher {
         }
         switch reason {
         case "post_debounce",
+             "retry_axpress",
+             "retry_missing_button",
              "after_scroll_bottom",
              "after_flagged_switch",
              "retry_after_chat_budget",
@@ -189,6 +218,23 @@ final class AppWatcher {
         return !hitChatBudget || chatNodeCount >= 120
     }
 
+    /// 高频布局/轮询事件下对侧边栏 AXOutline 扫描做节流，避免 SwiftUI List/NSOutlineView 反复触发重排抖动
+    static func shouldThrottleSidebarScan(
+        reason: String,
+        hasFreshCache: Bool,
+        cacheAgeSeconds: TimeInterval,
+        hasActiveSwitch: Bool,
+        hasPendingReturn: Bool,
+        minIntervalSeconds: TimeInterval = 2.0
+    ) -> Bool {
+        guard hasFreshCache, !hasActiveSwitch, !hasPendingReturn else { return false }
+        guard cacheAgeSeconds >= 0 && cacheAgeSeconds < minIntervalSeconds else { return false }
+        return reason == "AXLayoutChanged"
+            || reason == "AXLiveRegionChanged"
+            || reason == "AXLoadComplete"
+            || reason == "fallback_poll"
+    }
+
     private var observer: AXObserver?
     private var attachedElements = Set<AXElementBox>()
     private var pendingScanWorkItem: DispatchWorkItem?
@@ -219,6 +265,7 @@ final class AppWatcher {
     }
     var pendingReturnTarget: PendingReturnTarget? = nil
     private var quarantinedConversations: [String: Date] = [:]
+    private var retryEligibleAtByConversation: [String: Date] = [:]
     private var flaggedFirstSeen: [String: Date] = [:]
     private var alertedKeys = Set<String>()
     private var hasSeededInitialErrors: Bool = false
@@ -288,6 +335,7 @@ final class AppWatcher {
         scanQueue.async { [weak self] in
             guard let self = self else { return }
             self.quarantinedConversations.removeAll()
+            self.retryEligibleAtByConversation.removeAll()
             self.activeSwitchedConversation = nil
             self.consecutiveClicksByFingerprint.removeAll()
             self.failedPressRetriesByFingerprint.removeAll()
@@ -426,13 +474,35 @@ final class AppWatcher {
                 return nil
             }
             if PRUNE_ROLES_IN_WATCH_MODE.contains(snap.role) { return nil }
-            // 跳过主聊天区的 AXScrollArea（不含 AXOutline），避免把节点预算耗在聊天记录上
+            // 跳过主聊天区的 AXScrollArea（不含 AXOutline），避免把节点预算耗在聊天记录上；
+            // 若包含 AXOutline，直接复用轻量 fastSidebarSnapshot（先可视行、未命中再非滚动 AXRows），绝不走重型 fastWatchSnapshot / AXChildren
             if snap.role == "AXScrollArea" {
-                let hasOutline = snap.children.contains { AXHelper.role($0) == "AXOutline" }
-                if !hasOutline { return nil }
+                guard let outline = snap.children.first(where: { AXHelper.role($0) == "AXOutline" }) else { return nil }
+                func matchIn(_ entries: [DeepSidebarEntry]) -> AXUIElement? {
+                    if let tid = targetId, !tid.isEmpty,
+                       let hit = entries.first(where: { $0.info.id == tid }) {
+                        return hit.element
+                    }
+                    if !targetTitleLower.isEmpty {
+                        if let exact = entries.first(where: { $0.info.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetTitleLower }) {
+                            return exact.element
+                        }
+                        if let fuzzy = entries.first(where: {
+                            let pLow = $0.info.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            return !pLow.isEmpty && (pLow.contains(targetTitleLower) || targetTitleLower.contains(pLow))
+                        }) {
+                            return fuzzy.element
+                        }
+                    }
+                    return nil
+                }
+                let visEntries = SwarmSidebarScanner.readOutlineEntries(outline: outline, scrollPosition: nil, maxRows: 50, preferVisibleRowsOnly: true)
+                if let hit = matchIn(visEntries) { return hit }
+                let allEntries = SwarmSidebarScanner.readOutlineRowsNonScrolling(outline: outline, scrollPosition: nil, maxRows: 120)
+                return matchIn(allEntries)
             }
             let kids = (snap.role == "AXOutline")
-                ? Array(snap.children.prefix(100))
+                ? Array(AXHelper.outlineRowsPreferVisible(elem).rows.prefix(100))
                 : ((snap.role == "AXSplitGroup") ? snap.children : Array(snap.children.reversed()))
             for c in kids {
                 if let found = search(c, depth: depth + 1) { return found }
@@ -691,8 +761,17 @@ final class AppWatcher {
         let scanStartCFA = CFAbsoluteTimeGetCurrent()
         let isUrgentButtonScan = (reason == "human_delay_ready" || reason == "defer_keyboard_active" || activeSwitchedConversation != nil)
         uiLock.lock()
-        let hasFreshSidebarCache = !cachedSidebarEntries.isEmpty && Date().timeIntervalSince(cachedSidebarUpdatedAt) < 8.0
+        let sidebarCacheAge = Date().timeIntervalSince(cachedSidebarUpdatedAt)
+        let hasCachedSidebar = !cachedSidebarEntries.isEmpty
+        let hasFreshSidebarCache = hasCachedSidebar && sidebarCacheAge < 8.0
         uiLock.unlock()
+        let shouldSkipSidebarRowsThisPass = Self.shouldThrottleSidebarScan(
+            reason: reason,
+            hasFreshCache: hasCachedSidebar,
+            cacheAgeSeconds: sidebarCacheAge,
+            hasActiveSwitch: activeSwitchedConversation != nil,
+            hasPendingReturn: pendingReturnTarget != nil
+        )
         let chatWallLimit: TimeInterval = isUrgentButtonScan ? 1.5 : 1.0
         let sidebarWallLimit: TimeInterval = hasFreshSidebarCache ? 0.8 : 1.5
         let totalWallLimit: TimeInterval = isUrgentButtonScan ? 2.4 : 1.8
@@ -721,6 +800,15 @@ final class AppWatcher {
         let windowTitles: [String] = candidateWindows.map { AXHelper.normalizeText(AXHelper.title($0)) }
         let primaryWindowTitle = windowTitles.first ?? ""
         let primaryWindowFrame = candidateWindows.first.flatMap { AXHelper.frame($0) }
+        let chatWindowCount = max(1, candidateWindows.enumerated().filter { idx, _ in
+            !(idx < windowTitles.count && AXHelper.isNonChatUtilityWindowTitle(windowTitles[idx]))
+        }.count)
+        let perWindowChatWallLimit: TimeInterval = chatWindowCount > 1
+            ? max(0.55, chatWallLimit / Double(min(chatWindowCount, 3)))
+            : chatWallLimit
+        let effectiveTotalWallLimit: TimeInterval = chatWindowCount > 1
+            ? min(3.6, totalWallLimit + 0.6 * Double(chatWindowCount - 1))
+            : totalWallLimit
         let targetTitleSet = Set(config.buttonTitles.map {
         SecurityPolicy.normalizeQuotes($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     })
@@ -746,47 +834,56 @@ final class AppWatcher {
         var actedInThisPass = false
         var waitingDelayInThisPass = false
         var coolingDownInThisPass = false
+        var pressRetryInThisPass = false
         var blockedInThisPass = false
         var hitChatBudget = false
+        var hitCurrentWinChatBudget = false
+        var anyWinHitChatBudget = false
         var hitSidebarBudget = false
         var hitSidebarRowCap = false
         var yieldedForBridge = false
+        var skippedSidebarDueToThrottle = false
 
-        // 检查当前打开窗口对应的会话是否被用户在菜单栏取消勾选（排除免打扰；侧边栏扫到选中行后还会实时更新）
-        var currentWindowExcluded = isAnyWindowTitleExcluded(windowTitles)
+        // 多开窗口逐窗状态（避免第 1 窗超预算饿死第 2/3 窗，并确保按钮帧/标题/免打扰按所在窗口精准判定）
+        var currentScanWindow: AXUIElement? = candidateWindows.first
+        var currentScanWindowTitle: String = primaryWindowTitle
+        var currentScanWindowFrame: CGRect? = primaryWindowFrame
+        var currentScanWindowIsFront: Bool = true
+        var currentWindowExcluded = isAnyWindowTitleExcluded([primaryWindowTitle])
 
         func dfs(_ element: AXUIElement, depth: Int, insideSidebar: Bool, insideSelectedRow: Bool) {
             if self.hasBridgeWaiter() {
                 yieldedForBridge = true
                 return
             }
-            guard !actedInThisPass, !waitingDelayInThisPass, !isStopped, !yieldedForBridge, depth <= config.maxDepth, nodeCount < config.maxNodes else {
+            guard !actedInThisPass, !waitingDelayInThisPass, !pressRetryInThisPass, !isStopped, !yieldedForBridge, depth <= config.maxDepth, nodeCount < config.maxNodes else {
                 if nodeCount >= config.maxNodes {
                     if insideSidebar { hitSidebarBudget = true } else { hitChatBudget = true }
                 }
                 return
             }
             if insideSidebar {
-                guard !hitSidebarBudget, !waitingDelayInThisPass, !coolingDownInThisPass else { return }
+                guard !hitSidebarBudget, !waitingDelayInThisPass, !coolingDownInThisPass, !pressRetryInThisPass else { return }
                 sidebarNodeCount += 1
                 if sidebarStartCFA == 0 {
                     sidebarStartCFA = CFAbsoluteTimeGetCurrent()
                 } else if sidebarNodeCount % 8 == 0 {
                     let nowCFA = CFAbsoluteTimeGetCurrent()
-                    if (nowCFA - sidebarStartCFA) > sidebarWallLimit || (nowCFA - scanStartCFA) > totalWallLimit {
+                    if (nowCFA - sidebarStartCFA) > sidebarWallLimit || (nowCFA - scanStartCFA) > effectiveTotalWallLimit {
                         hitSidebarBudget = true
                         return
                     }
                 }
             } else {
-                guard !hitChatBudget, !waitingDelayInThisPass else { return }
+                guard !hitCurrentWinChatBudget, !waitingDelayInThisPass, !pressRetryInThisPass else { return }
                 chatNodeCount += 1
                 if chatStartCFA == 0 {
                     chatStartCFA = CFAbsoluteTimeGetCurrent()
                 } else if chatNodeCount % 8 == 0 {
                     let nowCFA = CFAbsoluteTimeGetCurrent()
-                    if (nowCFA - chatStartCFA) > chatWallLimit || (nowCFA - scanStartCFA) > totalWallLimit {
-                        hitChatBudget = true
+                    if (nowCFA - chatStartCFA) > perWindowChatWallLimit || (nowCFA - scanStartCFA) > effectiveTotalWallLimit {
+                        hitCurrentWinChatBudget = true
+                        anyWinHitChatBudget = true
                         return
                     }
                 }
@@ -801,9 +898,13 @@ final class AppWatcher {
             let nowInSidebar = insideSidebar || (r == "AXOutline")
 
             if r == "AXOutline" {
-                // 若主聊天区已命中待放行按钮（拟人延迟或刚点击冷却期），跳过侧边栏遍历，避免高负载下拖慢点击/确认
-                if waitingDelayInThisPass || coolingDownInThisPass { return }
                 foundSidebarOutline = true
+                // 若主聊天区已命中待放行按钮（拟人延迟或刚点击冷却期），跳过侧边栏遍历，避免高负载下拖慢点击/确认
+                if waitingDelayInThisPass || coolingDownInThisPass || pressRetryInThisPass { return }
+                if shouldSkipSidebarRowsThisPass {
+                    skippedSidebarDueToThrottle = true
+                    return
+                }
                 for selRow in AXHelper.elementsAttr(element, kAXSelectedRowsAttribute) {
                     selectedSidebarRows.insert(AXElementBox(element: selRow))
                 }
@@ -818,10 +919,33 @@ final class AppWatcher {
                 return false
             }()
 
-            if r == "AXScrollArea" && !nowInSidebar && mainChatScrollArea == nil {
-                // 侧边栏 AXOutline 外层 AXScrollArea 至多包裹 AXOutline 与滚动条；节点数较多必为主聊天滚动区，避免逐子节点查 AXRole 阻塞 IPC
-                let hasOutlineChild = snap.children.count <= 8 && snap.children.contains { AXHelper.role($0) == "AXOutline" }
-                if !hasOutlineChild {
+            if r == "AXScrollArea" && !nowInSidebar {
+                // 侧边栏 AXOutline 外层 AXScrollArea 至多包裹 AXOutline 与滚动条；在此拦截并优先用 AXVisibleRows 读取行，
+                // 彻底避免对 AXOutline 调用 fastWatchSnapshot / kAXChildrenAttribute 导致 SwiftUI List 重排抖动
+                let outlineChild = snap.children.count <= 8 ? snap.children.first(where: { AXHelper.role($0) == "AXOutline" }) : nil
+                if let outline = outlineChild {
+                    // 多开窗口时若前一个窗口已扫过同一套侧边栏，后续窗口跳过重复扫侧边栏，省 IPC 并避免抖动
+                    if foundSidebarOutline && !currentScanWindowIsFront { return }
+                    foundSidebarOutline = true
+                    if waitingDelayInThisPass || coolingDownInThisPass || pressRetryInThisPass { return }
+                    if shouldSkipSidebarRowsThisPass {
+                        skippedSidebarDueToThrottle = true
+                        return
+                    }
+                    for selRow in AXHelper.elementsAttr(outline, kAXSelectedRowsAttribute) {
+                        selectedSidebarRows.insert(AXElementBox(element: selRow))
+                    }
+                    let outlineRes = AXHelper.outlineRowsPreferVisible(outline)
+                    if outlineRes.usedVisibleOnly || outlineRes.rows.count > 38 {
+                        hitSidebarRowCap = true
+                    }
+                    for row in outlineRes.rows.prefix(38) {
+                        dfs(row, depth: depth + 2, insideSidebar: true, insideSelectedRow: false)
+                        if actedInThisPass || waitingDelayInThisPass || pressRetryInThisPass || isStopped || yieldedForBridge { break }
+                        if hitSidebarBudget || coolingDownInThisPass { break }
+                    }
+                    return
+                } else if mainChatScrollArea == nil {
                     mainChatScrollArea = element
                 }
             }
@@ -879,14 +1003,16 @@ final class AppWatcher {
                     if !handledCandidates.contains(candBox) {
                         handledCandidates.insert(candBox)
                         matchedCount += 1
-                        let openConvId = findOpenConversationId(in: allSidebarEntries, windowTitles: windowTitles)
+                        let openConvId = findOpenConversationId(in: allSidebarEntries, windowTitles: [currentScanWindowTitle])
                         switch tryHandleMatchedButton(
                             element,
                             matchedTitle: hitTitle,
                             labelSource: "\(resolved.source):\"\(resolved.label)\"",
                             reason: reason,
                             currentConvId: openConvId,
-                            windowFrame: primaryWindowFrame
+                            windowFrame: currentScanWindowFrame,
+                            targetWindow: currentScanWindow,
+                            isFrontWindow: currentScanWindowIsFront
                         ) {
                         case .acted:
                             actedInThisPass = true
@@ -896,6 +1022,8 @@ final class AppWatcher {
                             return
                         case .coolingDown:
                             coolingDownInThisPass = true
+                        case .pressFailed:
+                            pressRetryInThisPass = true
                         case .blocked:
                             blockedInThisPass = true
                         case .skipped:
@@ -910,12 +1038,14 @@ final class AppWatcher {
                        let qCard = AXHelper.inspectElicitationCard(cardElem, requireSignature: true) {
                         handledElicitationCards.insert(cardBox)
                         matchedCount += 1
-                        let openConvId = findOpenConversationId(in: allSidebarEntries, windowTitles: windowTitles)
+                        let openConvId = findOpenConversationId(in: allSidebarEntries, windowTitles: [currentScanWindowTitle])
                         switch tryHandleElicitationCard(
                             qCard,
-                            windowTitle: primaryWindowTitle,
+                            windowTitle: currentScanWindowTitle,
                             reason: reason,
-                            currentConvId: openConvId
+                            currentConvId: openConvId,
+                            targetWindow: currentScanWindow,
+                            isFrontWindow: currentScanWindowIsFront
                         ) {
                         case .acted:
                             actedInThisPass = true
@@ -925,6 +1055,8 @@ final class AppWatcher {
                             return
                         case .coolingDown:
                             coolingDownInThisPass = true
+                        case .pressFailed:
+                            pressRetryInThisPass = true
                         case .blocked:
                             blockedInThisPass = true
                         case .skipped:
@@ -950,14 +1082,16 @@ final class AppWatcher {
                     if !handledCandidates.contains(candBox) {
                         handledCandidates.insert(candBox)
                         matchedCount += 1
-                        let openConvId = findOpenConversationId(in: allSidebarEntries, windowTitles: windowTitles)
+                        let openConvId = findOpenConversationId(in: allSidebarEntries, windowTitles: [currentScanWindowTitle])
                         switch tryHandleMatchedButton(
                             target.element,
                             matchedTitle: hitTitle,
                             labelSource: "viaText:\(target.role)",
                             reason: reason,
                             currentConvId: openConvId,
-                            windowFrame: primaryWindowFrame
+                            windowFrame: currentScanWindowFrame,
+                            targetWindow: currentScanWindow,
+                            isFrontWindow: currentScanWindowIsFront
                         ) {
                         case .acted:
                             actedInThisPass = true
@@ -967,6 +1101,8 @@ final class AppWatcher {
                             return
                         case .coolingDown:
                             coolingDownInThisPass = true
+                        case .pressFailed:
+                            pressRetryInThisPass = true
                         case .blocked:
                             blockedInThisPass = true
                         case .skipped:
@@ -1001,6 +1137,8 @@ final class AppWatcher {
                             return
                         case .coolingDown:
                             coolingDownInThisPass = true
+                        case .pressFailed:
+                            pressRetryInThisPass = true
                         case .blocked:
                             blockedInThisPass = true
                         case .skipped:
@@ -1037,6 +1175,8 @@ final class AppWatcher {
                             return
                         case .coolingDown:
                             coolingDownInThisPass = true
+                        case .pressFailed:
+                            pressRetryInThisPass = true
                         case .blocked:
                             blockedInThisPass = true
                         case .skipped:
@@ -1080,22 +1220,32 @@ final class AppWatcher {
             }
             for child in effectiveKids {
                 dfs(child, depth: depth + 1, insideSidebar: nowInSidebar, insideSelectedRow: nowSelectedRow)
-                if actedInThisPass || waitingDelayInThisPass || isStopped || yieldedForBridge { break }
+                if actedInThisPass || waitingDelayInThisPass || pressRetryInThisPass || isStopped || yieldedForBridge { break }
                 if nowInSidebar && (hitSidebarBudget || coolingDownInThisPass) { break }
-                if !nowInSidebar && hitChatBudget { break }
+                if !nowInSidebar && hitCurrentWinChatBudget { break }
             }
         }
 
         for (idx, win) in candidateWindows.enumerated() {
-            if idx < windowTitles.count && AXHelper.isNonChatUtilityWindowTitle(windowTitles[idx]) {
+            let winTitle = idx < windowTitles.count ? windowTitles[idx] : ""
+            if AXHelper.isNonChatUtilityWindowTitle(winTitle) {
                 continue
             }
+            currentScanWindow = win
+            currentScanWindowTitle = winTitle
+            currentScanWindowFrame = AXHelper.frame(win)
+            currentScanWindowIsFront = (idx == 0)
+            currentWindowExcluded = isAnyWindowTitleExcluded([winTitle])
+            chatStartCFA = 0
+            hitCurrentWinChatBudget = false
             dfs(win, depth: 0, insideSidebar: false, insideSelectedRow: false)
-            if actedInThisPass || waitingDelayInThisPass || hitChatBudget || isStopped || yieldedForBridge { break }
+            if actedInThisPass || waitingDelayInThisPass || pressRetryInThisPass || isStopped || yieldedForBridge { break }
+            if (CFAbsoluteTimeGetCurrent() - scanStartCFA) >= effectiveTotalWallLimit { break }
         }
+        hitChatBudget = anyWinHitChatBudget
 
-        // 若主聊天区因单轮内容过长触发 hitChatBudget 提前退出而未能遍历到侧边栏，补扫一次轻量前 38 行侧边栏，防止长对话永久饿死后台红旗切页与缓存
-        if !foundSidebarOutline && hitChatBudget && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !isStopped && !yieldedForBridge {
+        // 若主聊天区因单轮内容过长触发 hitChatBudget 提前退出而未能遍历到侧边栏，补扫一次轻量可见侧边栏行，防止长对话永久饿死后台红旗切页与缓存
+        if !foundSidebarOutline && hitChatBudget && !shouldSkipSidebarRowsThisPass && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !pressRetryInThisPass && !isStopped && !yieldedForBridge {
             let chatWins = candidateWindows.enumerated().compactMap { idx, win -> AXUIElement? in
                 if idx < windowTitles.count && AXHelper.isNonChatUtilityWindowTitle(windowTitles[idx]) { return nil }
                 return win
@@ -1105,6 +1255,7 @@ final class AppWatcher {
                     outline: containers.outline,
                     scrollPosition: nil,
                     maxRows: 38,
+                    preferVisibleRowsOnly: true,
                     isCancelled: { [weak self] in
                         guard let self = self else { return true }
                         if self.hasBridgeWaiter() {
@@ -1148,7 +1299,7 @@ final class AppWatcher {
         )
         let selectedConvTitle = allSidebarEntries.first(where: { $0.info.isSelected })?.info.title
         let openConvTitleNow = selectedConvTitle ?? stripGeminiPrefix(primaryWindowTitle)
-        let sidebarPassUninterrupted = foundSidebarOutline && !hitSidebarBudget && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !isStopped && !yieldedForBridge
+        let sidebarPassUninterrupted = foundSidebarOutline && !skippedSidebarDueToThrottle && !hitSidebarBudget && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !pressRetryInThisPass && !isStopped && !yieldedForBridge
         uiLock.lock()
         if sidebarPassUninterrupted && !elemMap.isEmpty {
             lastSidebarElements = elemMap
@@ -1207,7 +1358,7 @@ final class AppWatcher {
         }
 
         // 侧边栏收起检测 + 礼貌自动展开（不与人工手动收起打架）
-        let isSidebarCollapsed = (!hitBudgetLimit && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !foundSidebarOutline)
+        let isSidebarCollapsed = (!hitBudgetLimit && !skippedSidebarDueToThrottle && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !pressRetryInThisPass && !foundSidebarOutline)
         if foundSidebarOutline {
             previouslyHadSidebar = true
             sidebarAutoExpandAttempts = 0
@@ -1229,7 +1380,7 @@ final class AppWatcher {
             }
         }
         updateUISnapshot(
-            currentOpenId: .some(openConvIdNow),
+            currentOpenId: skippedSidebarDueToThrottle ? nil : .some(openConvIdNow),
             currentOpenTitle: openConvTitleNow,
             titleById: titleMap.isEmpty ? nil : titleMap,
             sidebarCollapsed: isSidebarCollapsed
@@ -1242,12 +1393,12 @@ final class AppWatcher {
         let seenFlaggedIds = Set(flaggedEntries.map { $0.info.id })
 
         // 首次扫描静默记录既有历史错误会话，避免对几周前的旧报错误告警
-        if !hasSeededInitialErrors && foundSidebarOutline {
+        if !hasSeededInitialErrors && foundSidebarOutline && !skippedSidebarDueToThrottle {
             for entry in allSidebarEntries where entry.info.isError {
                 alertedKeys.insert("err:\(entry.info.id)")
             }
             hasSeededInitialErrors = true
-        } else if foundSidebarOutline {
+        } else if foundSidebarOutline && !skippedSidebarDueToThrottle {
             // 检测新出现的报错会话（只告警不盲点重试）
             for entry in allSidebarEntries where entry.info.isError {
                 guard !config.isConversationExcluded(id: entry.info.id, title: entry.info.title) else { continue }
@@ -1319,7 +1470,7 @@ final class AppWatcher {
             }
         }
         // 清理红旗已消失的记录、隔离表与已完成人工处理的「待确认」条目
-        if !hitSidebarBudget && foundSidebarOutline {
+        if !hitSidebarBudget && foundSidebarOutline && !skippedSidebarDueToThrottle {
             let seenById = Dictionary(allSidebarEntries.map { ($0.info.id, $0.info) }, uniquingKeysWith: { _, latest in latest })
             // 仅当会话明确可见且红旗已消失，或隔离超过 30m TTL 时才解除隔离；绝不因滚出前 48 行而误清隔离！
             quarantinedConversations = quarantinedConversations.filter { cid, quarantinedAt in
@@ -1328,6 +1479,10 @@ final class AppWatcher {
                     return info.isFlagged
                 }
                 return true
+            }
+            retryEligibleAtByConversation = retryEligibleAtByConversation.filter { cid, _ in
+                guard let info = seenById[cid] else { return true }
+                return info.isFlagged
             }
             flaggedFirstSeen = flaggedFirstSeen.filter { seenFlaggedIds.contains($0.key) }
             alertedKeys = alertedKeys.filter { key in
@@ -1375,6 +1530,25 @@ final class AppWatcher {
             }
         }
 
+        // A previously switched-to flagged conversation gets a fresh inspection window once its
+        // bounded no-button retry time arrives, including when no return target was available.
+        if activeSwitchedConversation == nil,
+           let openId = openConvIdNow,
+           let retryAt = retryEligibleAtByConversation[openId],
+           now >= retryAt,
+           let entry = flaggedEntries.first(where: { $0.info.id == openId }) {
+            retryEligibleAtByConversation.removeValue(forKey: openId)
+            activeSwitchedConversation = ActiveSwitchedConversation(
+                id: entry.info.id,
+                title: entry.info.title,
+                previousId: nil,
+                previousTitle: nil,
+                switchedAt: now,
+                scansAfterSwitch: 0,
+                scrolledToBottom: false
+            )
+        }
+
         if var active = activeSwitchedConversation {
             if let curOpen = openConvIdNow, !curOpen.isEmpty, curOpen != active.id {
                 // 当前视口已被用户或外部桥接切离目标红旗会话，绝不把别页未找到按钮、点击或拦截误判为 active.id 的状态
@@ -1382,7 +1556,7 @@ final class AppWatcher {
             } else if actedInThisPass {
                 scheduleApprovalReturn(from: active, reason: "check_return_previous")
                 activeSwitchedConversation = nil
-            } else if waitingDelayInThisPass || coolingDownInThisPass {
+            } else if waitingDelayInThisPass || coolingDownInThisPass || pressRetryInThisPass {
                 // 正在等待拟人随机延迟或刚点击后的冷却确认期，保持当前红旗会话等待状态不误隔离
             } else if hitChatBudget {
                 // 主聊天区本轮因 Gemini 高负载未扫完，不计入失败次数也不提前隔离，稍后复扫
@@ -1410,11 +1584,18 @@ final class AppWatcher {
                     self?.scheduleScan(reason: "after_scroll_bottom", delayMs: 500)
                 }
             } else if active.scansAfterSwitch >= 5 && now.timeIntervalSince(active.switchedAt) >= 6.0 {
-                quarantinedConversations[active.id] = now
-                Logger.log("QUARANTINE", "切换并滚底扫描「\(active.title)」后仍未发现可自动放行的按钮，已暂缓自动切换直至红旗刷新。")
-                scheduleApprovalReturn(from: active, reason: "quarantine_timeout_return_previous")
+                let retryDelayMs = AXPressRetryPolicy.missingButtonRetryDelay(
+                    scansAfterSwitch: active.scansAfterSwitch,
+                    elapsed: now.timeIntervalSince(active.switchedAt)
+                ) ?? AXPressRetryPolicy.missingButtonRetryDelayMs
+                retryEligibleAtByConversation[active.id] = now.addingTimeInterval(Double(retryDelayMs) / 1000.0)
+                Logger.log("RETRY", "切换并滚底扫描「\(active.title)」后仍未发现可自动放行的按钮，\(retryDelayMs / 1000) 秒后重新检查；安全拦截与卡片无响应仍使用独立隔离。")
+                scheduleApprovalReturn(from: active, reason: "retry_return_previous")
                 activeSwitchedConversation = nil
                 updateUISnapshot(currentOpenId: nil, currentOpenTitle: nil, titleById: nil, sidebarCollapsed: nil)
+                DispatchQueue.main.async { [weak self] in
+                    self?.scheduleScan(reason: "retry_missing_button", delayMs: retryDelayMs)
+                }
             } else {
                 active.scansAfterSwitch += 1
                 activeSwitchedConversation = active
@@ -1449,7 +1630,7 @@ final class AppWatcher {
 
         // 尝试切换至下一个未隔离的后台红旗会话（若主聊天区已扫底部至少 120 节点且无待点/冷却卡，即使超大历史消息触发预算上限也不饿死后台红旗）
         var attemptedSwitchThisPass = false
-        if !launcherBusy && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && chatBottomChecked && allowSwitchDespiteCurrentBlocked && activeSwitchedConversation == nil &&
+        if !launcherBusy && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !pressRetryInThisPass && chatBottomChecked && allowSwitchDespiteCurrentBlocked && activeSwitchedConversation == nil &&
            config.autoSwitchFlaggedConversations && !flaggedEntries.isEmpty {
             attemptedSwitchThisPass = trySwitchToFlaggedConversation(
                 flaggedEntries,
@@ -1464,12 +1645,13 @@ final class AppWatcher {
         let hasOtherSwitchableFlag = config.autoSwitchFlaggedConversations && flaggedEntries.contains { entry in
             let cid = entry.info.id
             if quarantinedConversations[cid] != nil { return false }
+            if let retryAt = retryEligibleAtByConversation[cid], retryAt > now { return false }
             if let failAt = failedSwitchCooldown[cid], now.timeIntervalSince(failAt) < 12.0 { return false }
             return !isEntryCurrentlyOpen(entry.info, openConvId: openConvIdNow, windowTitles: windowTitles, entries: allSidebarEntries)
         }
 
         // 若审批/桥接巡检已完成且所有待切红旗均已处理，自动静默切回原本正在看的会话（批量开窗或用户正在操作鼠标/滚动时推迟，绝不抢页面）
-        if !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && chatBottomChecked && allowSwitchDespiteCurrentBlocked &&
+        if !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !pressRetryInThisPass && chatBottomChecked && allowSwitchDespiteCurrentBlocked &&
            !attemptedSwitchThisPass && !hasOtherSwitchableFlag && activeSwitchedConversation == nil,
            let ret = pendingReturnTarget,
            now >= ret.readyAfter {
@@ -1564,10 +1746,10 @@ final class AppWatcher {
 
         // Swarm 断点续跑巡检：常规轮询仅在空闲且无红旗审批/切换/开窗互斥锁时运行；手动点「立即巡检」时不受 hitChatBudget/blockedInThisPass 阻断
         let manualSwarmRequested = swarmAutoResume.hasForcedScanPending
-        let normalIdleForSwarm = !launcherBusy && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && chatBottomChecked &&
+        let normalIdleForSwarm = !launcherBusy && !actedInThisPass && !waitingDelayInThisPass && !coolingDownInThisPass && !pressRetryInThisPass && chatBottomChecked &&
             !blockedInThisPass && !attemptedSwitchThisPass && !hasOtherSwitchableFlag &&
-            activeSwitchedConversation == nil && pendingReturnTarget == nil && foundSidebarOutline
-        if normalIdleForSwarm || (!launcherBusy && manualSwarmRequested && !actedInThisPass && !waitingDelayInThisPass) {
+            activeSwitchedConversation == nil && pendingReturnTarget == nil && foundSidebarOutline && !skippedSidebarDueToThrottle
+        if normalIdleForSwarm || (!launcherBusy && manualSwarmRequested && !actedInThisPass && !waitingDelayInThisPass && !pressRetryInThisPass) {
             swarmAutoResume.tick(
                 config: config,
                 app: app,
@@ -1852,7 +2034,7 @@ final class AppWatcher {
     ) -> Bool {
         let now = Date()
         clickTimestampsLastMinute = clickTimestampsLastMinute.filter { now.timeIntervalSince($0) < 60.0 }
-        guard clickTimestampsLastMinute.count < config.policy.maxClicksPerMinute else { return false }
+        guard clickTimestampsLastMinute.count < effectiveMaxClicksPerMinute() else { return false }
 
         let sinceSwitchMs = Int(now.timeIntervalSince(lastSidebarSwitchTime) * 1000)
         guard sinceSwitchMs >= config.sidebarSwitchCooldownMs else { return false }
@@ -1878,8 +2060,26 @@ final class AppWatcher {
         for entry in flaggedEntries {
             let cand = entry.info
             if quarantinedConversations[cand.id] != nil { continue }
+            if let retryAt = retryEligibleAtByConversation[cand.id], retryAt > now { continue }
             if let failAt = failedSwitchCooldown[cand.id], now.timeIntervalSince(failAt) < 12.0 { continue }
-            if isEntryCurrentlyOpen(cand, openConvId: openConvId, windowTitles: windowTitles, entries: allSidebarEntries) { continue }
+            if isEntryCurrentlyOpen(cand, openConvId: openConvId, windowTitles: windowTitles, entries: allSidebarEntries) {
+                // 若该红旗会话正打开在某个被最小化的多开窗口中，将其恢复并置顶以便下一轮立刻扫描点击
+                for (wIdx, w) in candidateWindows.enumerated() where wIdx < windowTitles.count {
+                    if AXHelper.windowTitleMatchesConversation(convTitle: cand.title, windowTitles: [windowTitles[wIdx]]),
+                       AXHelper.boolAttr(w, kAXMinimizedAttribute) == true {
+                        _ = AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                        _ = AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                        _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                        lastSidebarSwitchTime = now
+                        Logger.log("WINDOW", "红旗会话「\(cand.title)」位于已最小化窗口，已自动还原并置顶准备审查")
+                        DispatchQueue.main.async { [weak self] in
+                            self?.scheduleScan(reason: "after_unminimize_window", delayMs: 500)
+                        }
+                        return true
+                    }
+                }
+                continue
+            }
 
             // 若目标红旗恰好就是原会话，说明我们正在回到原会话，清空自指返回目标避免日志出现「原会话: 自己」
             var effectivePrevId = prevId
@@ -1908,6 +2108,7 @@ final class AppWatcher {
             lastSidebarSwitchTime = now
             if err == .success {
                 failedSwitchCooldown.removeValue(forKey: cand.id)
+                retryEligibleAtByConversation.removeValue(forKey: cand.id)
                 activeSwitchedConversation = ActiveSwitchedConversation(
                     id: cand.id,
                     title: cand.title,
@@ -1934,13 +2135,34 @@ final class AppWatcher {
         return false
     }
 
+    private func effectiveMaxClicksPerMinute() -> Int {
+        if config.policy.mode.lowercased() == "turbo_overnight" {
+            return max(config.policy.maxClicksPerMinute, 40)
+        }
+        return config.policy.maxClicksPerMinute
+    }
+
+    /// 多开窗口场景下，当待点击按钮位于非前台窗口或最小化窗口时，自动还原并置顶该窗口后再执行点击
+    private func raiseWindowForClickIfNeeded(_ targetWindow: AXUIElement?, isFrontWindow: Bool, contextLabel: String) {
+        guard !isFrontWindow, let win = targetWindow else { return }
+        if AXHelper.boolAttr(win, kAXMinimizedAttribute) == true {
+            _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        usleep(80_000)
+        Logger.log("WINDOW", "多开窗口检测到非前台窗口待审批卡片（\(contextLabel)），已自动切至该窗口执行点击")
+    }
+
     private func tryHandleMatchedButton(
         _ button: AXUIElement,
         matchedTitle: String,
         labelSource: String,
         reason: String,
         currentConvId: String?,
-        windowFrame: CGRect? = nil
+        windowFrame: CGRect? = nil,
+        targetWindow: AXUIElement? = nil,
+        isFrontWindow: Bool = true
     ) -> MatchOutcome {
         let ctx = AXHelper.extractParentContext(for: button)
         let convTitle = stripGeminiPrefix(ctx.windowTitle)
@@ -2000,13 +2222,18 @@ final class AppWatcher {
         }
         if let failRec = failedPressRetriesByFingerprint[fingerprint],
            failRec.count >= 3,
-           now.timeIntervalSince(failRec.lastAt) < 10.0 {
+           now.timeIntervalSince(failRec.lastAt) < Double(AXPressRetryPolicy.pressFailureCooldownMs) / 1000.0 {
             // AXPress 连续失败达上限时的短退避（绝不触发 STUCK-Card 永久隔离）
-            return .skipped
+            let elapsedMs = Int(now.timeIntervalSince(failRec.lastAt) * 1000)
+            let retryDelayMs = max(100, AXPressRetryPolicy.pressFailureCooldownMs - elapsedMs + 100)
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleScan(reason: "retry_axpress", delayMs: retryDelayMs)
+            }
+            return .pressFailed
         }
 
         clickTimestampsLastMinute = clickTimestampsLastMinute.filter { now.timeIntervalSince($0) < 60.0 }
-        let maxPerMin = config.policy.maxClicksPerMinute
+        let maxPerMin = effectiveMaxClicksPerMinute()
         if clickTimestampsLastMinute.count >= maxPerMin {
             let rlKey = "rate_limit"
             if let lastLog = recentBlockedLogs[rlKey], now.timeIntervalSince(lastLog) < 15.0 {
@@ -2033,7 +2260,9 @@ final class AppWatcher {
             app: app,
             button: button,
             matchedTitle: matchedTitle,
-            context: ctx
+            context: ctx,
+            conversationId: currentConvId ?? activeSwitchedConversation?.id,
+            conversationTitle: convTitle.isEmpty ? (activeSwitchedConversation?.title ?? "") : convTitle
         )
 
         if !decision.allowed {
@@ -2092,6 +2321,8 @@ final class AppWatcher {
             return .acted
         }
 
+        raiseWindowForClickIfNeeded(targetWindow, isFrontWindow: isFrontWindow, contextLabel: convTitle.isEmpty ? matchedTitle : convTitle)
+
         // 仅当按钮不在当前窗口可见区域内时才调用 AXScrollToVisible，避免打扰已可见的 SwiftUI 按钮；滚入后留 50ms 稳定布局
         let alreadyVisibleInWindow: Bool = {
             guard let wf = windowFrame, let bf = buttonFrame, bf.width > 1, bf.height > 1 else { return false }
@@ -2127,11 +2358,15 @@ final class AppWatcher {
             let prevFail = (failedPressRetriesByFingerprint[fingerprint].flatMap { now.timeIntervalSince($0.lastAt) < 30.0 ? $0.count : nil }) ?? 0
             let nextFail = prevFail + 1
             failedPressRetriesByFingerprint[fingerprint] = (count: nextFail, lastAt: now)
+            let retryDelayMs = AXPressRetryPolicy.delayAfterPressFailure(count: nextFail)
             Logger.log(
                 "WARN",
-                "AXPress 失败 -> \"\(matchedTitle)\" (AXError=\(err.rawValue), retry=\(nextFail), trigger=\(reason)) | 卡片内容: \(ctx.displayTextForLog)"
+                "AXPress 失败 -> \"\(matchedTitle)\" (AXError=\(err.rawValue), retry=\(nextFail), nextScan=\(retryDelayMs)ms, trigger=\(reason)) | 卡片内容: \(ctx.displayTextForLog)"
             )
-            return .skipped
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleScan(reason: "retry_axpress", delayMs: retryDelayMs)
+            }
+            return .pressFailed
         }
     }
 
@@ -2140,7 +2375,9 @@ final class AppWatcher {
         _ card: AXHelper.ElicitationCardInfo,
         windowTitle: String,
         reason: String,
-        currentConvId: String?
+        currentConvId: String?,
+        targetWindow: AXUIElement? = nil,
+        isFrontWindow: Bool = true
     ) -> MatchOutcome {
         let convTitle = stripGeminiPrefix(windowTitle)
         if config.isConversationExcluded(id: currentConvId, title: convTitle) {
@@ -2187,7 +2424,7 @@ final class AppWatcher {
         }
 
         clickTimestampsLastMinute = clickTimestampsLastMinute.filter { now.timeIntervalSince($0) < 60.0 }
-        let maxPerMin = config.policy.maxClicksPerMinute
+        let maxPerMin = effectiveMaxClicksPerMinute()
         if clickTimestampsLastMinute.count >= maxPerMin {
             let rlKey = "rate_limit"
             if let lastLog = recentBlockedLogs[rlKey], now.timeIntervalSince(lastLog) < 15.0 {
@@ -2259,6 +2496,7 @@ final class AppWatcher {
             return .acted
         }
 
+        raiseWindowForClickIfNeeded(targetWindow, isFrontWindow: isFrontWindow, contextLabel: convTitle.isEmpty ? "澄清提问" : convTitle)
         _ = AXUIElementPerformAction(targetButton, "AXScrollToVisible" as CFString)
         let err = AXUIElementPerformAction(targetButton, kAXPressAction as CFString)
         lastGlobalClickTime = now
@@ -2345,6 +2583,8 @@ final class AppWatcher {
         failedSwitchCooldown = failedSwitchCooldown.filter { now.timeIntervalSince($0.value) < 15.0 }
         // 与 300s 拦截日志去重窗口对齐（320s），避免每 60s 提前清理导致重复刷屏与提示音
         recentBlockedLogs = recentBlockedLogs.filter { now.timeIntervalSince($0.value) < 320.0 }
+        // Expired entries remain until consumed so an already-open flagged chat can resume its scan.
+        retryEligibleAtByConversation = retryEligibleAtByConversation.filter { now.timeIntervalSince($0.value) < 3600.0 }
         // 仅清理超过 15s 未再出现在界面上的卡片延迟记录（卡片仍在屏幕等待键盘/语音结束时不误清）
         pendingDelayedClicks = pendingDelayedClicks.filter { !Self.shouldPruneDelayedClick(lastSeenAt: $0.value.lastSeenAt, now: now) }
         answeredElicitationQuestions = answeredElicitationQuestions.filter { now.timeIntervalSince($0.value) < 45.0 }

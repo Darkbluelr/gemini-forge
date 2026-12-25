@@ -34,9 +34,12 @@ import {
 } from "../src/supervisor/board_policy.js";
 import {
   buildCallbackRecoveryReply,
+  buildHandoverFocusBrief,
   decideInterruptedTask,
   deterministicTaskFallback,
+  extractStructuredHandoff,
   hardPreFilterChat,
+  isCheckpointHandoverTask,
   isSubagentCallbackChannelDrop,
 } from "../src/supervisor/task_diagnostics.js";
 
@@ -758,6 +761,80 @@ try {
     assert.deepEqual(pendingInfo.activeWorkers.map((w) => w.name).sort(), ["demo-w2", "demo-w4"]);
     assert.equal(pendingInfo.hasFlaggedWait, true);
     assert.deepEqual(pendingInfo.flaggedWorkers.map((w) => w.name), ["demo-w2"]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10. Policy-deny long-reply detection, <<<SWARM_HANDOFF>>> parsing, & handover brief building
+  // ---------------------------------------------------------------------------
+  {
+    const realT05Reply = [
+      "已完成 T05（#5） 的首轮 Codex 独立对抗审查与全部 7 条 Major 定向修复，但在发起第 2 轮 codex-run 复审时触发了单会话 POLICY_DECISION_DENY 策略误拦。已按交接规范执行 swarmctl done --task 5 --status todo 保存检查点并释放 3 个文件锁（[SWARM_TODO] #5），等待干净新窗口直接接力第 2 轮复审与结单。",
+      "",
+      "本轮已完成进展",
+      "1. arch_fitness.rs：改用 syn::visit::Visit 递归展开多行/嵌套 ItemUse 及直接限定路径，TS/JS 支持去注释多行导入。",
+      "2. arch_fitness.rs：TS/JS 新增词法级注释与字符串剥离，阻断绕过；Rust 递归扫描嵌套 pub mod 与 pub use 重导出。",
+      "3. public_api_audit.rs：TS/JS 改用去注释后的括号/大括号深度块解析器完整提取成员体与重导出。",
+      "4. public_api_audit.rs：Rust 签名保留泛型 bounds/默认值、where 子句、impl/dyn 与数组长度表达式。",
+      "5. public_api_audit.rs：Rust 与 TS/JS 完整收集默认导入、命名导入与通配哨兵，防止部分可达集合压掉破坏性结论。",
+      "6. type_evasion.rs：按连续新增 hunk 扫描捕获跨行吞错分支、跨行 as any 与多行仅注释空 catch 块。",
+      "7. type_evasion.rs：收紧 @ts-expect-error 理由校验，阻断空泛文字。cargo test -p kortex-verify --lib: 67 passed; 0 failed。",
+      "",
+      "干净新窗口接力指令",
+      "",
+      "在新窗口中用 --task 5 认领 TASK #5 后，直接在 /Volumes/SSD/Projects/Kortex/.swarm/worktrees/t5 中携带 --session 01a2a730-6c43-7173-b21f-91d4c5ded53e 运行第 2 轮 codex-run 只读复审，拿到 VERDICT: PASS 后执行 swarmctl done --task 5 --review PASS 即可结单。",
+    ].join("\n");
+
+    assert.equal(
+      hardPreFilterChat({ lastAssistantReply: realT05Reply })?.kind,
+      "poisoned_session",
+      "long T05 handoff report (>900 chars after opening POLICY_DECISION_DENY) MUST be detected as poisoned_session",
+    );
+
+    const extractedNatural = extractStructuredHandoff(realT05Reply);
+    assert.ok(extractedNatural, "must extract handoff from natural T05 reply");
+    assert.equal(extractedNatural.reviewSession, "01a2a730-6c43-7173-b21f-91d4c5ded53e");
+    assert.equal(extractedNatural.worktreePath, "/Volumes/SSD/Projects/Kortex/.swarm/worktrees/t5");
+    assert.match(extractedNatural.summary, /01a2a730-6c43-7173-b21f-91d4c5ded53e/);
+
+    const structuredReply = [
+      "触发单会话 POLICY_DECISION_DENY，连 swarmctl done 也被拦截，已停手等待自动交接。",
+      "<<<SWARM_HANDOFF>>>",
+      "task: #5",
+      "worktree: /Volumes/SSD/Projects/Kortex/.swarm/worktrees/t5",
+      "review_session: 01a2a730-6c43-7173-b21f-91d4c5ded53e",
+      "completed: 7 条 Major 全部修复且 67/67 单测通过",
+      "next: 直接携带 --session 01a2a730-6c43-7173-b21f-91d4c5ded53e 跑第 2 轮 codex-run 复审拿 PASS 后 swarmctl done",
+      "<<<END_SWARM_HANDOFF>>>",
+    ].join("\n");
+    assert.equal(hardPreFilterChat({ lastAssistantReply: structuredReply })?.kind, "poisoned_session");
+    const extractedBlock = extractStructuredHandoff(structuredReply);
+    assert.equal(extractedBlock?.hasBlock, true);
+    assert.equal(extractedBlock?.blockType, "SWARM_HANDOFF");
+    assert.equal(extractedBlock?.reviewSession, "01a2a730-6c43-7173-b21f-91d4c5ded53e");
+    assert.equal(extractedBlock?.worktreePath, "/Volumes/SSD/Projects/Kortex/.swarm/worktrees/t5");
+    assert.match(extractedBlock?.nextStep || "", /codex-run/);
+
+    // Placeholder `review_session: none` must normalize to null
+    const noneBlock = extractStructuredHandoff("<<<SWARM_HANDOFF>>>\ntask: #2\nreview_session: none\nnext: run tests\n<<<END_SWARM_HANDOFF>>>");
+    assert.equal(noneBlock?.reviewSession, null);
+
+    // buildHandoverFocusBrief preserves session + worktree + remaining step
+    const taskObj = {
+      id: 5,
+      title: "T05 verify",
+      assignee: "kortex-w1",
+      worktree: { path: "/Volumes/SSD/Projects/Kortex/.swarm/worktrees/t5", branch: "swarm/kortex/t5", status: "handover", lastCheckpointSha: "6cd84b29abcd" },
+      notes: [
+        { by: "kortex-w1", text: "【检查点接力】触发 POLICY_DECISION_DENY。" + "已完成修复细节。".repeat(60) + "剩余：带 --session 01a2a730-6c43-7173-b21f-91d4c5ded53e 复审结单。" },
+        { by: "kortex-w1", text: "WIP handover committed on swarm/kortex/t5 (6cd84b29)." },
+      ],
+    };
+    assert.equal(isCheckpointHandoverTask(taskObj), true);
+    assert.equal(isCheckpointHandoverTask({ id: 2, title: "Fresh", notes: [] }), false);
+    const brief = buildHandoverFocusBrief({ task: taskObj });
+    assert.match(brief, /01a2a730-6c43-7173-b21f-91d4c5ded53e/, "long checkpoint note must preserve trailing --session");
+    assert.match(brief, /\/\.swarm\/worktrees\/t5/);
+    assert.match(brief, /6cd84b29/);
   }
 
   console.log("supervisor_modules tests passed");

@@ -3,6 +3,7 @@
 // Runs via Gemini Desktop App's built-in run_command (0 MCP Schema tax, 0 zombie processes,
 // 0 busy-wait polling). Shares the exact .swarm/<board>.json file and lock format with Dashboard.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -47,11 +48,20 @@ function depsDone(state, task) {
   );
 }
 
+function isHandoverTask(t) {
+  if (!t) return false;
+  if (t.handover && (t.handover.summary || t.handover.from)) return true;
+  if (String(t.worktree?.status || "").toLowerCase() === "handover") return true;
+  return false;
+}
+
 function sortClaimable(list, agent) {
   return list.sort((a, b) => {
     const mine = agent ? Number(b.assignee === agent) - Number(a.assignee === agent) : 0;
+    const handover = Number(isHandoverTask(b)) - Number(isHandoverTask(a));
     return (
       mine ||
+      handover ||
       (PRIORITY_ORDER[a.priority || "normal"] ?? 1) - (PRIORITY_ORDER[b.priority || "normal"] ?? 1) ||
       a.id - b.id
     );
@@ -110,18 +120,51 @@ export function countWaveRunnable(state) {
   return (state.tasks || []).filter((t) => t.status === "todo" && depsDone(state, t) && cache.check(t).ok).length;
 }
 
-function assertTaskOwnership(state, task, agent, { force = false } = {}) {
+function generateClaimToken() {
+  return crypto.randomBytes(4).toString("hex");
+}
+
+function extractClaimToken(flags) {
+  const raw = flags?.["claim-token"] ?? flags?.token ?? "";
+  if (raw === true || raw === false || raw == null) return "";
+  return String(raw).trim();
+}
+
+function formatOwnershipFailure(code, { id, title = "", owner = null, status = "", agent = "", claimEpoch = 0 } = {}, action = "modify") {
+  if (code === "CLAIM_TOKEN_REQUIRED") {
+    return `[SWARM_CLAIM_TOKEN_REQUIRED] Refused to ${action} #${id} ("${title}"): active claim lease (epoch=${claimEpoch || 1}) requires \`--claim-token <token>\` printed in your \`swarmctl claim\` output. If THIS window claimed #${id}, re-run with your ClaimToken; if you are an older/stale window, STOP IMMEDIATELY.`;
+  }
+  if (code === "STALE_CLAIM") {
+    return `[SWARM_STALE_CLAIM] Refused to ${action} #${id} ("${title}"): claim lease token does not match current active claim (owner=${owner || "(unclaimed)"}, status=${status}, epoch=${claimEpoch || 0}). Another window/claim has superseded yours — STOP editing/merging immediately.`;
+  }
+  return `[SWARM_NOT_ASSIGNEE] Refused to ${action} #${id} ("${title}"): currently owned by ${owner || "(unclaimed)"} (status=${status}), not ${agent}. Stop editing/merging this task immediately (pass --force only if intentionally overriding).`;
+}
+
+function assertTaskOwnership(state, task, agent, { force = false, claimToken = "" } = {}) {
   if (force) return { ok: true };
   const role = String(state.agents?.[agent]?.role || "worker").trim().toLowerCase();
   if (role === "manager") return { ok: true };
   if (role === "reviewer" && (task.status === "review" || !task.assignee || task.assignee === agent)) {
+    if (task.assignee === agent && task.status === "in_progress" && task.claimToken && claimToken && claimToken !== task.claimToken) {
+      return { ok: false, code: "STALE_CLAIM", owner: task.assignee, status: task.status, claimEpoch: task.claimEpoch || 1 };
+    }
     return { ok: true };
   }
   if (task.assignee && task.assignee !== agent) {
-    return { ok: false, code: "NOT_ASSIGNEE", owner: task.assignee, status: task.status };
+    return { ok: false, code: "NOT_ASSIGNEE", owner: task.assignee, status: task.status, claimEpoch: task.claimEpoch || 0 };
   }
   if (!task.assignee && task.status === "todo") {
-    return { ok: false, code: "NOT_ASSIGNEE", owner: null, status: task.status };
+    return { ok: false, code: "NOT_ASSIGNEE", owner: null, status: task.status, claimEpoch: task.claimEpoch || 0 };
+  }
+  if (task.status === "in_progress" && task.claimToken) {
+    if (!claimToken) {
+      return { ok: false, code: "CLAIM_TOKEN_REQUIRED", owner: task.assignee || null, status: task.status, claimEpoch: task.claimEpoch || 1 };
+    }
+    if (claimToken !== task.claimToken) {
+      return { ok: false, code: "STALE_CLAIM", owner: task.assignee || null, status: task.status, claimEpoch: task.claimEpoch || 1 };
+    }
+  } else if (claimToken && task.claimToken !== claimToken) {
+    return { ok: false, code: "STALE_CLAIM", owner: task.assignee || null, status: task.status, claimEpoch: task.claimEpoch || 0 };
   }
   return { ok: true };
 }
@@ -264,7 +307,7 @@ function parseArgs(argv) {
     "project", "swarm", "agent", "role", "goal", "file", "title", "desc", "description",
     "assignee", "priority", "depends", "task", "id", "pct", "progress", "eta", "note",
     "summary", "result", "status", "key", "value", "to", "text", "reply-to",
-    "review", "review-ref", "reviewer", "broadcast", "isolation",
+    "review", "review-ref", "reviewer", "broadcast", "isolation", "claim-token", "token",
   ]);
   const OPTIONAL_VALUE_RE = /^(?:on|off|true|false|yes|no|1|0|auto|clear)$/i;
   for (let i = 0; i < argv.length; i++) {
@@ -343,6 +386,11 @@ function fmtTaskBlock(t, notes = {}, locks = {}) {
   if (t.assignee) out.push(`Assignee: ${t.assignee}`);
   if (t.dependsOn?.length) out.push(`DependsOn: ${t.dependsOn.map((d) => `#${d}`).join(", ")}`);
   if (t.description) out.push(`Brief:\n${t.description}`);
+  if (t.handover && (t.handover.summary || t.handover.from)) {
+    out.push(
+      `CHECKPOINT HANDOVER (from ${t.handover.from || "previous-worker"}${t.handover.commitSha ? `, commit ${String(t.handover.commitSha).slice(0, 8)}` : ""}):\n  ${t.handover.summary || "Resume from checkpoint and complete remaining verification/review."}`,
+    );
+  }
   if (t.notes?.length) {
     out.push("Task Notes:");
     for (const n of t.notes.slice(-5)) out.push(`  - [${n.by}] ${n.text}`);
@@ -683,6 +731,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
   if (cmd === "claim") {
     const wantedId = flags.task || flags.id ? Number(flags.task || flags.id) : null;
     const claimIsolationOverride = parseIsolationFlag(flags, { allowAuto: false, allowShorthand: true });
+    const providedToken = extractClaimToken(flags);
     const res = await store.update((state) => {
       ensureAgent(state, agent, "worker");
       if (flags["reclaim-stale"]) returnStalledTasks(state);
@@ -692,6 +741,23 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       const policy = reviewPolicy(state);
       const boardIso = isolationPolicy(state);
       if (busy) {
+        const sameTaskWanted = wantedId == null || wantedId === busy.id;
+        const tokenMatches = Boolean(busy.claimToken && providedToken && providedToken === busy.claimToken);
+        if (!sameTaskWanted || !tokenMatches) {
+          return {
+            status: "AGENT_BUSY",
+            task: {
+              id: busy.id,
+              title: busy.title,
+              claimedAt: busy.claimedAt || null,
+              claimEpoch: busy.claimEpoch || 1,
+            },
+            assignee: agent,
+            messages: msgs,
+            project: state.project || project,
+            swarm: state.swarm || swarm,
+          };
+        }
         const effectiveIsolation = claimIsolationOverride || busy.isolation || boardIso.mode;
         return {
           status: "ALREADY_IN_PROGRESS",
@@ -772,6 +838,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         progress: task.progress ?? 0,
         eta: task.eta ?? null,
         baseCommit: task.baseCommit ?? null,
+        claimToken: task.claimToken ?? null,
+        claimEpoch: task.claimEpoch ?? 0,
       };
       task.status = "in_progress";
       task.assignee = agent;
@@ -779,7 +847,9 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       task.progress = 0;
       task.eta = null;
       task.baseCommit = baseCommit(state.project);
-      pushEvent(state, agent, "task_claimed", `${agent} claimed #${task.id} "${task.title}"`);
+      task.claimEpoch = Math.max(0, Number(task.claimEpoch || 0)) + 1;
+      task.claimToken = generateClaimToken();
+      pushEvent(state, agent, "task_claimed", `${agent} claimed #${task.id} "${task.title}" (epoch=${task.claimEpoch})`);
       const effectiveIsolation = claimIsolationOverride || task.isolation || boardIso.mode;
       return {
         status: "CLAIMED",
@@ -796,6 +866,25 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         swarm: state.swarm || swarm,
       };
     });
+
+    if (res.status === "AGENT_BUSY") {
+      const msgBlock = formatUnreadBlock(res.messages);
+      emit(
+        {
+          ok: false,
+          code: "SWARM_AGENT_BUSY",
+          assignee: res.assignee,
+          activeTask: res.task,
+        },
+        [
+          `[SWARM_AGENT_BUSY] Refused to claim as "${res.assignee}": this agent identity ALREADY holds active task #${res.task.id} ("${res.task.title}", claimedAt=${res.task.claimedAt || "unknown"}, epoch=${res.task.claimEpoch}).`,
+          `Two windows must NEVER share the same --agent identity or edit the same worktree concurrently.`,
+          `  - If you are a NEW window: STOP THIS TURN IMMEDIATELY and use a unique fresh --agent name (never reuse an active/historical worker name).`,
+          `  - If you are the SAME window resuming your own active claim: re-run with \`--claim-token <token>\` from your original \`swarmctl claim\` output.${msgBlock}`,
+        ].join("\n"),
+      );
+      return 1;
+    }
 
     if (res.status === "UPSTREAM_BLOCKED") {
       const msgBlock = formatUnreadBlock(res.messages);
@@ -879,11 +968,21 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
 
     const outPayload = {
       ...res,
+      claimToken: res.task?.claimToken || null,
+      claimEpoch: res.task?.claimEpoch || 1,
       isolationMode: activeMode,
       worktree: worktreeInfo,
       worktreeSkippedReason,
     };
     const msgBlock = formatUnreadBlock(res.messages);
+    const leaseBlock = res.task?.claimToken
+      ? [
+          ``,
+          `CLAIM LEASE (REQUIRED):`,
+          `  ClaimToken    : ${res.task.claimToken} (epoch=${res.task.claimEpoch || 1})`,
+          `  Rule          : Pass \`--claim-token ${res.task.claimToken}\` on EVERY subsequent \`swarmctl lock\`, \`progress\`, \`unlock\`, and \`done\` command for #${res.task.id}. Never reuse another window's agent name or token; if any command returns \`[SWARM_STALE_CLAIM]\` or \`[SWARM_NOT_ASSIGNEE]\`, STOP editing immediately.`,
+        ].join("\n")
+      : "";
     const workspaceBlock = worktreeInfo
       ? [
           ``,
@@ -903,7 +1002,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       : "";
     emit(
       outPayload,
-      `[SWARM_${res.status}]\n${fmtTaskBlock(res.task, res.notes, res.locks)}${workspaceBlock}${reviewBlock}${msgBlock}`,
+      `[SWARM_${res.status}]\n${fmtTaskBlock(res.task, res.notes, res.locks)}${leaseBlock}${workspaceBlock}${reviewBlock}${msgBlock}`,
     );
     return 0;
   }
@@ -912,14 +1011,16 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     if (!rest.length) throw new Error("lock requires at least one file path");
     const taskId = flags.task || flags.id ? Number(flags.task || flags.id) : null;
     const allowShared = Boolean(flags["allow-shared"] || flags.shared);
+    const claimToken = extractClaimToken(flags);
     const res = await store.update((state) => {
       ensureAgent(state, agent, "worker");
-      if (taskId != null) {
-        const t = state.tasks.find((x) => x.id === taskId);
-        if (t) {
-          const own = assertTaskOwnership(state, t, agent, { force: Boolean(flags.force) });
-          if (!own.ok) return { ok: false, notAssignee: own, taskId, taskTitle: t.title, conflicts: [], crossBoardConflicts: [] };
-        }
+      const targetTask =
+        taskId != null
+          ? state.tasks.find((x) => x.id === taskId)
+          : state.tasks.find((x) => x.assignee === agent && x.status === "in_progress");
+      if (targetTask) {
+        const own = assertTaskOwnership(state, targetTask, agent, { force: Boolean(flags.force), claimToken });
+        if (!own.ok) return { ok: false, notAssignee: own, taskId: targetTask.id, taskTitle: targetTask.title, conflicts: [], crossBoardConflicts: [] };
       }
       const projRoot = state.project || project || null;
       const conflicts = [];
@@ -961,7 +1062,18 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       if (res.notAssignee) {
         emit(
           res,
-          `[SWARM_NOT_ASSIGNEE] Refused to lock files for #${res.taskId} ("${res.taskTitle || ""}"): currently owned by ${res.notAssignee.owner || "(unclaimed)"} (status=${res.notAssignee.status}). Stop editing and do NOT override another window's task.`,
+          formatOwnershipFailure(
+            res.notAssignee.code,
+            {
+              id: res.taskId,
+              title: res.taskTitle || "",
+              owner: res.notAssignee.owner,
+              status: res.notAssignee.status,
+              agent,
+              claimEpoch: res.notAssignee.claimEpoch,
+            },
+            "lock files for",
+          ),
         );
         return 1;
       }
@@ -992,11 +1104,24 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
   }
 
   if (cmd === "unlock") {
+    const claimToken = extractClaimToken(flags);
+    const force = Boolean(flags.force);
     const res = await store.update((state) => {
       ensureAgent(state, agent, "worker");
       const wanted = rest.length
         ? new Set(rest.map((p) => normalizePathKey(p, state.project || project)))
         : null;
+      const activeTask = state.tasks.find((x) => x.assignee === agent && x.status === "in_progress") || null;
+      for (const [k, l] of Object.entries(state.locks)) {
+        if (l.by !== agent || (wanted && !wanted.has(k))) continue;
+        const linkedTask = (l.taskId != null ? state.tasks.find((x) => x.id === l.taskId) : null) || activeTask;
+        if (linkedTask && linkedTask.status === "in_progress") {
+          const own = assertTaskOwnership(state, linkedTask, agent, { force, claimToken });
+          if (!own.ok) {
+            return { ok: false, code: own.code, id: linkedTask.id, title: linkedTask.title, owner: own.owner, status: own.status, claimEpoch: own.claimEpoch, released: [] };
+          }
+        }
+      }
       const released = [];
       for (const [k, l] of Object.entries(state.locks)) {
         if (l.by === agent && (!wanted || wanted.has(k))) {
@@ -1005,8 +1130,12 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           pushEvent(state, agent, "unlock", `${agent} unlocked ${k}`);
         }
       }
-      return { released };
+      return { ok: true, released };
     });
+    if (!res.ok) {
+      emit(res, formatOwnershipFailure(res.code, { ...res, agent }, "unlock files for"));
+      return 1;
+    }
     emit(res, `[SWARM_UNLOCKED] ${res.released.length ? res.released.join(", ") : "(none)"}`);
     return 0;
   }
@@ -1015,13 +1144,14 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const taskId = Number(flags.task || flags.id);
     if (!taskId) throw new Error("progress requires --task <id>");
     const pct = flags.pct != null ? Number(flags.pct) : flags.progress != null ? Number(flags.progress) : null;
+    const claimToken = extractClaimToken(flags);
     const res = await store.update((state) => {
       ensureAgent(state, agent, "worker");
       const t = state.tasks.find((x) => x.id === taskId);
       if (!t) throw new Error(`No task #${taskId}`);
-      const own = assertTaskOwnership(state, t, agent, { force: Boolean(flags.force) });
+      const own = assertTaskOwnership(state, t, agent, { force: Boolean(flags.force), claimToken });
       if (!own.ok) {
-        return { ok: false, code: "NOT_ASSIGNEE", id: t.id, title: t.title, owner: own.owner, status: own.status };
+        return { ok: false, code: own.code, id: t.id, title: t.title, owner: own.owner, status: own.status, claimEpoch: own.claimEpoch };
       }
       if (pct != null && !Number.isNaN(pct)) t.progress = Math.max(0, Math.min(100, Math.round(pct)));
       if (flags.eta) t.eta = String(flags.eta);
@@ -1031,11 +1161,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       const msgs = takeUnread(state, agent);
       return { ok: true, id: t.id, progress: t.progress, eta: t.eta, messages: msgs };
     });
-    if (!res.ok && res.code === "NOT_ASSIGNEE") {
-      emit(
-        res,
-        `[SWARM_NOT_ASSIGNEE] Refused to update progress on #${res.id} ("${res.title || ""}"): task is assigned to ${res.owner || "(unclaimed)"} (status=${res.status}), not ${agent}. Stop editing this task immediately.`,
-      );
+    if (!res.ok) {
+      emit(res, formatOwnershipFailure(res.code, { ...res, agent }, "update progress on"));
       return 1;
     }
     emit(res, `[SWARM_PROGRESS] #${res.id} ${res.progress}%${res.eta ? ` eta=${res.eta}` : ""}${formatUnreadBlock(res.messages)}`);
@@ -1059,6 +1186,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           : "";
     const broadcastText = flags.broadcast != null && flags.broadcast !== true ? String(flags.broadcast).trim() : "";
     const force = Boolean(flags.force);
+    const claimToken = extractClaimToken(flags);
 
     // Phase 1: Validate ALREADY_DONE and mandatory --review gate BEFORE touching git!
     const preflight = await store.view((state) => {
@@ -1074,15 +1202,16 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           status: t.status,
         };
       }
-      const own = assertTaskOwnership(state, t, agent, { force });
+      const own = assertTaskOwnership(state, t, agent, { force, claimToken });
       if (!own.ok) {
         return {
           ok: false,
-          code: "NOT_ASSIGNEE",
+          code: own.code,
           id: t.id,
           title: t.title,
           owner: own.owner,
           status: own.status,
+          claimEpoch: own.claimEpoch,
         };
       }
       const existingRole = state.agents[agent]?.role || "worker";
@@ -1133,11 +1262,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       return 1;
     }
 
-    if (!preflight.ok && preflight.code === "NOT_ASSIGNEE") {
-      emit(
-        preflight,
-        `[SWARM_NOT_ASSIGNEE] Refused to modify #${preflight.id} ("${preflight.title || ""}"): currently owned by ${preflight.owner || "(unclaimed)"} (status=${preflight.status}), not ${agent}. Stop editing/merging this task immediately (pass --force only if intentionally overriding).`,
-      );
+    if (!preflight.ok && ["NOT_ASSIGNEE", "CLAIM_TOKEN_REQUIRED", "STALE_CLAIM"].includes(preflight.code)) {
+      emit(preflight, formatOwnershipFailure(preflight.code, { ...preflight, agent }, "modify"));
       return 1;
     }
 
@@ -1278,15 +1404,16 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           status: t.status,
         };
       }
-      const own = assertTaskOwnership(state, t, agent, { force });
+      const own = assertTaskOwnership(state, t, agent, { force, claimToken });
       if (!own.ok) {
         return {
           ok: false,
-          code: "NOT_ASSIGNEE",
+          code: own.code,
           id: t.id,
           title: t.title,
           owner: own.owner,
           status: own.status,
+          claimEpoch: own.claimEpoch,
         };
       }
       const a = ensureAgent(state, agent, "worker");
@@ -1310,10 +1437,28 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         }
       }
 
+      const prevStatus = t.status;
+      const prevEpoch = Number(t.claimEpoch || 0);
       t.status = nextStatus;
       t.updatedAt = t.progressAt = now();
+      delete t.claimToken;
+      t.lastClosedAt = t.updatedAt;
+      t.lastClosedBy = agent;
+      t.lastClosedStatus = nextStatus;
+      if (prevStatus === "blocked" && nextStatus === "todo") {
+        t.reopenedAt = t.updatedAt;
+      }
+      if (nextStatus === "blocked" || nextStatus === "todo") {
+        t.claimHistory = [
+          ...(Array.isArray(t.claimHistory) ? t.claimHistory : []),
+          { by: agent, from: prevStatus, to: nextStatus, epoch: prevEpoch, at: t.updatedAt },
+        ].slice(-10);
+      }
       if (nextStatus === "done") t.progress = 100;
       if (nextStatus === "todo") t.assignee = null;
+      if (nextStatus === "done" || nextStatus === "cancelled") {
+        delete t.handover;
+      }
       if (validatedReview) t.review = validatedReview;
       if (summary) {
         if (nextStatus === "done" || nextStatus === "review") t.result = summary;
@@ -1359,6 +1504,15 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           }
         }
       }
+      if (nextStatus === "todo" && (summary || handoverRes?.worktree)) {
+        t.handover = {
+          from: agent,
+          at: now(),
+          summary: (summary || `WIP handover on ${handoverRes?.worktree?.branch || "worktree"}`).slice(0, 1500),
+          worktreePath: handoverRes?.worktree?.path || t.worktree?.path || null,
+          commitSha: handoverRes?.commitSha || t.worktree?.lastCheckpointSha || null,
+        };
+      }
       // Auto-release agent's locks on completion / block / return
       const released = [];
       for (const [k, l] of Object.entries(state.locks)) {
@@ -1380,9 +1534,9 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       const autoMsgText =
         broadcastText ||
         (nextStatus === "todo" && summary
-          ? `[接力 #${t.id}] ${summary.slice(0, 500)}`
+          ? `[接力 #${t.id}] ${summary.slice(0, 1200)}`
           : nextStatus === "blocked" && summary
-            ? `[阻塞 #${t.id}] ${summary.slice(0, 500)}`
+            ? `[阻塞 #${t.id}] ${summary.slice(0, 800)}`
             : "");
       let broadcastedId = null;
       if (autoMsgText) {
@@ -1432,11 +1586,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       return 1;
     }
 
-    if (!res.ok && res.code === "NOT_ASSIGNEE") {
-      emit(
-        res,
-        `[SWARM_NOT_ASSIGNEE] Refused to modify #${res.id} ("${res.title || ""}"): currently owned by ${res.owner || "(unclaimed)"} (status=${res.status}), not ${agent}.`,
-      );
+    if (!res.ok && ["NOT_ASSIGNEE", "CLAIM_TOKEN_REQUIRED", "STALE_CLAIM"].includes(res.code)) {
+      emit(res, formatOwnershipFailure(res.code, { ...res, agent }, "modify"));
       return 1;
     }
 

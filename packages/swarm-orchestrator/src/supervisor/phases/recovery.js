@@ -5,6 +5,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { pushEvent } from "../../store.js";
 import { isReviewRequired, isolationPolicy } from "../../board.js";
+import { buildWorkerLaunchPrompt } from "../../launcher.js";
 import { checkpointHandoverWorktree } from "../../worktree.js";
 import { readRecentReservations, recordRecentReservations } from "../../launch_cli.js";
 import * as supervisorConstants from "../constants.js";
@@ -167,11 +168,99 @@ function isBoundToOtherAgent(convMap, convId, assignee) {
   );
 }
 
+function lookupAgentKey(mapObj, assignee) {
+  if (!mapObj || typeof mapObj !== "object" || !assignee) return null;
+  if (Object.prototype.hasOwnProperty.call(mapObj, assignee)) return assignee;
+  const target = String(assignee).trim().toLowerCase();
+  for (const k of Object.keys(mapObj)) {
+    if (String(k || "").trim().toLowerCase() === target) return k;
+  }
+  return null;
+}
+
+function getRetiredConversationSetForTask(ops, taskId) {
+  const raw = ops?.retiredConversationsByTask?.[String(taskId)];
+  return new Set((Array.isArray(raw) ? raw : []).map((x) => String(x || "").trim()).filter(Boolean));
+}
+
+function retireConversationForTask(ops, taskId, convId) {
+  if (!ops || taskId == null || !convId) return;
+  const tid = String(taskId);
+  ops.retiredConversationsByTask = ops.retiredConversationsByTask || {};
+  const list = Array.isArray(ops.retiredConversationsByTask[tid]) ? ops.retiredConversationsByTask[tid] : [];
+  if (!list.includes(String(convId))) {
+    ops.retiredConversationsByTask[tid] = [...list, String(convId)].slice(-12);
+  }
+}
+
+function findPriorTaskCloseMs(task, state) {
+  const claimedAtMs = parseMs(task?.claimedAt);
+  if (!claimedAtMs) return 0;
+  let latestCloseMs = 0;
+  const consider = (ts) => {
+    const ms = parseMs(ts);
+    if (ms > 0 && ms <= claimedAtMs + 5_000 && ms > latestCloseMs) {
+      latestCloseMs = ms;
+    }
+  };
+  consider(task?.reopenedAt);
+  if (Array.isArray(task?.claimHistory)) {
+    for (const h of task.claimHistory) {
+      if (h && (h.to === "blocked" || h.to === "todo" || h.from === "blocked")) {
+        consider(h.at);
+      }
+    }
+  }
+  const taskTag = `#${task?.id}`;
+  for (const ev of state?.events || []) {
+    if (!ev || !["task_blocked", "task_todo"].includes(ev.type)) continue;
+    const txt = String(ev.text || "");
+    if (!txt.includes(taskTag)) continue;
+    if (new RegExp(`#${task.id}(?![0-9])`).test(txt)) {
+      consider(ev.at);
+    }
+  }
+  return latestCloseMs;
+}
+
+function detectStaleBoundConversation(ops, task, state) {
+  if (!ops || !task?.assignee) return null;
+  const convKey = lookupAgentKey(ops.conversationIdByAgent, task.assignee);
+  if (!convKey) return null;
+  const mappedId = String(ops.conversationIdByAgent[convKey] || "").trim();
+  if (!mappedId) return null;
+
+  const retiredSet = getRetiredConversationSetForTask(ops, task.id);
+  if (retiredSet.has(mappedId)) {
+    return { reason: "retired_for_task", convKey, mappedId };
+  }
+
+  const boundKey = lookupAgentKey(ops.conversationBoundAtByAgent, task.assignee);
+  const boundAt = boundKey ? Number(ops.conversationBoundAtByAgent[boundKey] || 0) : 0;
+  const claimedAtMs = parseMs(task?.claimedAt);
+  const priorCloseMs = findPriorTaskCloseMs(task, state);
+
+  // If this task was previously blocked/returned/reopened before the current claim, and the agent's
+  // conversationId binding predates that close (or has no post-reopen boundAt), it points to an OLD
+  // zombie conversation from a prior attempt — NEVER poke it!
+  if (priorCloseMs > 0 && claimedAtMs >= priorCloseMs && (boundAt === 0 || boundAt < priorCloseMs)) {
+    return { reason: "bound_before_task_reopen_or_reclaim", convKey, mappedId };
+  }
+
+  if (Number(task?.claimEpoch || 0) >= 2 && boundAt > 0 && claimedAtMs > 0 && boundAt < claimedAtMs - 5 * 60_000) {
+    return { reason: "bound_before_reclaim_epoch", convKey, mappedId };
+  }
+
+  return null;
+}
+
 function persistConvMappingIfFree(ctx, proj, sw, ops, assignee, convId) {
   if (!convId || !assignee) return false;
   if (isBoundToOtherAgent(ops.conversationIdByAgent, convId, assignee)) return false;
-  if (ops.conversationIdByAgent[assignee] === convId) return false;
+  if (ops.conversationIdByAgent[assignee] === convId && ops.conversationBoundAtByAgent?.[assignee]) return false;
   ops.conversationIdByAgent[assignee] = convId;
+  ops.conversationBoundAtByAgent = ops.conversationBoundAtByAgent || {};
+  ops.conversationBoundAtByAgent[assignee] = Date.now();
   ctx.store.writeBoardOps(proj, sw, ops);
   return true;
 }
@@ -206,7 +295,7 @@ function chatMentionsTaskOrAssignee(insp, task, sw) {
   return mentionsAssignee || mentionsBoardAndTask || mentionsTitle;
 }
 
-export async function releaseTaskForHandover(store, taskId, reason, { reserveFor = null } = {}) {
+export async function releaseTaskForHandover(store, taskId, reason, { reserveFor = null, handoffSummary = "" } = {}) {
   if (taskId == null || typeof store?.update !== "function") return { released: false };
   let released = false;
   let oldAssignee = null;
@@ -229,7 +318,7 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
           swarm: preSnap.swarm || store.swarm || "default",
           taskId,
           agent: preTask.assignee || null,
-          summary: String(reason || ""),
+          summary: String(handoffSummary || reason || ""),
           worktree: preTask.worktree,
         });
       }
@@ -241,7 +330,26 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
   try {
     await store.update((st) => {
       const task = (st.tasks || []).find((t) => t.id === taskId);
-      if (!task || task.status !== "in_progress") return;
+      if (!task) return;
+      // Allow reserving an unassigned checkpoint `todo` task when explicitly handing over from a queued card
+      if (task.status === "todo" && !task.assignee && reserveFor) {
+        oldAssignee = null;
+        oldStatus = "todo";
+        oldProgressAt = task.progressAt ?? null;
+        oldUpdatedAt = task.updatedAt ?? null;
+        oldWorktree = task.worktree ? { ...task.worktree } : null;
+        task.assignee = reserveFor;
+        task.updatedAt = new Date().toISOString();
+        pushEvent(
+          st,
+          "supervisor",
+          "task_reserved",
+          `supervisor reserved checkpoint todo #${taskId} for fresh window ${reserveFor}`,
+        );
+        released = true;
+        return;
+      }
+      if (task.status !== "in_progress") return;
       oldAssignee = task.assignee || null;
       oldStatus = task.status;
       oldProgressAt = task.progressAt ?? null;
@@ -257,7 +365,7 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
               swarm: st.swarm || store.swarm || "default",
               taskId,
               agent: oldAssignee,
-              summary: String(reason || ""),
+              summary: String(handoffSummary || reason || ""),
               worktree: task.worktree,
             });
           } catch {
@@ -279,7 +387,17 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
       task.status = "todo";
       task.assignee = reserveFor || null;
       task.progressAt = null;
+      delete task.claimToken;
       task.updatedAt = nowIso;
+      const cleanSummary = String(handoffSummary || "").trim();
+      task.handover = {
+        from: oldAssignee || "previous-worker",
+        at: nowIso,
+        reason: String(reason || "").slice(0, 200),
+        summary: (cleanSummary || String(reason || "")).slice(0, 1500),
+        worktreePath: task.worktree?.path || null,
+        commitSha: checkpointRes?.commitSha || task.worktree?.lastCheckpointSha || null,
+      };
       if (!Array.isArray(task.notes)) task.notes = [];
       const wtTag =
         checkpointRes?.committed && checkpointRes?.commitSha
@@ -287,12 +405,13 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
           : task.worktree?.branch
             ? `（已保留 worktree ${task.worktree.branch} 供接力继承）`
             : "";
+      const noteDetail = cleanSummary ? cleanSummary.slice(0, 600) : String(reason || "").slice(0, 140);
       task.notes.push({
         by: "supervisor",
         at: nowIso,
         text: reserveFor
-          ? `原窗口 ${oldAssignee || "unknown"} 已中断/失联，Supervisor 已释放旧锁并将 #${taskId} 预留给新窗 ${reserveFor} 接力${wtTag}：${String(reason || "").slice(0, 140)}`
-          : `原窗口 ${oldAssignee || "unknown"} 已中断/失联，Supervisor 已释放任务与文件锁交由新窗接力${wtTag}：${String(reason || "").slice(0, 140)}`,
+          ? `原窗口 ${oldAssignee || "unknown"} 已中断/失联，Supervisor 已释放旧锁并将 #${taskId} 预留给新窗 ${reserveFor} 接力${wtTag}：${noteDetail}`
+          : `原窗口 ${oldAssignee || "unknown"} 已中断/失联，Supervisor 已释放任务与文件锁交由新窗接力${wtTag}：${noteDetail}`,
       });
 
       // Release locks belonging to this task (or held exclusively by oldAssignee when it owns no other in_progress task)
@@ -432,7 +551,19 @@ export async function launchHandoverWorker(
 
     // Reserve/pre-assign task for nextName (status="todo", assignee=nextName, progressAt=null) so concurrent
     // workers cannot steal the task while the new window is booting (fixes P0-9 TOCTOU race).
-    const releaseRes = await ctx._releaseTaskForHandover(store, taskId, reason, { reserveFor: nextName });
+    const releaseRes = await ctx._releaseTaskForHandover(store, taskId, reason, {
+      reserveFor: nextName,
+      handoffSummary: handoffBrief,
+    });
+    if (releaseRes.released && releaseRes.oldAssignee && taskId != null) {
+      const oldKey = lookupAgentKey(ops.conversationIdByAgent, releaseRes.oldAssignee);
+      if (oldKey && ops.conversationIdByAgent[oldKey]) {
+        retireConversationForTask(ops, taskId, ops.conversationIdByAgent[oldKey]);
+        delete ops.conversationIdByAgent[oldKey];
+        if (ops.conversationBoundAtByAgent) delete ops.conversationBoundAtByAgent[oldKey];
+        ctx.store.writeBoardOps(proj, sw, ops);
+      }
+    }
 
     const res = await ctx.launchFn({
       workers: [{ name: nextName, role: "worker", mode: "cli", focus: handoffBrief, ...(taskId != null ? { taskId } : {}) }],
@@ -456,7 +587,11 @@ export async function launchHandoverWorker(
       ops.respawnCount = (ops.respawnCount || 0) + 1;
       ops.lastRespawnAt = doneAt;
       ops.spawnedNames = [...(ops.spawnedNames || []), nextName];
-      if (convId) ops.conversationIdByAgent[nextName] = convId;
+      if (convId) {
+        ops.conversationIdByAgent[nextName] = convId;
+        ops.conversationBoundAtByAgent = ops.conversationBoundAtByAgent || {};
+        ops.conversationBoundAtByAgent[nextName] = doneAt;
+      }
       ops.pendingLaunches = [
         ...(ops.pendingLaunches || []),
         { name: nextName, at: doneAt, conversationId: convId, role: "worker", taskId: taskId ?? null },
@@ -486,7 +621,11 @@ export async function launchHandoverWorker(
       const convId = res.results?.[0]?.conversationId || null;
       ops.lastRespawnAt = doneAt;
       ops.spawnedNames = [...(ops.spawnedNames || []), nextName];
-      if (convId) ops.conversationIdByAgent[nextName] = convId;
+      if (convId) {
+        ops.conversationIdByAgent[nextName] = convId;
+        ops.conversationBoundAtByAgent = ops.conversationBoundAtByAgent || {};
+        ops.conversationBoundAtByAgent[nextName] = doneAt;
+      }
       ops.pendingLaunches = [
         ...(ops.pendingLaunches || []),
         { name: nextName, at: doneAt, conversationId: convId, role: "worker", status: "timeout_uncertain", taskId: taskId ?? null },
@@ -604,8 +743,39 @@ export async function runRecoveryPhase(
       const caseFile = ctx.store.readTaskCase(proj, sw, task.id);
       const lastMovedMs = Math.max(rawLastMovedMs, Number(caseFile?.lastWorkActivityAt || 0));
 
+      // Anti-zombie binding guard: if this task was blocked/reopened/reclaimed after the agent's
+      // conversationId binding was created, retire and unbind the stale old conversation so Supervisor
+      // NEVER pokes an old zombie window into hijacking/resetting the live window's claim!
+      const staleBind = detectStaleBoundConversation(ops, task, state);
+      if (staleBind) {
+        retireConversationForTask(ops, task.id, staleBind.mappedId);
+        delete ops.conversationIdByAgent[staleBind.convKey];
+        if (ops.conversationBoundAtByAgent) delete ops.conversationBoundAtByAgent[staleBind.convKey];
+        ctx.store.writeBoardOps(proj, sw, ops);
+        ctx.store.appendTimeline({
+          kind: "unbind_stale",
+          swarm: sw,
+          taskId: task.id,
+          summary: `检测到 #${task.id} (${task.assignee}) 存在过期会话绑定 (${staleBind.reason})，已自动解绑旧会话防错戳僵尸窗口`,
+        });
+      }
+
+      const retiredTaskConvSet = getRetiredConversationSetForTask(ops, task.id);
+      const activeSidebarForTask = retiredTaskConvSet.size
+        ? boardSidebarEntries.filter((e) => !e?.id || !retiredTaskConvSet.has(String(e.id)))
+        : boardSidebarEntries;
+
+      const rawMatch = sidebarMatcher.matchSidebarForAssignee(activeSidebarForTask, task.assignee, ops.conversationIdByAgent);
+      let { entry, matchType, matchedBy, offscreenMappedId } = extractSidebarMatch(rawMatch, task.assignee, ops.conversationIdByAgent);
+      if (entry?.id && retiredTaskConvSet.has(String(entry.id))) {
+        entry = null;
+        matchType = "none";
+        matchedBy = "none";
+      }
+
       // Board heartbeat guard: if task moved within the last 120s, worker is actively alive
-      if (!force && lastMovedMs > 0 && nowMs - lastMovedMs < 120_000) {
+      // Exception: if Gemini sidebar explicitly flags an error indicator (entry.is_error), inspect immediately!
+      if (!force && !entry?.is_error && lastMovedMs > 0 && nowMs - lastMovedMs < 120_000) {
         ctx.stoppedFirstSeen.delete(trackKey);
         ctx.missingStreaks.delete(trackKey);
         if (caseFile && (caseFile.consecutiveDeferCount || 0) > 0) {
@@ -613,9 +783,6 @@ export async function runRecoveryPhase(
         }
         continue;
       }
-
-      const rawMatch = sidebarMatcher.matchSidebarForAssignee(boardSidebarEntries, task.assignee, ops.conversationIdByAgent);
-      let { entry, matchType, matchedBy, offscreenMappedId } = extractSidebarMatch(rawMatch, task.assignee, ops.conversationIdByAgent);
 
       // Never hijack a conversation ID that is already mapped to a different agent on this board
       if (entry && matchedBy !== "id" && matchedBy !== "live_title_rebind" && isBoundToOtherAgent(ops.conversationIdByAgent, entry.id, task.assignee)) {
@@ -626,6 +793,8 @@ export async function runRecoveryPhase(
 
       if (matchedBy === "live_title_rebind" && entry?.id) {
         ops.conversationIdByAgent[task.assignee] = entry.id;
+        ops.conversationBoundAtByAgent = ops.conversationBoundAtByAgent || {};
+        ops.conversationBoundAtByAgent[task.assignee] = Date.now();
         ctx.store.writeBoardOps(proj, sw, ops);
         ctx.store.clearCardsFor({ project: proj, swarm: sw, taskId: task.id });
         ctx.store.appendTimeline({
@@ -684,6 +853,25 @@ export async function runRecoveryPhase(
         }
       }
 
+      // Pre-check local workspace/subprocess activity BEFORE touching Gemini UI (deep sidebar scan or inspectChat):
+      // avoids interrupting or switching chats every 3 minutes when a worktree is actively running cargo/codex/tests.
+      if (!force && !entry?.is_error) {
+        const wsEarly = hasRecentWorkspaceActivity(proj, state, task, nowMs, { listProcessesFn: ctx.listWorktreeProcessesFn });
+        if (wsEarly.active) {
+          ctx.stoppedFirstSeen.delete(trackKey);
+          ctx.missingStreaks.delete(trackKey);
+          ctx.store.appendTaskEvent(
+            proj,
+            sw,
+            task,
+            "defer_wait",
+            `工作区仍有活跃进度 (${wsEarly.sample}${wsEarly.ageMin > 0 ? `, ${wsEarly.ageMin}m 前` : ""})，跳过界面体检与侧边栏扫描`,
+            { lastActionAt: nowMs, lastWorkActivityAt: nowMs, lastActionKind: "defer_wait" },
+          );
+          continue;
+        }
+      }
+
       // Pre-fetched inspection snapshot if discovered via fuzzy renamed-blue-dot search
       let preInspected = null;
       let foundViaDeepScroll = false;
@@ -695,7 +883,7 @@ export async function runRecoveryPhase(
         if (!force && nowMs - effMoved < Math.min(ctx.config.staleSilenceMinutes, 10) * 60_000) continue;
 
         const candidates = sidebarMatcher.findRenamedBlueDotCandidates(
-          boardSidebarEntries,
+          activeSidebarForTask,
           sw,
           ops.conversationIdByAgent,
           4,
@@ -740,6 +928,13 @@ export async function runRecoveryPhase(
         const pastStaleSilence = nowMs - effMoved >= ctx.config.staleSilenceMinutes * 60_000;
         // For unmapped workers, wait staleSilenceMinutes before deep-scrolling; for mapped_id_offscreen, allow deep-scroll once past 120s heartbeat guard!
         if (!force && !isMappedIdOffscreen && !pastStaleSilence) continue;
+
+        // Per-task 5-minute deep-scan cooldown: prevents 45-second infinite deep-scan loops when an off-screen worker
+        // is streaming (`is_in_progress=true`) or vanished before `staleSilenceMinutes`.
+        const lastDeepAt = ctx.deepScrollCooldowns?.get(trackKey) || 0;
+        if (!force && lastDeepAt > 0 && nowMs - lastDeepAt < 300_000) {
+          continue;
+        }
 
         const prevMiss = ctx.missingStreaks.get(trackKey) || { count: 0, partialCount: 0, firstAt: nowMs };
         const nextMiss = boardSidebarPartial
@@ -799,6 +994,7 @@ export async function runRecoveryPhase(
           if (deepMatch.entry) {
             deepVerifiedMissing = false;
             ctx.missingStreaks.delete(trackKey);
+            ctx.deepScrollCooldowns?.set(trackKey, nowMs);
             entry = deepMatch.entry;
             matchedBy = deepMatch.matchedBy;
             matchType = deepMatch.matchType;
@@ -827,9 +1023,10 @@ export async function runRecoveryPhase(
         }
 
         if (deepVerifiedMissing) {
-          // If mapped_id_offscreen vanished before staleSilenceMinutes, reset streak & wait for silence threshold before alarming
+          // If mapped_id_offscreen vanished before staleSilenceMinutes, reset streak & apply 5m cooldown instead of re-scrolling every 45s!
           if (!force && !pastStaleSilence) {
             ctx.missingStreaks.delete(trackKey);
+            ctx.deepScrollCooldowns?.set(trackKey, nowMs);
             continue;
           }
 
@@ -1087,34 +1284,104 @@ export async function runRecoveryPhase(
           lastActionAt: nowMs,
           lastActionKind: "poisoned",
         });
+        const richHandoffBrief = taskDiagnostics.buildHandoverFocusBrief({
+          task,
+          lastAssistantReply: insp.last_assistant_reply,
+          reason: hard?.reason || "原会话触发单会话工具安全策略误判拦截 (POLICY_DECISION_DENY)",
+        });
+        const previewNextName = boardPolicy.nextFreshWorkerName(state, {
+          role: "worker",
+          swarm: sw,
+          reservedNames: [...readRecentReservations(proj, sw), ...(ops.spawnedNames || [])],
+          sidebarEntries: boardSidebarEntries,
+          ops,
+        });
+        const copyPrompt = buildWorkerLaunchPrompt({
+          name: previewNextName,
+          role: "worker",
+          project: proj,
+          swarm: sw,
+          focus: richHandoffBrief,
+          mode: "cli",
+          requireReview: isReviewRequired(state),
+          isolationMode: isolationPolicy(state).mode,
+          taskId: task.id,
+        });
         // P1-4 + P0-6: poisoned_session handover MUST check canLaunchForeground and use 1-for-1 effectiveGlobalAfterRelease!
-        if (hasHandoverSlot && (curCase.handoverCount || 0) < 1) {
-          if (!canLaunchForeground) {
-            wantedForegroundLaunch = true;
-            ctx.store.appendTaskEvent(proj, sw, task, "handover_deferred", "原会话触发工具策略拦截，等待用户空闲后自动换新窗接管", {
-              lastActionAt: nowMs,
-              lastActionKind: "handover_deferred_idle",
-            });
+        if ((curCase.handoverCount || 0) < 1) {
+          if (hasHandoverSlot) {
+            if (!canLaunchForeground) {
+              wantedForegroundLaunch = true;
+              ctx.store.appendTaskEvent(proj, sw, task, "handover_deferred", "原会话触发工具策略拦截，等待用户空闲后自动换新窗接管", {
+                lastActionAt: nowMs,
+                lastActionKind: "handover_deferred_idle",
+              });
+            } else {
+              const ho = await ctx._launchHandoverWorker({
+                project: proj,
+                swarm: sw,
+                taskId: task.id,
+                handoffBrief: richHandoffBrief,
+                reason: "原会话触发工具安全策略误判拦截 (POLICY_DECISION_DENY)，携带提取交接摘要换干净新窗接管",
+                sidebarEntries,
+                canLaunchForeground,
+              });
+              if (ho.ok) {
+                ctx.store.writeTaskCase(proj, sw, task.id, {
+                  ...curCase,
+                  handoverCount: (curCase.handoverCount || 0) + 1,
+                  consecutiveDeferCount: 0,
+                  lastActionAt: Date.now(),
+                  lastActionKind: "handover",
+                });
+                uiActionsTaken++;
+              }
+            }
           } else {
-            const ho = await ctx._launchHandoverWorker({
+            // First-time POLICY_DECISION_DENY while global slots exceed cap: release poisoned task & locks to clean `todo`
+            // with full handover context so wave_relay auto-spawns a fresh window as soon as a slot frees (or human 1-click launches/copies).
+            const rel = await ctx._releaseTaskForHandover(
+              store,
+              task.id,
+              "原会话触发单会话工具安全策略误判拦截 (POLICY_DECISION_DENY)，并发槽位已满，已自动释放锁并保存交接摘要等待空闲槽位接力",
+              { reserveFor: null, handoffSummary: richHandoffBrief },
+            );
+            if (rel.released) {
+              task.status = "todo";
+              task.assignee = null;
+              task.handover = {
+                from: curCase.assignee || task.assignee || "previous-worker",
+                at: new Date().toISOString(),
+                summary: richHandoffBrief,
+                worktreePath: task.worktree?.path || null,
+                commitSha: rel.worktreeCheckpoint?.commitSha || task.worktree?.lastCheckpointSha || null,
+              };
+            }
+            ctx.store.upsertCard({
+              dedupKey: `handover_queued:${bKey}#${task.id}`,
+              severity: "warn",
+              swarm: sw,
               project: proj,
+              taskId: task.id,
+              assignee: "",
+              conversationId: entry.id,
+              title: `#${task.id} 触发策略拦截，已释放锁待新窗接力`,
+              summary: `原会话 ${curCase.assignee || "worker"} 命中 POLICY_DECISION_DENY（当前并发槽位已满 ${globalActive}/${ctx.config.maxGlobalWorkers}），已自动释放旧锁并提取交接上下文，槽位空闲后将自动开干净新窗接力。`,
+              recommendation: "等待空闲槽位自动接力，或直接点下方按钮立即插队开新窗 / 一键复制完整接力提示词。",
+              handoffBrief: richHandoffBrief,
+              copyPrompt,
+              actions: [
+                { id: "handover_new_window", label: "🚀 立即开干净新窗接力" },
+                { id: "copy_prompt", label: "📋 复制交接提示词" },
+                { id: "dismiss", label: "忽略" },
+              ],
+            });
+            ctx.store.appendTimeline({
+              kind: "handover_queued",
               swarm: sw,
               taskId: task.id,
-              handoffBrief: `原会话 ${task.assignee} 触发单会话工具安全策略误判拦截 (POLICY_DECISION_DENY)，请直接检查 #${task.id}（${task.title}）已有代码进度并完成剩余实现、验证与 swarmctl done。`,
-              reason: "原会话触发工具安全策略误判拦截 (POLICY_DECISION_DENY)，换 1 次干净新窗接管",
-              sidebarEntries,
-              canLaunchForeground,
+              summary: `原窗命中 POLICY_DECISION_DENY，已自动释放 #${task.id} 锁并保存交接摘要（待空闲槽位自动开新窗）`,
             });
-            if (ho.ok) {
-              ctx.store.writeTaskCase(proj, sw, task.id, {
-                ...curCase,
-                handoverCount: (curCase.handoverCount || 0) + 1,
-                consecutiveDeferCount: 0,
-                lastActionAt: Date.now(),
-                lastActionKind: "handover",
-              });
-              uiActionsTaken++;
-            }
           }
         } else {
           ctx.store.upsertCard({
@@ -1127,9 +1394,12 @@ export async function runRecoveryPhase(
             conversationId: entry.id,
             title: `${task.assignee} 再次触发工具策略拦截，需人工核查`,
             summary: hard?.reason || "同一任务在新会话再次触发 POLICY_DECISION_DENY，已停止自动换窗。",
-            recommendation: "请检查任务提示词或目标文件是否含易误触防注入分类器的指令文本，确认后再手动换新窗或继续。",
+            recommendation: "请检查任务提示词或目标文件是否含易误触防注入分类器的指令文本，确认后可一键换新窗或复制交接提示词。",
+            handoffBrief: richHandoffBrief,
+            copyPrompt,
             actions: [
               { id: "handover_new_window", label: "🚀 手动换新窗接管" },
+              { id: "copy_prompt", label: "📋 复制交接提示词" },
               { id: "dismiss", label: "忽略" },
             ],
           });
@@ -1351,10 +1621,24 @@ export async function runRecoveryPhase(
         const nudgesSinceMove = movedSinceNudge ? 0 : totalNudges;
         const isFinalReport = taskDiagnostics.looksLikeFinalReport(insp.last_assistant_reply || "");
         const effMoved = lastMovedMs || nowMs;
+        const claimedAtMs = parseMs(task?.claimedAt);
+        const minNudgeGraceMs = Math.max(5 * 60_000, Math.round((ctx.config.staleSilenceMinutes || 10) * 60_000 * 0.5));
         const pastStaleSilence = force || nowMs - effMoved >= ctx.config.staleSilenceMinutes * 60_000;
         const wsActivity = !force
           ? hasRecentWorkspaceActivity(proj, state, task, nowMs, { listProcessesFn: ctx.listWorktreeProcessesFn })
           : { active: false };
+
+        if (!force && !isFinalReport && claimedAtMs > 0 && nowMs - claimedAtMs < minNudgeGraceMs) {
+          ctx.store.appendTaskEvent(
+            proj,
+            sw,
+            task,
+            "defer_wait",
+            `任务刚于 ${Math.max(1, Math.round((nowMs - claimedAtMs) / 60_000))}m 前认领，处于启动保护期，暂缓催单防误打断`,
+            { lastActionAt: actionDoneAt, lastActionKind: "defer_wait" },
+          );
+          continue;
+        }
 
         if (wsActivity.active) {
           ctx.store.appendTaskEvent(

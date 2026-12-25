@@ -88,7 +88,7 @@ struct AppPaths {
 }
 
 struct SecurityPolicyConfig: Codable {
-    /// "blacklist_only"（默认全自动：拦截危险操作，其余放行）或 "allowlist_tiered"（严格安全：仅放行已信任工具）
+    /// "blacklist_only"（默认全自动：拦截危险操作，其余放行）、"allowlist_tiered"（严格安全：仅放行已信任工具）或 "turbo_overnight"（过夜 Turbo：仅拦终极灾难红线，放行文件夹/应用授权与常规开发工具）
     var mode: String?
     /// 严格模式下自动放行的只读与协作工具
     var auto_allow_tools: [String]?
@@ -752,7 +752,7 @@ struct SwarmAutoResumeConfig: Codable {
     var wakeup_reply_text: String?
     /// 是否巡检并清理蓝点（准备就绪）会话（含普通蓝点中断续跑 + 已完工 Swarm 蓝点体检清点，默认 true）
     var resume_blue_dot_general_chats: Bool?
-    /// 是否允许后台自动分段滚动侧边栏 AXScrollBar 查找屏幕外的 Worker 和蓝点会话（默认 true）
+    /// 是否允许后台自动分段拖动侧边栏 AXScrollBar（默认 false，优先零滚动直读 AXRows，根治左边栏乱滚）
     var auto_scroll_sidebar: Bool?
     /// 是否启用外部中转站 AI 二审判断（false 时仅使用本地确定性规则）
     var llm_enabled: Bool?
@@ -786,7 +786,7 @@ struct SwarmAutoResumeConfig: Codable {
             wake_idle_swarm_workers: false,
             wakeup_reply_text: "",
             resume_blue_dot_general_chats: BrandDefaults.defaultResumeBlueDotGeneralChats,
-            auto_scroll_sidebar: true,
+            auto_scroll_sidebar: false,
             llm_enabled: false,
             llm_base_url: "",
             llm_api_key: "",
@@ -805,7 +805,7 @@ struct SwarmAutoResumeConfig: Codable {
     var maxTasksPerSession: Int { max(1, min(6, max_tasks_per_session ?? 2)) }
     var isWakeIdleSwarmWorkersEnabled: Bool { wake_idle_swarm_workers ?? false }
     var isBlueDotGeneralChatsEnabled: Bool { resume_blue_dot_general_chats ?? BrandDefaults.defaultResumeBlueDotGeneralChats }
-    var isAutoScrollSidebarEnabled: Bool { auto_scroll_sidebar ?? true }
+    var isAutoScrollSidebarEnabled: Bool { auto_scroll_sidebar ?? false }
     var customWakeupReplyText: String {
         (wakeup_reply_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }

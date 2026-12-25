@@ -21,6 +21,7 @@ final class SwarmAutoResumeCoordinator {
     private var spawnedNamesByBoard: [String: Set<String>] = [:]
     private var poisonedConversationIds = Set<String>()
     private var poisonedTitleKeys = Set<String>()
+    private var poisonedHandoverAttempted = Set<String>()
     private var waitHumanNotified: [String: Date] = [:]
     private var limitReachedNotified = Set<String>()
     private var blueDotInspected: [String: (fingerprint: String, action: SwarmResumeAction, checkedAt: Date)] = [:]
@@ -54,6 +55,7 @@ final class SwarmAutoResumeCoordinator {
         spawnedNamesByBoard.removeAll()
         poisonedConversationIds.removeAll()
         poisonedTitleKeys.removeAll()
+        poisonedHandoverAttempted.removeAll()
         waitHumanNotified.removeAll()
         limitReachedNotified.removeAll()
         stoppedFirstSeen.removeAll()
@@ -334,7 +336,8 @@ final class SwarmAutoResumeCoordinator {
             in: candidateWindows,
             fallbackEntries: allSidebarEntries,
             allowScroll: false,
-            ensureStartAtTop: cfg.isAutoScrollSidebarEnabled,
+            ensureStartAtTop: false,
+            allowProgrammaticScroll: false,
             isCancelled: isCancelled,
             isUserInteracting: checkInteracting
         )
@@ -376,6 +379,8 @@ final class SwarmAutoResumeCoordinator {
                 in: candidateWindows,
                 fallbackEntries: allSidebarEntries,
                 allowScroll: true,
+                ensureStartAtTop: false,
+                allowProgrammaticScroll: cfg.isAutoScrollSidebarEnabled,
                 isCancelled: isCancelled,
                 isUserInteracting: checkInteracting
             )
@@ -570,9 +575,69 @@ final class SwarmAutoResumeCoordinator {
                 }
 
             case .waitHuman:
+                let handoffPrompt: String? = (verdict.source == "poisoned_guard")
+                    ? SwarmResumeJudge.buildCleanWindowHandoffPrompt(
+                        title: target.entry.info.title,
+                        reply: chatSnap.lastAssistantReply,
+                        task: target.task
+                    )
+                    : nil
                 if verdict.source == "poisoned_guard" {
                     self.markPoisoned(conversationId: target.entry.info.id, title: target.entry.info.title)
                     Logger.log("SWARM-POISON", "🚫 永久拉黑被策略封禁的旧会话「\(target.entry.info.title)」(\(target.entry.info.id))，不再尝试续跑。")
+
+                    self.lock.lock()
+                    let alreadyHanded = self.poisonedHandoverAttempted.contains(target.task.trackingKey)
+                    if !alreadyHanded && cfg.isRespawnFreshWindowEnabled && !target.task.projectPath.isEmpty {
+                        self.poisonedHandoverAttempted.insert(target.task.trackingKey)
+                    }
+                    self.lock.unlock()
+
+                    let idleNow = AXHelper.secondsSinceLastUserInput()
+                    let canAutoSpawn = !alreadyHanded && cfg.isRespawnFreshWindowEnabled && !target.task.projectPath.isEmpty && (forced || idleNow >= cfg.idleBeforeRespawnSec)
+                    if canAutoSpawn {
+                        let extracted = SwarmResumeJudge.extractStructuredHandoff(from: chatSnap.lastAssistantReply)
+                        let focusBrief = extracted?.summary ?? "【检查点接力】原窗口 \(target.task.assignee) 触发 POLICY_DECISION_DENY 策略误拦，请核验 #\(target.task.taskId) 已有进度并完成剩余验证与结单。"
+                        Logger.log("SWARM-RESPAWN", "🚀 策略拦截自动交接：为 #\(target.task.taskId) 释放旧锁并开启干净新窗携带交接上下文续接...")
+                        CleanWindowHandoffLauncher.launchSwarmHandover(
+                            boardProject: target.task.projectPath,
+                            swarmName: target.task.swarmName,
+                            workerName: nil,
+                            taskId: target.task.taskId,
+                            focus: focusBrief,
+                            releaseHandover: true,
+                            dryRun: config.dryRun
+                        ) { ok, note in
+                            if ok {
+                                Logger.log("SWARM-RESPAWN", "✅ 策略拦截自动换干净新窗成功 (#\(target.task.taskId)): \(note)")
+                                onEvent("SWARM_RESPAWNED", "策略拦截自动换新窗接力 #\(target.task.taskId)", nil)
+                            } else {
+                                Logger.log("SWARM-WARN", "⚠️ 策略拦截自动换新窗失败 (#\(target.task.taskId)): \(note)")
+                                let fallbackReview = PendingReviewItem(
+                                    key: "swarm_wait:\(target.task.trackingKey)",
+                                    timestamp: Date(),
+                                    conversationId: target.entry.info.id,
+                                    conversationTitle: target.entry.info.title,
+                                    toolName: "策略封禁(已提取交接)",
+                                    tier: "SWARM-Poisoned",
+                                    reason: "自动换新窗失败(\(AXHelper.normalizeText(note, maxLength: 60)))，可一键开新窗或复制交接提示词",
+                                    isErrorAlert: true,
+                                    handoffPrompt: handoffPrompt,
+                                    handoffProjectPath: target.task.projectPath
+                                )
+                                onEvent("ALERT", "旧会话被封禁(待一键接力): \(target.task.assignee)", fallbackReview)
+                            }
+                        }
+                        self.scheduleReturnIfNeeded(
+                            alreadyOpen: alreadyOpen,
+                            config: config,
+                            prevId: currentOpenId,
+                            prevTitle: currentOpenTitle,
+                            targetId: target.entry.info.id,
+                            onScheduleReturn: onScheduleReturn
+                        )
+                        return
+                    }
                 }
                 self.lock.lock()
                 self.waitHumanNotified[target.task.trackingKey] = Date()
@@ -585,7 +650,9 @@ final class SwarmAutoResumeCoordinator {
                     toolName: verdict.source == "poisoned_guard" ? "策略封禁(已拉黑)" : "Swarm #\(target.task.taskId)",
                     tier: verdict.source == "poisoned_guard" ? "SWARM-Poisoned" : "SWARM-WaitHuman",
                     reason: "[\(verdict.source)] \(verdict.reason)",
-                    isErrorAlert: true
+                    isErrorAlert: true,
+                    handoffPrompt: handoffPrompt,
+                    handoffProjectPath: target.task.projectPath.isEmpty ? nil : target.task.projectPath
                 )
                 onEvent("ALERT", verdict.source == "poisoned_guard" ? "旧会话被封禁已拉黑: \(target.task.assignee)" : "Swarm 需人工: \(target.task.assignee)", review)
 
@@ -695,9 +762,8 @@ final class SwarmAutoResumeCoordinator {
                 Logger.log("SWARM-WARN", "未找到 node 可执行文件，无法自动换新窗口。")
                 return
             }
-            let scriptPath = "/opt/homebrew/lib/gemini-mcp/swarm_mcp/src/launch_cli.js"
-            guard FileManager.default.fileExists(atPath: scriptPath) else {
-                Logger.log("SWARM-WARN", "未找到 launch_cli.js (\(scriptPath))，无法自动换新窗口。")
+            guard let scriptPath = CleanWindowHandoffLauncher.resolveLaunchCliScriptPath() else {
+                Logger.log("SWARM-WARN", "未找到 launch_cli.js，无法自动换新窗口。")
                 return
             }
 
@@ -710,6 +776,13 @@ final class SwarmAutoResumeCoordinator {
                 "--cli",
                 "--no-return"
             ]
+            if let handoverTask = board.runnableTasks.first(where: { $0.isHandover }) {
+                args.append(contentsOf: ["--task", String(handoverTask.taskId)])
+                if let brief = handoverTask.handoverBrief, !brief.isEmpty {
+                    args.append(contentsOf: ["--focus", brief])
+                }
+                Logger.log("SWARM-RESPAWN", "📌 检测到检查点接力任务 #\(handoverTask.taskId)，将定向注入交接上下文至新窗「\(newWorkerName)」")
+            }
             if config.dryRun {
                 args.append("--dry-run")
             }
@@ -1096,6 +1169,12 @@ final class SwarmAutoResumeCoordinator {
             if hard.source == "poisoned_guard" {
                 markPoisoned(conversationId: entry.info.id, title: entry.info.title)
                 Logger.log("SWARM-POISON", "🚫 蓝点体检发现「\(entry.info.title)」已被策略永久封禁 (POLICY_DECISION_DENY)，已拉黑旧会话并清除蓝点。")
+                let extracted = SwarmResumeJudge.extractStructuredHandoff(from: chatSnap.lastAssistantReply)
+                let hp = SwarmResumeJudge.buildCleanWindowHandoffPrompt(
+                    title: entry.info.title,
+                    reply: chatSnap.lastAssistantReply,
+                    task: nil
+                )
                 let review = PendingReviewItem(
                     key: "poison:\(entry.info.id)",
                     timestamp: Date(),
@@ -1104,7 +1183,9 @@ final class SwarmAutoResumeCoordinator {
                     toolName: "策略封禁(已拉黑)",
                     tier: "SWARM-Poisoned",
                     reason: hard.reason,
-                    isErrorAlert: true
+                    isErrorAlert: true,
+                    handoffPrompt: hp,
+                    handoffProjectPath: extracted?.projectPath ?? extracted?.worktreePath
                 )
                 onEvent("ALERT", "旧会话被封禁已拉黑: \(entry.info.title)", review)
             } else {
@@ -1231,9 +1312,68 @@ final class SwarmAutoResumeCoordinator {
                 }
 
             case .waitHuman:
+                var standalonePrompt: String? = nil
+                var standaloneProject: String? = nil
                 if verdict.source == "poisoned_guard" {
                     self.markPoisoned(conversationId: entry.info.id, title: entry.info.title)
                     Logger.log("SWARM-POISON", "🚫 蓝点会话「\(entry.info.title)」已被策略永久封禁，已拉黑。")
+                    let extracted = SwarmResumeJudge.extractStructuredHandoff(from: chatSnap.lastAssistantReply)
+                    let prompt = SwarmResumeJudge.buildCleanWindowHandoffPrompt(
+                        title: entry.info.title,
+                        reply: chatSnap.lastAssistantReply,
+                        task: nil
+                    )
+                    standalonePrompt = prompt
+                    standaloneProject = extracted?.projectPath ?? extracted?.worktreePath
+
+                    // 非 Swarm 单窗会话：仅当回复包含显式 <<<HANDOFF_PROMPT>>> / <<<SWARM_HANDOFF>>> 交接块且用户空闲时自动换干净新窗（每会话限 1 次）
+                    self.lock.lock()
+                    let alreadyHanded = self.poisonedHandoverAttempted.contains(entry.info.id)
+                    let shouldAutoSpawn = (extracted?.hasExplicitBlock == true) && cfg.isRespawnFreshWindowEnabled && !alreadyHanded
+                    if shouldAutoSpawn && (forced || AXHelper.secondsSinceLastUserInput() >= cfg.idleBeforeRespawnSec) {
+                        self.poisonedHandoverAttempted.insert(entry.info.id)
+                    }
+                    self.lock.unlock()
+
+                    if shouldAutoSpawn && (forced || AXHelper.secondsSinceLastUserInput() >= cfg.idleBeforeRespawnSec) {
+                        Logger.log("SWARM-RESPAWN", "🚀 检测到非 Swarm 会话「\(entry.info.title)」含标准交接块，自动开干净新窗无缝接力...")
+                        CleanWindowHandoffLauncher.launchStandalonePrompt(
+                            name: "handoff-\(AXHelper.normalizeText(entry.info.title, maxLength: 18))",
+                            prompt: prompt,
+                            projectPath: standaloneProject,
+                            dryRun: config.dryRun,
+                            ignoreKeyboardGuard: forced
+                        ) { ok, note in
+                            if ok {
+                                Logger.log("SWARM-RESPAWN", "✅ 非 Swarm 会话自动开干净新窗接力成功: \(note)")
+                                onEvent("SWARM_RESPAWNED", "自动换干净新窗接力「\(AXHelper.normalizeText(entry.info.title, maxLength: 16))」", nil)
+                            } else {
+                                Logger.log("SWARM-WARN", "⚠️ 非 Swarm 会话自动开新窗失败: \(note)")
+                                let fallback = PendingReviewItem(
+                                    key: "bluedot_wait:\(entry.info.id)",
+                                    timestamp: Date(),
+                                    conversationId: entry.info.id,
+                                    conversationTitle: entry.info.title,
+                                    toolName: "策略封禁(待一键接力)",
+                                    tier: "SWARM-Poisoned",
+                                    reason: "已提取交接提示词，可一键开新窗或复制 (\(AXHelper.normalizeText(note, maxLength: 48)))",
+                                    isErrorAlert: true,
+                                    handoffPrompt: prompt,
+                                    handoffProjectPath: standaloneProject
+                                )
+                                onEvent("ALERT", "策略封禁待接力: \(AXHelper.normalizeText(entry.info.title, maxLength: 20))", fallback)
+                            }
+                        }
+                        self.scheduleReturnIfNeeded(
+                            alreadyOpen: alreadyOpen,
+                            config: config,
+                            prevId: currentOpenId,
+                            prevTitle: currentOpenTitle,
+                            targetId: entry.info.id,
+                            onScheduleReturn: onScheduleReturn
+                        )
+                        return
+                    }
                 }
                 let review = PendingReviewItem(
                     key: "bluedot_wait:\(entry.info.id)",
@@ -1243,7 +1383,9 @@ final class SwarmAutoResumeCoordinator {
                     toolName: verdict.source == "poisoned_guard" ? "策略封禁(已拉黑)" : "蓝点会话需确认",
                     tier: verdict.source == "poisoned_guard" ? "SWARM-Poisoned" : "BlueDot-WaitHuman",
                     reason: "[\(verdict.source)] \(verdict.reason)",
-                    isErrorAlert: true
+                    isErrorAlert: true,
+                    handoffPrompt: standalonePrompt,
+                    handoffProjectPath: standaloneProject
                 )
                 onEvent("ALERT", "蓝点需人工: \(AXHelper.normalizeText(entry.info.title, maxLength: 20))", review)
 
@@ -1379,5 +1521,223 @@ final class SwarmAutoResumeCoordinator {
             return t.count >= 8 && wanted.hasPrefix(t)
         }
         return prefixHits.count == 1 ? prefixHits.first : nil
+    }
+}
+
+// ============================================================================
+// MARK: - 干净新窗交接启动器（供 SwarmCoordinator 与 MenuBarController 共用）
+// ============================================================================
+
+enum CleanWindowHandoffLauncher {
+    static func resolveLaunchCliScriptPath() -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path as NSString
+        let candidates = [
+            "/opt/homebrew/lib/gemini-mcp/swarm_mcp/src/launch_cli.js",
+            "/usr/local/lib/gemini-mcp/swarm_mcp/src/launch_cli.js",
+            home.appendingPathComponent(".local/lib/gemini-mcp/swarm_mcp/src/launch_cli.js")
+        ]
+        return candidates.first { fm.fileExists(atPath: $0) }
+    }
+
+    static func launchSwarmHandover(
+        boardProject: String,
+        swarmName: String,
+        workerName: String?,
+        taskId: Int,
+        focus: String?,
+        releaseHandover: Bool,
+        dryRun: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let nodeCandidates = ["/usr/local/bin/node", "/opt/homebrew/bin/node"]
+            guard let nodeBin = nodeCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                completion(false, "node_not_found")
+                return
+            }
+            guard let scriptPath = resolveLaunchCliScriptPath() else {
+                completion(false, "launch_cli_not_found")
+                return
+            }
+            var args: [String] = [
+                scriptPath,
+                "1",
+                boardProject,
+                "--swarm", swarmName,
+                "--task", String(taskId),
+                "--cli",
+                "--no-return"
+            ]
+            if let wn = workerName, !wn.isEmpty {
+                args.append(contentsOf: ["--names", wn])
+            }
+            if let f = focus, !f.isEmpty {
+                args.append(contentsOf: ["--focus", String(f.prefix(1200))])
+            }
+            if releaseHandover {
+                args.append("--release-handover")
+            }
+            if dryRun {
+                args.append("--dry-run")
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: nodeBin)
+            proc.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            proc.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            let termSem = DispatchSemaphore(value: 0)
+            proc.terminationHandler = { _ in termSem.signal() }
+            do {
+                try proc.run()
+            } catch {
+                completion(false, error.localizedDescription)
+                return
+            }
+
+            let ioLock = NSLock()
+            var outData = Data()
+            var errData = Data()
+            let ioGroup = DispatchGroup()
+            ioGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let d = outPipe.fileHandleForReading.readDataToEndOfFile()
+                ioLock.lock(); outData = d; ioLock.unlock(); ioGroup.leave()
+            }
+            ioGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let d = errPipe.fileHandleForReading.readDataToEndOfFile()
+                ioLock.lock(); errData = d; ioLock.unlock(); ioGroup.leave()
+            }
+
+            if termSem.wait(timeout: .now() + 90.0) == .timedOut {
+                proc.terminate()
+                _ = ioGroup.wait(timeout: .now() + 1.5)
+                completion(false, "timeout_90s")
+                return
+            }
+            _ = ioGroup.wait(timeout: .now() + 2.0)
+            ioLock.lock()
+            let outStr = String(data: outData, encoding: .utf8) ?? ""
+            let errStr = String(data: errData, encoding: .utf8) ?? ""
+            ioLock.unlock()
+            let ok = (proc.terminationStatus == 0)
+            let detail = AXHelper.normalizeText(ok ? outStr : (!errStr.isEmpty ? errStr : outStr), maxLength: 180)
+            completion(ok, detail.isEmpty ? (ok ? "ok" : "exit=\(proc.terminationStatus)") : detail)
+        }
+    }
+
+    static func launchStandalonePrompt(
+        name: String,
+        prompt: String,
+        projectPath: String?,
+        dryRun: Bool,
+        ignoreKeyboardGuard: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let binPath = BrandDefaults.launcherBinaryPath
+            guard FileManager.default.isExecutableFile(atPath: binPath) else {
+                completion(false, "launcher_binary_missing")
+                return
+            }
+            var payload: [String: Any] = [
+                "workers": [["name": name, "prompt": prompt]],
+                "autoSend": true,
+                "autoRename": false,
+                "requireTaskMode": true,
+                "returnToPreviousChat": false,
+                "ignoreKeyboardGuard": ignoreKeyboardGuard,
+                "dryRun": dryRun
+            ]
+            if let pp = projectPath?.trimmingCharacters(in: .whitespacesAndNewlines), !pp.isEmpty {
+                let expanded = SecurityPolicy.expandAndNormalizePath(pp)
+                let repoDir: String = {
+                    if let range = expanded.range(of: "/.swarm/worktrees/") {
+                        return String(expanded[..<range.lowerBound])
+                    }
+                    return expanded
+                }()
+                if !repoDir.isEmpty {
+                    payload["projectPath"] = repoDir
+                    payload["projectBasename"] = (repoDir as NSString).lastPathComponent
+                }
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+                completion(false, "json_encode_failed")
+                return
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: binPath)
+            proc.arguments = ["--launch"]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            env["SWARM_STUCK_KEYCODES"] = AXHelper.stuckKeyCodesCSV()
+            if ignoreKeyboardGuard { env["SWARM_IGNORE_KEYBOARD_GUARD"] = "1" }
+            proc.environment = env
+
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            let sem = DispatchSemaphore(value: 0)
+            proc.terminationHandler = { _ in sem.signal() }
+            do {
+                try proc.run()
+            } catch {
+                completion(false, error.localizedDescription)
+                return
+            }
+
+            let ioLock = NSLock()
+            var outData = Data()
+            var errData = Data()
+            let ioGroup = DispatchGroup()
+            ioGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let d = outPipe.fileHandleForReading.readDataToEndOfFile()
+                ioLock.lock(); outData = d; ioLock.unlock(); ioGroup.leave()
+            }
+            ioGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let d = errPipe.fileHandleForReading.readDataToEndOfFile()
+                ioLock.lock(); errData = d; ioLock.unlock(); ioGroup.leave()
+            }
+            do {
+                try inPipe.fileHandleForWriting.write(contentsOf: data)
+            } catch {}
+            try? inPipe.fileHandleForWriting.close()
+
+            if sem.wait(timeout: .now() + 60.0) == .timedOut {
+                proc.terminate()
+                _ = ioGroup.wait(timeout: .now() + 1.5)
+                completion(false, "launcher_timeout")
+                return
+            }
+            _ = ioGroup.wait(timeout: .now() + 2.0)
+            ioLock.lock()
+            let outStr = String(data: outData, encoding: .utf8) ?? ""
+            let errStr = String(data: errData, encoding: .utf8) ?? ""
+            ioLock.unlock()
+            if let obj = try? JSONSerialization.jsonObject(with: Data(outStr.utf8)) as? [String: Any],
+               let ok = obj["ok"] as? Bool {
+                let msg = (obj["message"] as? String) ?? (obj["code"] as? String) ?? (ok ? "ok" : "failed")
+                completion(ok, msg)
+                return
+            }
+            completion(proc.terminationStatus == 0, AXHelper.normalizeText(!errStr.isEmpty ? errStr : outStr, maxLength: 160))
+        }
     }
 }

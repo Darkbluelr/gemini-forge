@@ -75,14 +75,46 @@ function initTempGitRepo(name, extraFiles = {}) {
   return { dir, branch };
 }
 
+const claimedTokens = new Map();
+
+function flagVal(args, name) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === `--${name}` && i + 1 < args.length) return args[i + 1];
+    if (args[i].startsWith(`--${name}=`)) return args[i].slice(name.length + 3);
+  }
+  return "";
+}
+
 async function ctl(args, stdinText = null) {
+  const cmd = args[0];
+  const finalArgs = [...args];
+  const hasExplicitToken = finalArgs.some((a) => a === "--claim-token" || a.startsWith("--claim-token=") || a === "--token" || a.startsWith("--token="));
+  const proj = flagVal(finalArgs, "project");
+  const sw = flagVal(finalArgs, "swarm") || "default";
+  const ag = flagVal(finalArgs, "agent");
+  const tid = flagVal(finalArgs, "task") || flagVal(finalArgs, "id");
+  if (!hasExplicitToken && ["lock", "unlock", "progress", "done", "update"].includes(cmd)) {
+    const tok = claimedTokens.get(`${proj}|${sw}|${ag}|${tid}`) || (!tid ? claimedTokens.get(`${proj}|${sw}|${ag}|*`) : null);
+    if (tok) finalArgs.push("--claim-token", tok);
+  }
   let out = "";
   let err = "";
-  const code = await runSwarmCtl(args, {
+  const code = await runSwarmCtl(finalArgs, {
     stdout: { write: (s) => { out += s; } },
     stderr: { write: (s) => { err += s; } },
     stdinText,
   });
+  if (cmd === "claim" && code === 0) {
+    const mTok = out.match(/ClaimToken\s*:\s*([a-f0-9]+)/i);
+    const mTask = out.match(/TASK #(\d+)/);
+    if (mTok && mTask) {
+      claimedTokens.set(`${proj}|${sw}|${ag}|${mTask[1]}`, mTok[1]);
+      claimedTokens.set(`${proj}|${sw}|${ag}|*`, mTok[1]);
+    }
+  } else if ((cmd === "done" || cmd === "update") && code === 0 && tid) {
+    claimedTokens.delete(`${proj}|${sw}|${ag}|${tid}`);
+    claimedTokens.delete(`${proj}|${sw}|${ag}|*`);
+  }
   return { code, out, err };
 }
 
@@ -560,11 +592,14 @@ try {
         env: { ...process.env, SWARM_MCP_HOME: path.join(tmp, ".swarm-mcp") },
       });
 
+    const wt1Tok = claimedTokens.get(`${dir}|cwd-demo|w1|1`);
+    assert.ok(wt1Tok, "claim must have issued a ClaimToken for cwd-demo #1");
     const lockAbs = runFromWt([
       "lock",
       "--swarm", "cwd-demo",
       "--agent", "w1",
       "--task", "1",
+      "--claim-token", wt1Tok,
       path.join(wt1, "src", "foo.py"),
       ".swarm/worktrees/t1/src/bar.py",
     ]);

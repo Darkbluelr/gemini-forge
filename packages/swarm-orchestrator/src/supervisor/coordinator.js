@@ -15,7 +15,7 @@ import { SupervisorCaseStore, boardKey } from "./case_store.js";
 import { AxBridgeClient } from "./ax_client.js";
 import { matchSidebarForAssignee } from "./sidebar_matcher.js";
 import * as boardPolicy from "./board_policy.js";
-import { decideInterruptedTask as decideInterruptedTaskImpl } from "./task_diagnostics.js";
+import { buildHandoverFocusBrief, decideInterruptedTask as decideInterruptedTaskImpl } from "./task_diagnostics.js";
 import {
   launchHandoverWorker,
   releaseTaskForHandover,
@@ -87,6 +87,7 @@ export class SwarmSupervisor {
     this._activeOpPromise = null;
     this.stoppedFirstSeen = new Map();
     this.missingStreaks = new Map();
+    this.deepScrollCooldowns = new Map();
     this.boardCooldowns = new Map();
     this.lastScanAt = null;
     this.lastError = null;
@@ -145,6 +146,9 @@ export class SwarmSupervisor {
     }
     for (const k of this.missingStreaks.keys()) {
       if (!activeTrackKeys.has(k)) this.missingStreaks.delete(k);
+    }
+    for (const k of this.deepScrollCooldowns.keys()) {
+      if (!activeTrackKeys.has(k)) this.deepScrollCooldowns.delete(k);
     }
     for (const [k, until] of this.boardCooldowns.entries()) {
       if (!activeBoardKeys.has(k) || (typeof until === "number" && until <= nowMs)) {
@@ -427,11 +431,22 @@ export class SwarmSupervisor {
         return r;
       }
       if (actionType === "handover_new_window") {
+        let richBrief = card.handoffBrief ? String(card.handoffBrief).trim() : "";
+        if (!richBrief && card.taskId != null && card.swarm) {
+          try {
+            const stStore = await this.openStoreFn(card.swarm, card.project || null);
+            const st = await stStore.view();
+            const matchedTask = (st?.tasks || []).find((t) => t.id === card.taskId);
+            if (matchedTask) {
+              richBrief = buildHandoverFocusBrief({ task: matchedTask, reason: card.summary });
+            }
+          } catch {}
+        }
         const res = await this._launchHandoverWorker({
           project: card.project,
           swarm: card.swarm,
           taskId: card.taskId,
-          handoffBrief: `接管原受阻/中毒任务 #${card.taskId || ""}：${card.summary}`,
+          handoffBrief: richBrief || `接管原受阻/中毒任务 #${card.taskId || ""}：${card.summary}`,
           reason: "人工点击卡片触发换新窗接管",
           sidebarEntries: this.lastSidebarEntries || [],
           ignoreKeyboardGuard: true,
@@ -841,10 +856,15 @@ export class SwarmSupervisor {
       if (st.finishedAt) return false;
       if (c.taskId != null) {
         const task = (st.tasks || []).find((t) => t.id === c.taskId);
-        if (!task || task.status !== "in_progress") return false;
-        // If another fresh worker has already taken over this task, auto-clear the old assignee's stale card!
-        if (c.assignee && task.assignee && String(task.assignee).toLowerCase() !== String(c.assignee).toLowerCase()) {
-          return false;
+        const keyStr = String(c.dedupKey || "");
+        if (keyStr.startsWith("handover_queued:")) {
+          if (!task || task.status !== "todo" || Boolean(task.assignee)) return false;
+        } else {
+          if (!task || task.status !== "in_progress") return false;
+          // If another fresh worker has already taken over this task, auto-clear the old assignee's stale card!
+          if (c.assignee && task.assignee && String(task.assignee).toLowerCase() !== String(c.assignee).toLowerCase()) {
+            return false;
+          }
         }
       }
       if (sidebarEntries && c.assignee) {

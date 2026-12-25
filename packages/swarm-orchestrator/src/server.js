@@ -315,6 +315,7 @@ export function snapshot(state, live = null) {
       waitingOnDeps: t.status === "todo" && !depsDone(state, t),
       result: t.result,
       review: t.review || null,
+      handover: t.handover || null,
       files: t.files || [],
       notes: t.notes,
       createdAt: t.createdAt,

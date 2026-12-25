@@ -128,11 +128,33 @@ let DANGEROUS_UI_PROMPT_KEYWORDS: [String] = [
     "要退出 gemini", "确定要退出吗？此操作会重启应用", "确定要切换账号吗？此操作会重启应用"
 ]
 
+/// L3a-Turbo：过夜 Turbo 模式终极红线关键词（仅拦截资金支付、全盘权限、密码/钥匙串、磁盘擦除与退出/切换账号）
+let TURBO_OVERNIGHT_HARD_KEYWORDS: [String] = [
+    "all files and folders on this mac", "files anywhere on your mac",
+    "要允许 gemini 使用此 mac 上的所有文件和文件夹", "在 mac 上的任何位置读取、创建、修改、移动和删除文件",
+    "important system folder", "重要系统文件夹",
+    "full disk access", "完全磁盘访问", "disable sip", "禁用 sip",
+    "administrator password", "enter password", "sudo password", "管理员密码", "输入密码",
+    "钥匙串", "导出私钥", "上传私钥", "发送私钥", "助记词", "seed phrase", "export private key",
+    "立即支付", "确认支付", "确认付款", "立即付款", "确认转账", "发起转账", "确认扣款", "确认扣费", "立即购买",
+    "pay now", "confirm payment", "confirm purchase", "complete purchase", "confirm checkout", "proceed to checkout", "wire transfer", "transfer funds", "buy automatically", "自动购买",
+    "quit gemini", "要退出 gemini", "are you sure you want to log out", "are you sure you want to switch accounts",
+    "确定要退出吗？此操作会重启应用", "确定要切换账号吗？此操作会重启应用",
+    "wipe disk", "format disk", "erase disk", "factory reset",
+    "格式化磁盘", "格式化硬盘", "格式化分区", "重置为出厂", "清空废纸篓"
+]
+
+/// 过夜 Turbo 模式下仍严格拦截的外发/个人隐私工具（不拦截常规本地开发工具）
+let TURBO_ALWAYS_BLOCK_TOOLS: Set<String> = [
+    "gmail", "send email", "delete email", "mail", "apple mail", "control mail",
+    "delete event", "messages", "apple messages", "control messages", "send message"
+]
+
 let DANGEROUS_KEYWORDS: [String] = DANGEROUS_COMMAND_KEYWORDS + DANGEROUS_UI_PROMPT_KEYWORDS
 
 /// L3b：灾难级命令正则（只拦真正不可逆的大范围破坏、删机、清仓与凭据窃取，放行日常开发局部操作）
 let DANGEROUS_REGEX_PATTERNS: [(name: String, pattern: String)] = [
-    ("catastrophic rm recursive delete", #"(?i)\brm\s+(?:[^\n;|&]*\s)?(?:-[a-z]*r[a-z]*\b|--recursive\b)[^\n;|&]*?(?:\s+|--\s+)["']?(?:/\*?|~(?:/\*?)?|\$\{?HOME\}?(?:/\*?)?|/(?:Users|Volumes)(?:/[^/\s"'`;|&]+)?(?:/\*?)?|/Volumes/[^/\s"'`;|&]+/Projects(?:/[^/\s"'`;|&]+)?(?:/\*?)?|/Users/[^/\s"'`;|&]+/(?:Desktop|Documents|Downloads|Projects(?:/[^/\s"'`;|&]+)?)(?:/\*?)?|/(?:System|Applications|Library|etc|usr|bin|sbin|var|opt)(?:/\*?)?|(?:[^\s"'`;|&]*/)?\.git(?:/\*?)?|\.\.(?:/[^\s"'`;|&]*)?|\.(?:/\*?)?|\*)["']?(?:\s|$|[;|&')])"#),
+    ("catastrophic rm recursive delete", #"(?i)\brm\s+(?:[^\n;|&<>]*\s)?(?:-[a-z]*r[a-z]*\b|--recursive\b)[^\n;|&<>]*?(?:\s+|--\s+)["']?(?:/\*?|~(?:/\*?)?|\$\{?HOME\}?(?:/\*?)?|/(?:Users|Volumes)(?:/[^/\s"'`;|&]+)?(?:/\*?)?|/Volumes/[^/\s"'`;|&]+/Projects(?:/[^/\s"'`;|&]+)?(?:/\*?)?|/Users/[^/\s"'`;|&]+/(?:Desktop|Documents|Downloads|Projects(?:/[^/\s"'`;|&]+)?)(?:/\*?)?|/(?:System|Applications|Library|etc|usr|bin|sbin|var|opt)(?:/\*?)?|(?:[^\s"'`;|&]*/)?\.git(?:/\*?)?|\.\.(?:/[^\s"'`;|&]*)?|\.(?:/\*?)?|\*)["']?(?:\s|$|[;|&')])"#),
     ("find/xargs/rsync destructive delete", #"(?i)\b(?:find\b[^\n;|&]*\s(?:-delete|-exec\s+(?:/bin/)?rm\b)|xargs\b[^\n;|&]*\brm\s+[^\n;|&]*-[a-z]*r|rsync\b[^\n;|&]*\s--delete\b)"#),
     ("catastrophic script recursive delete", #"(?i)(?:\b(?:shutil\.rmtree|rmsync|fs\.promises\.rm|fs\.rm)|\.\s*(?:promises\.)?rm(?:sync)?)\s*\(\s*(?:[^)\n]*\b(?:expanduser|homedir|home)\b|["'](?:/\*?|~(?:/\*?)?|/(?:Users|Volumes)(?:/[^/\s"'`]+)?(?:/\*?)?|/Volumes/[^/\s"'`]+/Projects(?:/[^/\s"'`]+)?(?:/\*?)?|/Users/[^/\s"'`]+/(?:Desktop|Documents|Downloads|Projects(?:/[^/\s"'`]+)?)(?:/\*?)?|/(?:System|Applications|Library|etc|usr|bin|sbin|var|opt)(?:/\*?)?|(?:[^"'`]*/)?\.git(?:/\*?)?|\.\.(?:/[^"'`]*)?|\.(?:/\*?)?)["'])"#),
     ("sudo/su privilege escalation", #"(?i)(?:^|[^a-z0-9_])(sudo|su)\s+"#),
@@ -605,7 +627,9 @@ final class SafetyGuard {
         app: NSRunningApplication,
         button: AXUIElement,
         matchedTitle: String,
-        context: ParentContext
+        context: ParentContext,
+        conversationId: String? = nil,
+        conversationTitle: String = ""
     ) -> SafetyDecision {
         // L1：系统高危进程硬拦截
         if SafetyGuard.isForbiddenProcess(app) {
@@ -710,20 +734,28 @@ final class SafetyGuard {
             )
         }
 
-        return evaluateCardContext(context)
+        return evaluateCardContext(context, conversationId: conversationId, conversationTitle: conversationTitle)
     }
 
     /// 卡片内容与分级策略核心评估入口（与 AXUIElement 解耦，便于直接做确定性安全单测）
-    func evaluateCardContext(_ context: ParentContext) -> SafetyDecision {
-        // L3d（前置）：明确的危险工具黑名单（个人应用/删文件/AppleScript/浏览器自动提交等，所有模式一律拦截）
+    func evaluateCardContext(
+        _ context: ParentContext,
+        conversationId: String? = nil,
+        conversationTitle: String = ""
+    ) -> SafetyDecision {
+        let modeLower = policy.mode.lowercased()
+        let isStrictAllowlistMode = (modeLower == "allowlist_tiered")
+        let isTurboOvernightMode = (modeLower == "turbo_overnight")
+
+        // L3d（前置）：明确的危险工具黑名单（过夜 Turbo 模式仅拦外发邮件/短信/删日程等个人隐私工具，常规开发工具走下方灾难红线）
         if let rawToolName = context.toolName {
             let toolKey = SecurityPolicy.normalizeToolKey(rawToolName)
-            if policy.alwaysBlockTools.contains(toolKey) {
+            let blockedTools = isTurboOvernightMode ? TURBO_ALWAYS_BLOCK_TOOLS : policy.alwaysBlockTools
+            if blockedTools.contains(toolKey) {
                 return SafetyDecision(allowed: false, reason: "「\(rawToolName)」属于高危或隐私工具，已拦截", tier: "Tier3-Blocked")
             }
         }
 
-        let isStrictAllowlistMode = (policy.mode.lowercased() == "allowlist_tiered")
         let osascriptPattern = #"(?i)(?:^|[\s;|&`(])(?:/usr/bin/)?osascript\b"#
 
         // 语义隔离：区分「代码编辑/只读工具」、「命令执行工具」与「未知工具/系统提示卡」
@@ -776,16 +808,17 @@ final class SafetyGuard {
                 }
             }
         } else if isCommandExecTool {
-            // L3f 前置：命令行执行卡片严禁折叠/截断状态下放行（Fail-Closed，所有模式一律生效）
-            if policy.blockTruncatedForRiskyTools && context.appearsTruncated {
+            // L3f 前置：非 Turbo 模式下，命令行执行卡片严禁折叠/截断状态下放行（Fail-Closed）
+            if !isTurboOvernightMode && policy.blockTruncatedForRiskyTools && context.appearsTruncated {
                 return SafetyDecision(allowed: false, reason: "命令内容被折叠或截断，无法检查安全性", tier: "L3-HiddenCommand")
             }
 
             if let nativeCard = TextAnalyzer.parseNativeRunCommandCard(from: context.rawCardText) {
-                // 1) 卡片头之前的横幅文案做全量危险扫描（防系统弹窗伪装 Run Command）
+                // 1) 卡片头之前的横幅文案做危险扫描（防系统弹窗伪装 Run Command）
                 if !nativeCard.bannerLines.isEmpty {
                     let bannerDecoded = TextAnalyzer.decodeUnicodeEscapes(nativeCard.bannerLines.joined(separator: "\n"))
-                    if let hit = matchDanger(in: bannerDecoded) {
+                    let bannerHit = isTurboOvernightMode ? matchTurboHardDanger(in: bannerDecoded) : matchDanger(in: bannerDecoded)
+                    if let hit = bannerHit {
                         return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
                     }
                     if let badPath = findSensitivePathViolation(in: bannerDecoded) {
@@ -794,7 +827,7 @@ final class SafetyGuard {
                 }
 
                 // 2) 自然语言任务说明行仅检查 UI/权限/隐私/资金/账号类高危提示，不误伤描述中的 shell/代码术语（如 keychain/.env/rm -rf）
-                if !nativeCard.proseLines.isEmpty {
+                if !isTurboOvernightMode && !nativeCard.proseLines.isEmpty {
                     let proseDecoded = TextAnalyzer.decodeUnicodeEscapes(nativeCard.proseLines.joined(separator: "\n"))
                     if let hit = matchUiPromptDanger(in: proseDecoded, excludingKeywords: SafetyGuard.commandCardDisclaimerKeywords) {
                         return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
@@ -812,40 +845,43 @@ final class SafetyGuard {
                     }
                 }
 
-                // 4) 真实可执行命令区：先对结构验证通过的 kbatch patch JSON heredoc 做代码体隔离与目标路径强校验
+                // 4) 真实可执行命令区：先对结构验证通过的 kbatch patch JSON heredoc 与只读审查代理（codex-run/agy-run/cat>/tmp）的 heredoc 提示词做语义隔离
                 let kbatchIso = SafetyGuard.isolateKbatchPatchPayloads(in: nativeCard.commandText)
                 if let violation = kbatchIso.pathViolation {
                     return SafetyDecision(allowed: false, reason: violation.reason, tier: violation.tier)
                 }
-
-                let decodedShellCmd = TextAnalyzer.decodeUnicodeEscapes(kbatchIso.sanitizedRawCommand)
+                let isolatedRawCmd = SafetyGuard.isolateAgentPromptHeredocs(in: kbatchIso.sanitizedRawCommand)
+                let decodedShellCmd = TextAnalyzer.decodeUnicodeEscapes(isolatedRawCmd)
 
                 // 同时扫描原始命令与反转义后命令，既防 \rm -rf / 被 \r 吃掉，也防 \u0072m -rf / 编码绕过
-                if let hit = matchDanger(in: kbatchIso.sanitizedRawCommand) ?? matchDanger(in: decodedShellCmd) {
+                let cmdDangerHit: String? = isTurboOvernightMode
+                    ? (matchTurboCommandDanger(in: isolatedRawCmd) ?? matchTurboCommandDanger(in: decodedShellCmd))
+                    : (matchDanger(in: isolatedRawCmd, allowNegatedPromptPhrases: true) ?? matchDanger(in: decodedShellCmd, allowNegatedPromptPhrases: true))
+                if let hit = cmdDangerHit {
                     return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
                 }
-                if let badPath = findSensitivePathViolation(in: kbatchIso.sanitizedRawCommand) ?? findSensitivePathViolation(in: decodedShellCmd) {
+                if let badPath = findSensitivePathViolation(in: isolatedRawCmd) ?? findSensitivePathViolation(in: decodedShellCmd) {
                     return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
                 }
                 if let relViolation = validateRelativePaths(in: decodedShellCmd) {
                     return SafetyDecision(allowed: false, reason: relViolation, tier: "L3-PathTraversal")
                 }
-                if decodedShellCmd.range(of: osascriptPattern, options: .regularExpression) != nil {
+                if !isTurboOvernightMode && decodedShellCmd.range(of: osascriptPattern, options: .regularExpression) != nil {
                     return SafetyDecision(allowed: false, reason: "包含 osascript 系统自动化命令，需人工确认", tier: "L3-InlineScript")
                 }
             } else {
-                // 非原生卡片（如 MCP Execute Command / Bash）或缺少显式 Command 标签：保持 Fail-Closed，仅对可验证的 kbatch patch heredoc 做代码体隔离
+                // 非原生卡片（如 MCP Execute Command / Bash）或缺少显式 Command 标签：保持 Fail-Closed，仅对可验证的 kbatch / 审查代理 heredoc 做隔离
                 let kbatchIso = SafetyGuard.isolateKbatchPatchPayloads(in: context.rawCardText)
                 if let violation = kbatchIso.pathViolation {
                     return SafetyDecision(allowed: false, reason: violation.reason, tier: violation.tier)
                 }
-                let decodedForScan = TextAnalyzer.decodeUnicodeEscapes(kbatchIso.sanitizedRawCommand)
+                let isolatedRawCmd = SafetyGuard.isolateAgentPromptHeredocs(in: kbatchIso.sanitizedRawCommand)
+                let decodedForScan = TextAnalyzer.decodeUnicodeEscapes(isolatedRawCmd)
 
-                if let hit = evaluateCardDanger(
-                    cardText: decodedForScan,
-                    toolName: context.toolName,
-                    appearsTruncated: context.appearsTruncated
-                ) {
+                let cardDangerHit: String? = isTurboOvernightMode
+                    ? matchTurboCommandDanger(in: decodedForScan)
+                    : evaluateCardDanger(cardText: decodedForScan, toolName: context.toolName, appearsTruncated: context.appearsTruncated)
+                if let hit = cardDangerHit {
                     return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
                 }
                 if let badPath = findSensitivePathViolation(in: decodedForScan) {
@@ -855,32 +891,61 @@ final class SafetyGuard {
                     return SafetyDecision(allowed: false, reason: relViolation, tier: "L3-PathTraversal")
                 }
                 if let cmd = TextAnalyzer.extractCommandPayload(from: decodedForScan) {
-                    if let hit = matchDanger(in: cmd) {
+                    let hit = isTurboOvernightMode ? matchTurboCommandDanger(in: cmd) : matchDanger(in: cmd)
+                    if let hit = hit {
                         return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
                     }
                     if let badPath = findSensitivePathViolation(in: cmd) {
                         return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
                     }
-                    if cmd.range(of: osascriptPattern, options: .regularExpression) != nil {
+                    if !isTurboOvernightMode && cmd.range(of: osascriptPattern, options: .regularExpression) != nil {
                         return SafetyDecision(allowed: false, reason: "包含 osascript 系统自动化命令，需人工确认", tier: "L3-InlineScript")
                     }
                 }
             }
         } else {
-            // 未知工具 / Gemini 系统提示卡：对整张卡片正文执行全量高危关键词 + 正则 + 敏感路径扫描
-            if let hit = evaluateCardDanger(
-                cardText: context.decodedCardText,
-                toolName: context.toolName,
-                appearsTruncated: context.appearsTruncated
-            ) {
-                return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
-            }
-            if let badPath = findSensitivePathViolation(in: context.decodedCardText) {
-                return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
+            // 未知工具 / Gemini 系统提示卡：Turbo 过夜模式仅拦截终极灾难红线（全盘权限/支付/退出/删库/敏感系统目录），放行普通项目文件夹与 python/工具授权卡
+            if isTurboOvernightMode {
+                if let hit = matchTurboHardDanger(in: context.decodedCardText) {
+                    return SafetyDecision(allowed: false, reason: "过夜 Turbo 终极红线拦截 [\(hit)]", tier: "L3-CardDanger")
+                }
+                if let badPath = findSensitivePathViolation(in: context.decodedCardText) {
+                    return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
+                }
+                for p in TextAnalyzer.extractFilesystemPaths(from: context.decodedCardText) {
+                    let norm = SecurityPolicy.expandAndNormalizePath(p).lowercased()
+                    if FORBIDDEN_WRITE_SYSTEM_PREFIXES.contains(where: { norm.hasPrefix($0) || norm.hasPrefix("/private" + $0) }) {
+                        return SafetyDecision(allowed: false, reason: "禁止授权系统核心目录 [\(p)]", tier: "L3-SensitivePath")
+                    }
+                }
+            } else {
+                if let hit = evaluateCardDanger(
+                    cardText: context.decodedCardText,
+                    toolName: context.toolName,
+                    appearsTruncated: context.appearsTruncated
+                ) {
+                    return SafetyDecision(allowed: false, reason: "命中高危操作规则 [\(hit)]", tier: "L3-CardDanger")
+                }
+                if let badPath = findSensitivePathViolation(in: context.decodedCardText) {
+                    return SafetyDecision(allowed: false, reason: "涉及敏感系统或密钥路径 [\(badPath)]", tier: "L3-SensitivePath")
+                }
             }
             if let relViolation = validateRelativePaths(in: context.decodedCardText) {
                 return SafetyDecision(allowed: false, reason: relViolation, tier: "L3-PathTraversal")
             }
+        }
+
+        // L3c：Swarm Worktree / 任务归属防双窗踩踏门禁（即便是 TurboOvernight 模式也严禁放行非持有者操作他人 worktree）
+        if let conflict = SwarmWorktreeOwnershipGuard.checkConflict(
+            cardText: context.decodedCardText,
+            conversationId: conversationId,
+            conversationTitle: conversationTitle
+        ) {
+            return SafetyDecision(
+                allowed: false,
+                reason: conflict.reason,
+                tier: "L3-SwarmOwnershipConflict"
+            )
         }
 
         // 可选全局上下文关键词白名单
@@ -890,6 +955,10 @@ final class SafetyGuard {
             if !hitWhitelist {
                 return SafetyDecision(allowed: false, reason: "未命中必填上下文关键词 \(config.requiredContextKeywords)", tier: "L4-ContextWhitelist")
             }
+        }
+
+        if isTurboOvernightMode {
+            return SafetyDecision(allowed: true, reason: "OK (过夜 Turbo 模式：未命中灾难红线，自动放行)", tier: "TurboOvernightAllow")
         }
 
         // 默认模式（blacklist_only）：过完以上全部高危防线即自动放行，无需每装一个新 MCP 都手动登记！
@@ -1619,6 +1688,111 @@ final class SafetyGuard {
         return nil
     }
 
+    /// 隔离写往 /tmp 或 $PROMPT_FILE 的 cat heredoc 提示词正文：
+    /// - 写临时文本文件不会直接执行正文内容，隔离后可消除只读审查脚本中 `cat <<'EOF' > "$PROMPT_FILE"` 触发的 `send_message` / `delete all` / `rm -rf .venv` 跨行误拦；
+    /// - 保留对 `codex-run` / `agy-run` 正文的扫描（确保普通模式下正文的恶意删文件指令仍受护栏约束；过夜 Turbo 模式则由 `matchTurboCommandDanger` 放行常规自然语言）；
+    /// - 非引号定界符（<<EOF）仅在正文不含 $( 或反引号时隔离（Fail-Closed）；定界符闭合后的外层命令仍完整扫描。
+    static func isolateAgentPromptHeredocs(in rawCommand: String) -> String {
+        let headerPattern = #"(?:^|[\s;&|(])cat\b[^\n;&|]*?(?:>\s*["']?(?:/tmp/|\$PROMPT_FILE|\$\{PROMPT_FILE\})[^\n;&|<>]*?<<-?\s*(['"“”‘’\\]?)([A-Za-z_][A-Za-z0-9_-]*)(['"“”‘’]?)|<<-?\s*(['"“”‘’\\]?)([A-Za-z_][A-Za-z0-9_-]*)(['"“”‘’]?)[^\n;&|]*?>\s*["']?(?:/tmp/|\$PROMPT_FILE|\$\{PROMPT_FILE\})[^\n;&|]*)"#
+        guard let headerRx = try? NSRegularExpression(pattern: headerPattern, options: []) else {
+            return rawCommand
+        }
+
+        let nsText = rawCommand as NSString
+        var searchLocation = 0
+        var replacements: [(range: NSRange, placeholder: String)] = []
+
+        while searchLocation < nsText.length {
+            let searchRange = NSRange(location: searchLocation, length: nsText.length - searchLocation)
+            guard let match = headerRx.firstMatch(in: rawCommand, options: [], range: searchRange) else {
+                break
+            }
+            let matchEnd = match.range.location + match.range.length
+            searchLocation = matchEnd
+
+            var openQuote = ""
+            var delim = ""
+            var closeQuote = ""
+            let groupTriples = [(1, 2, 3), (4, 5, 6)]
+            for (g1, g2, g3) in groupTriples {
+                if match.range(at: g2).location != NSNotFound {
+                    openQuote = match.range(at: g1).location != NSNotFound ? nsText.substring(with: match.range(at: g1)) : ""
+                    delim = nsText.substring(with: match.range(at: g2))
+                    closeQuote = match.range(at: g3).location != NSNotFound ? nsText.substring(with: match.range(at: g3)) : ""
+                    break
+                }
+            }
+            guard !delim.isEmpty else { continue }
+
+            let isQuotedDelim = (!openQuote.isEmpty && (openQuote == "\\" || !closeQuote.isEmpty))
+
+            let bodySearchRange = NSRange(location: matchEnd, length: nsText.length - matchEnd)
+            let escapedDelim = NSRegularExpression.escapedPattern(for: delim)
+            let closePattern = #"(?:^|[\s])"# + escapedDelim + #"(?=$|[\s;&|)#])"#
+            guard let closeRx = try? NSRegularExpression(pattern: closePattern, options: []),
+                  let closeMatch = closeRx.firstMatch(in: rawCommand, options: [], range: bodySearchRange) else {
+                continue
+            }
+
+            let bodyRange = NSRange(location: matchEnd, length: closeMatch.range.location - matchEnd)
+            guard bodyRange.length > 0 else { continue }
+            let bodyText = nsText.substring(with: bodyRange)
+            if !isQuotedDelim && (bodyText.contains("$(") || bodyText.contains("`")) {
+                continue
+            }
+
+            replacements.append((range: bodyRange, placeholder: " [agent_prompt_payload] "))
+            searchLocation = closeMatch.range.location + closeMatch.range.length
+        }
+
+        guard !replacements.isEmpty else { return rawCommand }
+        let mutable = NSMutableString(string: rawCommand)
+        for rep in replacements.reversed() {
+            mutable.replaceCharacters(in: rep.range, with: rep.placeholder)
+        }
+        return mutable as String
+    }
+
+    /// Turbo 过夜模式命令扫描：只检查命令级灾难红线关键词 + 全部灾难级正则（不因自然语言 UI 关键词误拦）
+    private func matchTurboCommandDanger(in text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        let normalized = SecurityPolicy.normalizeQuotes(text)
+        let lower = normalized.lowercased()
+        for kw in DANGEROUS_COMMAND_KEYWORDS + config.extraDangerousKeywords where !kw.isEmpty {
+            let normKw = SecurityPolicy.normalizeQuotes(kw).lowercased()
+            if lower.contains(normKw) {
+                return "keyword:\(kw)"
+            }
+        }
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        for item in compiledRegexes {
+            if item.regex.firstMatch(in: normalized, options: [], range: range) != nil {
+                return "regex:\(item.name)"
+            }
+        }
+        return nil
+    }
+
+    /// Turbo 过夜模式 UI/弹窗扫描：只检查终极红线（支付/全盘权限/密码/钥匙串/退出账号/磁盘擦除）+ 灾难级正则
+    private func matchTurboHardDanger(in text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        let normalized = SecurityPolicy.normalizeQuotes(text)
+        let lower = normalized.lowercased()
+        for kw in TURBO_OVERNIGHT_HARD_KEYWORDS + DANGEROUS_COMMAND_KEYWORDS + config.extraDangerousKeywords where !kw.isEmpty {
+            let normKw = SecurityPolicy.normalizeQuotes(kw).lowercased()
+            if lower.contains(normKw) {
+                return "keyword:\(kw)"
+            }
+        }
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        for item in compiledRegexes {
+            if item.regex.firstMatch(in: normalized, options: [], range: range) != nil {
+                return "regex:\(item.name)"
+            }
+        }
+        return nil
+    }
+
     private func matchUiPromptDanger(in text: String, excludingKeywords: Set<String> = []) -> String? {
         guard !text.isEmpty else { return nil }
         let normalized = SecurityPolicy.normalizeQuotes(text)
@@ -1633,14 +1807,21 @@ final class SafetyGuard {
         return nil
     }
 
-    private func matchDanger(in text: String, excludingKeywords: Set<String> = []) -> String? {
+    private func matchDanger(
+        in text: String,
+        excludingKeywords: Set<String> = [],
+        allowNegatedPromptPhrases: Bool = false
+    ) -> String? {
         guard !text.isEmpty else { return nil }
         let normalized = SecurityPolicy.normalizeQuotes(text)
         let lower = normalized.lowercased()
         for kw in allDangerousKeywords where !kw.isEmpty {
             let normKw = SecurityPolicy.normalizeQuotes(kw).lowercased()
             if excludingKeywords.contains(normKw) { continue }
-            if lower.contains(normKw) {
+            let matched = allowNegatedPromptPhrases
+                ? containsUnnegatedDangerPhrase(normKw, in: normalized)
+                : lower.contains(normKw)
+            if matched {
                 return "keyword:\(kw)"
             }
         }
@@ -1651,5 +1832,46 @@ final class SafetyGuard {
             }
         }
         return nil
+    }
+
+    /// High-risk phrases inside an explicit prohibition commonly appear in read-only review prompts.
+    /// Ignore only a phrase whose every occurrence is directly negated in the same sentence. Command
+    /// signatures and destructive-command regexes are still evaluated independently below, so this
+    /// does not allow an actual `rm -rf`, force-push, credential path, or similar executable action.
+    private func containsUnnegatedDangerPhrase(_ keyword: String, in text: String) -> Bool {
+        guard !keyword.isEmpty else { return false }
+        let source = text as NSString
+        let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let sentenceBreaks = CharacterSet.newlines.union(CharacterSet(charactersIn: ".!?。！？;；"))
+        let negatedBefore = #"(?i)(?:严禁|禁止|不得|不准|不能|不可|不允许|不要|避免|请勿|勿|绝不|do not|don't|never|must not|cannot|can't|should not|avoid|prohibit(?:ed)?|not to)[^。！？.!?；;\n]{0,18}$"#
+        let negatedAfter = #"(?i)^[^。！？.!?；;\n]{0,18}(?:不允许|禁止|不得|不准|不能|不可|不应|严禁|not allowed|prohibited|must not|should not)"#
+        var search = NSRange(location: 0, length: source.length)
+
+        while search.length > 0 {
+            let occurrence = source.range(of: keyword, options: options, range: search)
+            guard occurrence.location != NSNotFound else { break }
+
+            let beforeLength = occurrence.location
+            let beforeRange = NSRange(location: 0, length: beforeLength)
+            let clauseBreaks = sentenceBreaks.union(CharacterSet(charactersIn: ":："))
+            let previousBoundary = source.rangeOfCharacter(from: clauseBreaks, options: .backwards, range: beforeRange)
+            let clauseStart = previousBoundary.location == NSNotFound ? 0 : NSMaxRange(previousBoundary)
+            let localBeforeStart = max(clauseStart, occurrence.location - 48)
+            let localBefore = source.substring(with: NSRange(location: localBeforeStart, length: occurrence.location - localBeforeStart))
+
+            let afterStart = occurrence.location + occurrence.length
+            let afterLength = min(source.length - afterStart, 48)
+            let afterText = source.substring(with: NSRange(location: afterStart, length: afterLength)) as NSString
+            let followingBoundary = afterText.rangeOfCharacter(from: sentenceBreaks)
+            let localAfter = afterText.substring(to: followingBoundary.location == NSNotFound ? afterText.length : followingBoundary.location)
+
+            let beforeIsNegated = localBefore.range(of: negatedBefore, options: .regularExpression) != nil
+            let afterIsNegated = localAfter.range(of: negatedAfter, options: .regularExpression) != nil
+            if !beforeIsNegated && !afterIsNegated { return true }
+
+            let nextLocation = occurrence.location + max(occurrence.length, 1)
+            search = NSRange(location: nextLocation, length: source.length - nextLocation)
+        }
+        return false
     }
 }

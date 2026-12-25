@@ -269,6 +269,7 @@ gemini-forge/
 ### 3. `packages/ax-bridge`（`GeminiAXBridge.app`）
 
 - 基于 macOS `AXUIElement` / `AXObserver` / `AXPress` 的原生后台服务，不移动鼠标、不抢占焦点，并自动排除 `.appex` 等后台扩展进程，确保始终仅挂载常规主应用窗口；
+- 对瞬时 AXPress 失败执行有界重试，暂时未识别到按钮的红旗会话会在 45 秒后复检；安全拦截和无响应卡片仍保持暂停与告警；
 - 内置高危安全黑名单与 `BridgeSafetyGuard`，支持 `blacklist_only` / `strict` 双模式热切换；
 - 仅监听 `127.0.0.1:56433`（`~/.swarm-mcp/ax-bridge.token` Bearer 鉴权），提供 `/health`、0ms 内存缓存 `/sidebar`、`/inspect-chat`、`/reply-chat` 与 TCC 代理 `/launch-workers`。
 

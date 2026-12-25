@@ -470,7 +470,7 @@ enum SwarmChatInspector {
             composerDraftEmpty: composerDraftEmpty,
             sendButton: sendButton,
             lastUserMessage: String(lastUserMessage.suffix(600)),
-            lastAssistantReply: String(lastAssistantReply.suffix(2000)),
+            lastAssistantReply: String(lastAssistantReply.suffix(3600)),
             errorBanner: errorBanner
         )
     }

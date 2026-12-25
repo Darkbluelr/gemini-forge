@@ -221,16 +221,48 @@ enum SwarmSidebarScanner {
         return result
     }
 
-    /// 直接读取 AXOutline 的完整 AXChildren（包含滚出可视区的已物化会话行）
+    /// 非滚动读取 AXOutline 全部已索引行（优先 kAXRowsAttribute，无需拖动 AXScrollBar 即可覆盖屏幕外 60-120 个会话）
+    static func readOutlineRowsNonScrolling(
+        outline: AXUIElement,
+        scrollPosition: Double?,
+        maxRows: Int = 120,
+        skipRowBoxes: Set<AXElementBox>? = nil,
+        isCancelled: () -> Bool = { false }
+    ) -> [DeepSidebarEntry] {
+        let selectedRows = Set(AXHelper.elementsAttr(outline, kAXSelectedRowsAttribute).map { AXElementBox(element: $0) })
+        let axRows = AXHelper.elementsAttr(outline, kAXRowsAttribute)
+        let rows = !axRows.isEmpty ? axRows : AXHelper.elementsAttr(outline, kAXChildrenAttribute)
+        return extractEntriesFromRows(
+            rows,
+            selectedRows: selectedRows,
+            scrollPosition: scrollPosition,
+            clipToFrame: nil,
+            maxRows: maxRows,
+            skipRowBoxes: skipRowBoxes,
+            isCancelled: isCancelled
+        )
+    }
+
+    /// 读取 AXOutline 的会话行（preferVisibleRowsOnly=true 时优先 kAXVisibleRowsAttribute，避免触发 SwiftUI List 离屏物化导致侧边栏抖动）
     static func readOutlineEntries(
         outline: AXUIElement,
         scrollPosition: Double?,
         maxRows: Int = 64,
         skipRowBoxes: Set<AXElementBox>? = nil,
+        preferVisibleRowsOnly: Bool = false,
         isCancelled: () -> Bool = { false }
     ) -> [DeepSidebarEntry] {
+        if !preferVisibleRowsOnly {
+            return readOutlineRowsNonScrolling(
+                outline: outline,
+                scrollPosition: scrollPosition,
+                maxRows: maxRows,
+                skipRowBoxes: skipRowBoxes,
+                isCancelled: isCancelled
+            )
+        }
         let selectedRows = Set(AXHelper.elementsAttr(outline, kAXSelectedRowsAttribute).map { AXElementBox(element: $0) })
-        let rows = AXHelper.elementsAttr(outline, kAXChildrenAttribute)
+        let rows = AXHelper.outlineRowsPreferVisible(outline).rows
         return extractEntriesFromRows(
             rows,
             selectedRows: selectedRows,
@@ -308,16 +340,16 @@ enum SwarmSidebarScanner {
         return entryLow == targetTitleLower || entryLow.hasPrefix(targetTitleLower) || targetTitleLower.hasPrefix(entryLow)
     }
 
-    /// 采集侧边栏会话列表：
-    /// - allowScroll=false：优先在最顶部 (0.0) 读取已物化会话（若 ensureStartAtTop=true 且当前滚动条不在顶部，先归顶到 0.0 再从上往下看）
-    /// - allowScroll=true：严格从最顶部 (0.0) 起按约 0.6 屏重叠步进逐段下滚，绝不跳页；
-    ///   - 若指定了 targetConversationId / targetTitle：命中目标即刻停滚并恢复原滚动位；未命中前绝不因当前页无蓝点而早停！
-    ///   - 未指定目标时：一旦当前页后半页已无蓝点/进行中/红旗即刻早停并恢复原滚动位置
+    /// 采集侧边栏会话列表（零乱滚原则）：
+    /// - allowScroll=false：仅读取当前可视视口内的会话行（kAXVisibleRowsAttribute），绝不拖动 AXScrollBar。
+    /// - allowScroll=true：优先通过非滚动 `kAXRowsAttribute` 直接读取全部已索引行（最多 120 行，0 次 AXScrollBar 拖动）；
+    ///   仅当 `allowProgrammaticScroll=true` 且 `kAXRowsAttribute` 确实未暴露离屏行（如虚拟化列表）且用户完全空闲时，才执行有界温和滚扫并恢复原位。
     static func collectAllEntries(
         in windows: [AXUIElement],
         fallbackEntries: [(info: SidebarConversationInfo, element: AXUIElement)],
         allowScroll: Bool,
         ensureStartAtTop: Bool = false,
+        allowProgrammaticScroll: Bool = false,
         targetConversationId: String? = nil,
         targetTitle: String? = nil,
         isCancelled: () -> Bool,
@@ -360,55 +392,57 @@ enum SwarmSidebarScanner {
             return merged.contains { matchesTargetEntry($0, targetId: cleanTargetId, targetTitleLower: cleanTargetTitle) }
         }
 
+        // 无滚动模式：始终仅读当前可视行（绝不再强行归顶到 0.0 抢用户的滚动位置）
         if !allowScroll {
-            var effectivePos = origPos
-            if ensureStartAtTop, let sb = scrollBar, let startPos = origPos, startPos > 0.02,
-               !isCancelled(), !isUserInteracting() {
-                if setScrollValue(sb, to: 0.0) {
-                    usleep(150_000)
-                    effectivePos = 0.0
-                }
-            }
-            // 先按最顶部可视区与 AXOutline 自上而下读取，确保顶部最新会话始终排最前
-            let visRes = readVisibleOutlineEntriesWithRowBoxes(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: effectivePos, isCancelled: isCancelled)
+            let visRes = readVisibleOutlineEntriesWithRowBoxes(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: origPos, isCancelled: isCancelled)
             merge(visRes.entries)
-            merge(readOutlineEntries(outline: outline, scrollPosition: effectivePos, maxRows: hasTarget ? 120 : 64, skipRowBoxes: visRes.rowBoxes, isCancelled: isCancelled))
-            if effectivePos == origPos {
-                merge(fallbackEntries.map { DeepSidebarEntry(info: $0.info, element: $0.element, scrollPosition: effectivePos) })
+            if visRes.entries.isEmpty || (hasTarget && !foundRequestedTarget()) {
+                merge(readOutlineRowsNonScrolling(outline: outline, scrollPosition: origPos, maxRows: hasTarget ? 120 : 64, skipRowBoxes: visRes.rowBoxes, isCancelled: isCancelled))
             }
+            merge(fallbackEntries.map { DeepSidebarEntry(info: $0.info, element: $0.element, scrollPosition: origPos) })
             return (merged, scrollBar, origPos, nil)
         }
 
-        // allowScroll=true：严格从顶部 (0.0) 开始，逐半屏/0.7屏温和下探，绝不跳页、绝不盲拉到底
+        // allowScroll=true 优先路径：零滚动直读 AXVisibleRows + kAXRowsAttribute（实测原生 Gemini AXOutline 已直接暴露全量 70~120 行）
+        let nonScrollVis = readVisibleOutlineEntriesWithRowBoxes(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: origPos, isCancelled: isCancelled)
+        merge(nonScrollVis.entries)
+        let nonScrollAll = readOutlineRowsNonScrolling(outline: outline, scrollPosition: origPos, maxRows: 120, skipRowBoxes: nonScrollVis.rowBoxes, isCancelled: isCancelled)
+        merge(nonScrollAll)
+        if hasTarget && foundRequestedTarget() {
+            return (merged, scrollBar, origPos, origPos)
+        }
+        // 若 kAXRowsAttribute 已读出屏幕外离屏行，或未显式授权拖动滚动条，立刻零滚动返回（根治左边栏乱滚！）
+        let exposedOffscreenViaAXRows = !nonScrollAll.isEmpty
+        if exposedOffscreenViaAXRows || !allowProgrammaticScroll || isCancelled() || isUserInteracting() {
+            return (merged, scrollBar, origPos, origPos)
+        }
+
+        // 极端回退（仅当控件完全不暴露离屏 AXRows 且显式开启 allowProgrammaticScroll 且用户空闲）：有界温和滚扫（最多 6 步）并必恢复原位
         var stoppedEarlyAt: Double? = nil
         if let sb = scrollBar, let startPos = origPos {
             var didScroll = false
             var pos = 0.0
-            if startPos > 0.02 {
+            if ensureStartAtTop && startPos > 0.02 && !isCancelled() && !isUserInteracting() {
                 if setScrollValue(sb, to: 0.0) {
                     didScroll = true
                     usleep(150_000)
                 }
+            } else {
+                pos = startPos
             }
 
-            let topVisRes = readVisibleOutlineEntriesWithRowBoxes(outline: outline, scrollAreaFrame: scrollAreaFrame, scrollPosition: 0.0, isCancelled: isCancelled)
-            let topVisible = topVisRes.entries
-            let topAll = readOutlineEntries(outline: outline, scrollPosition: 0.0, maxRows: 120, skipRowBoxes: topVisRes.rowBoxes, isCancelled: isCancelled)
-            merge(topVisible)
-            merge(topAll)
-
-            var step = computeSafeScrollStep(scrollBar: sb, visibleCount: topVisible.count, totalCount: topAll.count)
-            var prevVisibleIds = Set(topVisible.map { $0.info.id })
+            var step = computeSafeScrollStep(scrollBar: sb, visibleCount: nonScrollVis.entries.count, totalCount: merged.count)
+            var prevVisibleIds = Set(nonScrollVis.entries.map { $0.info.id })
             var staleSteps = 0
 
             if hasTarget && foundRequestedTarget() {
-                stoppedEarlyAt = 0.0
-            } else if !hasTarget && shouldStopScrollingDown(visibleEntries: topVisible) {
-                stoppedEarlyAt = 0.0
+                stoppedEarlyAt = pos
+            } else if !hasTarget && shouldStopScrollingDown(visibleEntries: nonScrollVis.entries) {
+                stoppedEarlyAt = pos
             } else {
                 var stepIndex = 0
                 var retryCount = 0
-                while pos < 0.99 && stepIndex < 18 {
+                while pos < 0.99 && stepIndex < 6 {
                     if isCancelled() || isUserInteracting() { break }
                     let candidatePos = min(1.0, pos + step)
                     guard setScrollValue(sb, to: candidatePos) else { break }
@@ -420,9 +454,7 @@ enum SwarmSidebarScanner {
                     let vis = visRes.entries
                     let curVisIds = Set(vis.map { $0.info.id })
 
-                    // 自适应重叠校验：若本步与上一页 0 重叠（说明超长列表导致一步滚过了超过 1 页），立刻将步进减半回退重采；
-                    // 若本次已经恰好命中搜索目标则直接合并返回，否则消耗独立 retryCount（上限 6），不浪费 18 步主步数预算！
-                    if !prevVisibleIds.isEmpty && !curVisIds.isEmpty && prevVisibleIds.isDisjoint(with: curVisIds) && step > 0.008 && retryCount < 6 {
+                    if !prevVisibleIds.isEmpty && !curVisIds.isEmpty && prevVisibleIds.isDisjoint(with: curVisIds) && step > 0.008 && retryCount < 4 {
                         if hasTarget && vis.contains(where: { matchesTargetEntry($0, targetId: cleanTargetId, targetTitleLower: cleanTargetTitle) }) {
                             _ = merge(vis)
                             stoppedEarlyAt = candidatePos
@@ -438,7 +470,6 @@ enum SwarmSidebarScanner {
                     let movedView = (curVisIds != prevVisibleIds)
                     prevVisibleIds = curVisIds
                     _ = merge(vis)
-                    _ = merge(readOutlineEntries(outline: outline, scrollPosition: pos, maxRows: 120, skipRowBoxes: visRes.rowBoxes, isCancelled: isCancelled))
                     if !movedView {
                         staleSteps += 1
                     } else {
@@ -465,17 +496,17 @@ enum SwarmSidebarScanner {
                 _ = setScrollValue(sb, to: startPos)
             }
         } else {
-            merge(readOutlineEntries(outline: outline, scrollPosition: origPos, maxRows: hasTarget ? 120 : 64, isCancelled: isCancelled))
             merge(fallbackEntries.map { DeepSidebarEntry(info: $0.info, element: $0.element, scrollPosition: origPos) })
         }
 
         return (merged, scrollBar, origPos, stoppedEarlyAt)
     }
 
-    /// 激活指定侧边栏会话：若因滚出视口导致首次 AXPress 失败，自动滚至对应位置刷新句柄后再点
+    /// 激活指定侧边栏会话：优先直接对 AXRows 句柄执行 AXPress，其次刷新非滚动句柄重试；绝不无故拖动侧边栏滚动条
     static func activateEntry(
         _ entry: DeepSidebarEntry,
         scrollBar: AXUIElement?,
+        allowProgrammaticScroll: Bool = false,
         windowsProvider: @escaping () -> [AXUIElement],
         findLiveSidebarButton: (String, String) -> AXUIElement?
     ) -> Bool {
@@ -485,21 +516,27 @@ enum SwarmSidebarScanner {
         if AXHelper.activateSidebarItem(entry.element, expectedTitle: entry.info.title, windowTitlesProvider: winTitleProvider) == .success {
             return true
         }
-        if let sb = scrollBar, let pos = entry.scrollPosition {
-            _ = setScrollValue(sb, to: pos)
-            usleep(160_000)
-            let liveWins = windowsProvider()
-            if let containers = findSidebarContainers(in: liveWins) {
-                let fresh = readOutlineEntries(outline: containers.outline, scrollPosition: pos)
-                if let hit = fresh.first(where: { $0.info.id == entry.info.id }),
-                   AXHelper.activateSidebarItem(hit.element, expectedTitle: entry.info.title, windowTitlesProvider: winTitleProvider) == .success {
-                    return true
-                }
-            }
-        }
         if let liveBtn = findLiveSidebarButton(entry.info.id, entry.info.title.lowercased()),
            AXHelper.activateSidebarItem(liveBtn, expectedTitle: entry.info.title, windowTitlesProvider: winTitleProvider) == .success {
             return true
+        }
+        if allowProgrammaticScroll, let sb = scrollBar, let pos = entry.scrollPosition {
+            let origPos = currentScrollValue(sb)
+            _ = setScrollValue(sb, to: pos)
+            usleep(160_000)
+            let liveWins = windowsProvider()
+            var activated = false
+            if let containers = findSidebarContainers(in: liveWins) {
+                let fresh = readOutlineEntries(outline: containers.outline, scrollPosition: pos, preferVisibleRowsOnly: true)
+                if let hit = fresh.first(where: { $0.info.id == entry.info.id }),
+                   AXHelper.activateSidebarItem(hit.element, expectedTitle: entry.info.title, windowTitlesProvider: winTitleProvider) == .success {
+                    activated = true
+                }
+            }
+            if !activated, let orig = origPos {
+                _ = setScrollValue(sb, to: orig)
+            }
+            if activated { return true }
         }
         return false
     }

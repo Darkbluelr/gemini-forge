@@ -64,8 +64,11 @@ export {
 export {
   buildCallbackRecoveryReply,
   buildDoneOrContinueNudge,
+  buildHandoverFocusBrief,
   deterministicTaskFallback,
+  extractStructuredHandoff,
   hardPreFilterChat,
+  isCheckpointHandoverTask,
   isStepCapHandoffBlocked,
   isSubagentCallbackChannelDrop,
   looksLikeFinalReport,

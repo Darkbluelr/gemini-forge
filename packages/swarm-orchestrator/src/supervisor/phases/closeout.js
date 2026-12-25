@@ -160,7 +160,11 @@ export async function wakeManagerForBoard(
       ops.lastManagerWakeFingerprint = wakeFp;
       ops.managerNames = [...new Set([...(ops.managerNames || []), mgrName])];
       ops.spawnedNames = [...(ops.spawnedNames || []), mgrName];
-      if (convId) ops.conversationIdByAgent[mgrName] = convId;
+      if (convId) {
+        ops.conversationIdByAgent[mgrName] = convId;
+        ops.conversationBoundAtByAgent = ops.conversationBoundAtByAgent || {};
+        ops.conversationBoundAtByAgent[mgrName] = doneAt;
+      }
       ops.pendingLaunches = [...(ops.pendingLaunches || []), { name: mgrName, at: doneAt, conversationId: convId, role: "manager" }];
       ctx.store.writeBoardOps(proj, sw, ops);
       recordRecentReservations(proj, sw, [mgrName]);
@@ -187,7 +191,11 @@ export async function wakeManagerForBoard(
         const convId = res.results?.[0]?.conversationId || null;
         ops.managerNames = [...new Set([...(ops.managerNames || []), mgrName])];
         ops.spawnedNames = [...(ops.spawnedNames || []), mgrName];
-        if (convId) ops.conversationIdByAgent[mgrName] = convId;
+        if (convId) {
+          ops.conversationIdByAgent[mgrName] = convId;
+          ops.conversationBoundAtByAgent = ops.conversationBoundAtByAgent || {};
+          ops.conversationBoundAtByAgent[mgrName] = failAt;
+        }
         ops.pendingLaunches = [
           ...(ops.pendingLaunches || []),
           { name: mgrName, at: failAt, conversationId: convId, role: "manager", status: "timeout_uncertain" },

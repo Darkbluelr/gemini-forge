@@ -220,7 +220,7 @@
   "sidebar_switch_cooldown_ms": 5000,
   "stale_alert_minutes": 10,
   "swarm_auto_resume": {
-    "auto_scroll_sidebar": true,
+    "auto_scroll_sidebar": false,
     "cooldown_per_task_sec": 180,
     "default_reply_text": "继续",
     "enabled": false,

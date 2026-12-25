@@ -237,7 +237,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(header)
 
         let isStrictMode = (config.policy.mode == "allowlist_tiered")
-        let policyLabel = isStrictMode ? "严格安全模式" : "全自动模式"
+        let isTurboMode = (config.policy.mode == "turbo_overnight")
+        let policyLabel = isStrictMode ? "严格安全模式" : (isTurboMode ? "🌙 过夜 Turbo 模式" : "全自动模式")
+        let effectiveRpm = isTurboMode ? max(config.policy.maxClicksPerMinute, 40) : config.policy.maxClicksPerMinute
         let delaySuffix: String = {
             guard config.humanDelayMaxMs > 0 else { return "" }
             let lo = Double(config.humanDelayMinMs) / 1000.0
@@ -246,7 +248,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let hiStr = hi.rounded() == hi ? "\(Int(hi))" : String(format: "%.1f", hi)
             return " · 延迟 \(loStr)-\(hiStr)s"
         }()
-        let modeLine = NSMenuItem(title: "    模式：\(policyLabel)\(delaySuffix) · 限流 \(config.policy.maxClicksPerMinute)/分", action: nil, keyEquivalent: "")
+        let modeLine = NSMenuItem(title: "    模式：\(policyLabel)\(delaySuffix) · 限流 \(effectiveRpm)/分", action: nil, keyEquivalent: "")
         modeLine.isEnabled = false
         menu.addItem(modeLine)
 
@@ -329,6 +331,18 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 jump.representedObject = item
                 sub.addItem(jump)
 
+                if let hp = item.handoffPrompt, !hp.isEmpty {
+                    let launchClean = NSMenuItem(title: "🚀 开干净新窗接力", action: #selector(launchHandoverFromReview(_:)), keyEquivalent: "")
+                    launchClean.target = self
+                    launchClean.representedObject = item
+                    sub.addItem(launchClean)
+
+                    let copyPrompt = NSMenuItem(title: "📋 复制交接提示词", action: #selector(copyHandoffPromptFromReview(_:)), keyEquivalent: "")
+                    copyPrompt.target = self
+                    copyPrompt.representedObject = item
+                    sub.addItem(copyPrompt)
+                }
+
                 if let tn = item.toolName,
                    !item.isErrorAlert,
                    item.tier == "L4-UnknownTool",
@@ -385,7 +399,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keyEquivalent: "1"
         )
         autoModeItem.target = self
-        autoModeItem.state = !isStrictMode ? .on : .off
+        autoModeItem.state = (!isStrictMode && !isTurboMode) ? .on : .off
         autoModeItem.toolTip = "拦截高危命令、敏感路径与权限扩大提示，其余自动放行"
         menu.addItem(autoModeItem)
 
@@ -398,6 +412,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         strictModeItem.state = isStrictMode ? .on : .off
         strictModeItem.toolTip = "仅自动放行已信任工具与安全命令，未登记工具需人工确认"
         menu.addItem(strictModeItem)
+
+        let turboModeItem = NSMenuItem(
+            title: "🌙 过夜 Turbo 模式",
+            action: #selector(selectTurboOvernightMode),
+            keyEquivalent: "3"
+        )
+        turboModeItem.target = self
+        turboModeItem.state = isTurboMode ? .on : .off
+        turboModeItem.toolTip = "夜间无人值守：自动放行项目文件夹/应用授权与常规开发工具，仅拦截删机/删库/支付/全盘权限/外发邮件等终极红线"
+        menu.addItem(turboModeItem)
 
         // 审批节奏与限流预设子菜单
         let paceMenuItem = NSMenuItem(title: "审批节奏与限流", action: nil, keyEquivalent: "")
@@ -704,6 +728,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applySecurityMode("allowlist_tiered", label: "严格安全模式")
     }
 
+    @objc private func selectTurboOvernightMode() {
+        applySecurityMode("turbo_overnight", label: "🌙 过夜 Turbo 模式")
+    }
+
     private func applySecurityMode(_ mode: String, label: String) {
         guard config.policy.mode != mode else { return }
         config.policyConfig.mode = mode
@@ -1002,6 +1030,46 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func jumpToReviewItem(_ sender: NSMenuItem) {
         guard let item = sender.representedObject as? PendingReviewItem else { return }
         monitor.focusConversation(conversationId: item.conversationId, conversationTitle: item.conversationTitle)
+    }
+
+    @objc private func copyHandoffPromptFromReview(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? PendingReviewItem,
+              let prompt = item.handoffPrompt, !prompt.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(prompt, forType: .string)
+        Logger.log("HANDOFF", "📋 已复制「\(item.conversationTitle)」的干净新窗交接提示词至剪贴板 (\(prompt.count) 字)")
+        stats.lastEventSummary = "已复制交接提示词"
+        updateStatusIcon()
+    }
+
+    @objc private func launchHandoverFromReview(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? PendingReviewItem,
+              let prompt = item.handoffPrompt, !prompt.isEmpty else { return }
+        Logger.log("HANDOFF", "🚀 人工一键触发干净新窗接力：「\(item.conversationTitle)」")
+        stats.lastEventSummary = "正在开新窗接力..."
+        updateStatusIcon()
+        CleanWindowHandoffLauncher.launchStandalonePrompt(
+            name: "handoff-\(AXHelper.normalizeText(item.conversationTitle, maxLength: 18))",
+            prompt: prompt,
+            projectPath: item.handoffProjectPath,
+            dryRun: config.dryRun,
+            ignoreKeyboardGuard: true
+        ) { [weak self] ok, note in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if ok {
+                    self.pendingReviews.removeAll { $0.key == item.key }
+                    self.stats.swarmRespawnedCount += 1
+                    self.stats.lastEventSummary = "已开干净新窗接力"
+                    Logger.log("HANDOFF", "✅ 一键开干净新窗接力成功: \(note)")
+                } else {
+                    self.stats.lastEventSummary = "开新窗失败(可点复制)"
+                    Logger.log("SWARM-WARN", "⚠️ 一键开干净新窗接力失败: \(note)")
+                }
+                self.updateStatusIcon()
+            }
+        }
     }
 
     @objc private func whitelistToolFromReview(_ sender: NSMenuItem) {

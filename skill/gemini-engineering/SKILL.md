@@ -129,4 +129,26 @@ Execute non-trivial coding tasks as a 5-phase loop with **severity-based backtra
   - As Manager: derive a concise task name as `--swarm "<name>"`, run `swarmctl join --project "<abs_path>" --swarm "<name>" --agent manager --role manager --goal "..."`, save shared contracts via `swarmctl note-set`, and batch-create disjoint tasks (with `depends_on` for waves) in ONE `swarmctl create` JSON call.
   - **Worker turn contract**: When working a swarm task, the LAST action of every turn must be `swarmctl done --task <id> ...` (or `--status blocked` with the real reason) and you must see the `[SWARM_DONE]` receipt. Never end a turn with only a summary report, and never leave "run `swarmctl status` to confirm" as the next step.
   - **HARD STOP-ON-IDLE (0 quota burn)**: Immediately end your turn after creating tasks (or whenever `swarmctl claim` returns `[SWARM_IDLE]` / `NEXT_RUNNABLE=0`). Tell the user the exact board name and Wave 1 count so they can launch the wave on `http://127.0.0.1:56432`. NEVER loop, sleep, or poll.
+  - **Policy-Deny / Context-Cap Automated Handoff Protocol**: If `POLICY_DECISION_DENY` (`3p_tool_sybill_policy`) blocks tool execution or context compression hits the single-session cap:
+    1. Immediately STOP retrying the blocked tool.
+    2. On a Swarm board, if `swarmctl` can still run, checkpoint via `swarmctl done --project "<abs_path>" --swarm "<name>" --agent "<agent>" --task <id> --status todo --summary "【检查点接力】触发 POLICY_DECISION_DENY / 上下文触顶。已完成：...；worktree/commit：...；review_session：...；剩余与下一步：..."` (NEVER mark `--status blocked` for policy/step-cap handoffs!).
+    3. ALWAYS end your reply with a compact delimited handoff block at the very bottom so `SwarmSupervisor` / `GeminiAXBridge` can automatically extract it and open a clean new window (or let the user 1-click copy/launch it):
+       - Swarm task:
+         ```text
+         <<<SWARM_HANDOFF>>>
+         task: #<id>
+         worktree: <worktree_path_or_repo_root>
+         review_session: <external_review_session_or_job_id_or_none>
+         completed: <verified progress & gate exit codes>
+         next: <exact next command(s) & closeout condition for the fresh window>
+         <<<END_SWARM_HANDOFF>>>
+         ```
+       - Standalone non-Swarm chat:
+         ```text
+         <<<HANDOFF_PROMPT>>>
+         project: <repo_path>
+         completed: <verified progress & modified files>
+         next: <exact self-contained prompt/commands for the fresh clean window to finish>
+         <<<END_HANDOFF_PROMPT>>>
+         ```
 </subagent_and_cloud_boundary>

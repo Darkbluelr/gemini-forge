@@ -96,30 +96,291 @@ function matchBannerHardStop(errorBanner) {
   return null;
 }
 
+function hasPolicyTokenInText(text) {
+  const s = String(text || "");
+  if (!s) return false;
+  return (
+    /(?<![a-z0-9_])(?:3p_tool_sybill_policy|policy_decision_deny)(?![a-z0-9_])/i.test(s) ||
+    (/\bsybill\b/i.test(s) && /\bdeny\b/i.test(s)) ||
+    (/永久拦截/.test(s) && /(?:run_command|client:|工具|命令)/i.test(s))
+  );
+}
+
+function hasOperationalPolicyRefusal(text) {
+  const s = String(text || "");
+  if (!s) return false;
+  return /(?:policy check failed|for policy:\s*3p_tool_sybill_policy|策略(?:误判|误拦|拦截)|被(?:策略)?(?:拒绝|拦截)|无法(?:写|写入|执行|调用|运行|继续)|永久拦截|退出接力|交接|已释放锁|释放锁|停靠[^\n。]{0,12}检查点|触发[^\n。]{0,24}(?:限制|拦截|误拦|策略|policy_decision_deny)|tool[^\n。]{0,24}(?:denied|blocked|refused))/i.test(s);
+}
+
+function hasActiveHandoverCueInTail(tail) {
+  const s = String(tail || "");
+  if (!s) return false;
+  if (/<<<\s*(?:SWARM_HANDOFF|HANDOFF_PROMPT)\s*>>>/i.test(s)) return true;
+  const hasCue =
+    /(?:干净新窗口接力|新窗口接力(?:指令)?|等待(?:干净)?新窗|请换(?:干净)?新窗|换(?:一个)?(?:干净)?新窗|接力指令|交接提示词|交接记录|退出接力|\[SWARM_TODO\]|--status\s+todo|已退回\s*todo|已释放[^\n。]{0,12}锁|待新窗口接力)/i.test(s);
+  if (!hasCue) return false;
+  // Guard: if the tail explicitly declares task finished without handover, treat as done rather than poisoned.
+  const closedDone =
+    /\[SWARM_DONE\]/i.test(s) &&
+    !/(?:干净新窗口接力|新窗口接力|等待(?:干净)?新窗|请换(?:干净)?新窗|\[SWARM_TODO\]|--status\s+todo)/i.test(s);
+  return !closedDone;
+}
+
 function hasGenuinePolicyDenyInReply(lastAssistantReply) {
   const raw = String(lastAssistantReply || "");
   if (!raw.trim()) return false;
   const prose = stripFencedCodeBlocks(raw);
-  // Inspect only the tail (~700 chars) so earlier discussion of a policy bug never poisons a completed turn
-  const tail = prose.slice(-700);
+  // Inspect tail (~900 chars) first for direct policy-deny refusals
+  const tail = prose.slice(-900);
   if (!tail.trim()) return false;
 
-  // Enforce identifier boundaries so test names like `test_policy_decision_deny` never trigger
-  const hasPolicyToken =
-    /(?<![a-z0-9_])(?:3p_tool_sybill_policy|policy_decision_deny)(?![a-z0-9_])/i.test(tail) ||
-    (/\bsybill\b/i.test(tail) && /\bdeny\b/i.test(tail)) ||
-    (/永久拦截/.test(tail) && /(?:run_command|client:)/i.test(tail));
-  if (!hasPolicyToken) return false;
+  const isPassingTestOrFixSummary = (segment) =>
+    /(?:tests?\s+passed|vitest|pytest|assert\.|回归测试|用例通过|单测通过|修复了[^\n。]{0,30}(?:误判|拦截|过滤))/i.test(segment) &&
+    !/(?:policy check failed|无法(?:写|写入|执行|调用|继续)|被(?:策略)?(?:拒绝|拦截)|退出接力|已释放锁|释放锁|永久拦截|干净新窗口接力|等待(?:干净)?新窗|\[SWARM_TODO\]|<<<\s*(?:SWARM_HANDOFF|HANDOFF_PROMPT)\s*>>>)/i.test(segment);
 
-  const hasOperationalRefusal =
-    /(?:policy check failed|for policy:\s*3p_tool_sybill_policy|策略(?:误判|误拦|拦截)|被(?:策略)?(?:拒绝|拦截)|无法(?:写|写入|执行|调用|运行|继续)|永久拦截|退出接力|交接|已释放锁|释放锁|停靠[^\n。]{0,12}检查点|触发[^\n。]{0,20}(?:限制|拦截|策略|policy_decision_deny)|tool[^\n。]{0,24}(?:denied|blocked|refused))/i.test(tail);
-  if (!hasOperationalRefusal) return false;
+  if (hasPolicyTokenInText(tail) && hasOperationalPolicyRefusal(tail)) {
+    return !isPassingTestOrFixSummary(tail);
+  }
 
-  const isPassingTestOrFixSummary =
-    /(?:tests?\s+passed|vitest|pytest|assert\.|回归测试|用例通过|单测通过|修复了[^\n。]{0,30}(?:误判|拦截|过滤))/i.test(tail) &&
-    !/(?:policy check failed|无法(?:写|写入|执行|调用|继续)|被(?:策略)?(?:拒绝|拦截)|退出接力|已释放锁|释放锁|永久拦截)/i.test(tail);
+  // Long handoff replies often state `POLICY_DECISION_DENY` in the opening summary (>900 chars before the end),
+  // followed by a multi-item progress recap and a "干净新窗口接力指令" / <<<SWARM_HANDOFF>>> block at the tail.
+  // Require BOTH an opening policy-refusal AND an active handover cue in the tail so historical mentions
+  // in completed coding reports ("背景：之前遇到过 POLICY_DECISION_DENY ... 全部测试 exit 0，已结单") never false-trigger.
+  const head = prose.slice(0, 600);
+  if (
+    hasPolicyTokenInText(head) &&
+    hasOperationalPolicyRefusal(head) &&
+    hasActiveHandoverCueInTail(tail) &&
+    !isPassingTestOrFixSummary(tail)
+  ) {
+    return true;
+  }
 
-  return !isPassingTestOrFixSummary;
+  // Explicit structured handoff block referencing policy deny anywhere in the block itself
+  const blockMatch = raw.match(/<<<\s*(?:SWARM_HANDOFF|HANDOFF_PROMPT)\s*>>>([\s\S]*?)<<<\s*END_(?:SWARM_HANDOFF|HANDOFF_PROMPT)\s*>>>/i);
+  if (blockMatch && hasPolicyTokenInText(blockMatch[1])) {
+    return true;
+  }
+
+  return false;
+}
+
+export function extractStructuredHandoff(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return null;
+
+  const sessionMatch =
+    raw.match(/--session\s+["']?([A-Za-z0-9][A-Za-z0-9._:-]{5,100})["']?/i) ||
+    raw.match(/\bsession_id\s*[=：:]\s*["'`]?([A-Za-z0-9][A-Za-z0-9._:-]{5,100})["'`]?/i) ||
+    raw.match(/\breview_session\s*[=：:]\s*["'`]?([A-Za-z0-9][A-Za-z0-9._:-]{5,100})["'`]?/i);
+  const reviewSession = sessionMatch && !/^(?:none|null|n\/a|无|-)$/i.test(sessionMatch[1]) ? sessionMatch[1] : null;
+
+  const wtMatch = raw.match(/((?:\/[^\s"'`<>()（）,，;；]+)+\/\.swarm\/worktrees\/[A-Za-z0-9._-]+)/);
+  const worktreePath = wtMatch ? wtMatch[1] : null;
+
+  // 1) Preferred: explicit machine-parseable <<<SWARM_HANDOFF>>> or <<<HANDOFF_PROMPT>>> block
+  const blockMatch = raw.match(
+    /<<<\s*(SWARM_HANDOFF|HANDOFF_PROMPT)\s*>>>([\s\S]*?)<<<\s*END_\1\s*>>>/i,
+  );
+  if (blockMatch) {
+    const body = blockMatch[2].trim();
+    const fields = {};
+    let currentKey = null;
+    for (const rawLine of body.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const kv = line.match(/^([a-zA-Z_][a-zA-Z0-9_-]{0,24})\s*[:：]\s*(.*)$/);
+      if (kv) {
+        currentKey = kv[1].toLowerCase();
+        fields[currentKey] = kv[2].trim();
+      } else if (currentKey) {
+        fields[currentKey] = `${fields[currentKey]}\n${line}`.trim();
+      } else {
+        fields.prompt = fields.prompt ? `${fields.prompt}\n${line}` : line;
+      }
+    }
+    const blockSession = fields.review_session || fields.session || fields.session_id || reviewSession;
+    const cleanSession =
+      blockSession && !/^(?:none|null|n\/a|无|-)$/i.test(String(blockSession).trim())
+        ? String(blockSession).trim()
+        : null;
+    const blockWt = fields.worktree || fields.worktree_path || worktreePath;
+    const cleanWt =
+      blockWt && !/^(?:none|null|n\/a|无|-)$/i.test(String(blockWt).trim())
+        ? String(blockWt).trim()
+        : null;
+    const parts = [];
+    if (cleanWt) parts.push(`Worktree: ${cleanWt}`);
+    if (fields.commit) parts.push(`Commit: ${fields.commit}`);
+    if (cleanSession) parts.push(`审查会话(--session): ${cleanSession}`);
+    if (fields.completed) parts.push(`已完成: ${fields.completed}`);
+    if (fields.next) parts.push(`下一步: ${fields.next}`);
+    if (!parts.length && fields.prompt) parts.push(fields.prompt);
+    const summary = (parts.length ? parts.join(" | ") : body).replace(/\s+/g, " ").trim().slice(0, 900);
+    return {
+      hasBlock: true,
+      blockType: blockMatch[1].toUpperCase(),
+      rawBlock: body.slice(0, 1200),
+      fields,
+      summary,
+      reviewSession: cleanSession,
+      worktreePath: cleanWt,
+      nextStep: fields.next || fields.prompt || "",
+    };
+  }
+
+  // 2) Natural-language handoff section fallback (e.g. "干净新窗口接力指令" / "【检查点接力】" / "剩余：")
+  const sectionMatch = raw.match(
+    /(?:^|\n)\s*(?:#{1,4}\s*)?(?:干净新窗口接力指令|新窗口接力指令|新窗接力指令|接力指令|交接提示词|交接说明)\s*[:：]?\s*\n+([\s\S]{15,900})/i,
+  );
+  if (sectionMatch) {
+    const sectionText = sectionMatch[1].trim().replace(/\s+/g, " ").slice(0, 750);
+    const extra = [];
+    if (worktreePath && !sectionText.includes(worktreePath)) extra.push(`Worktree: ${worktreePath}`);
+    if (reviewSession && !sectionText.includes(reviewSession)) extra.push(`审查会话(--session): ${reviewSession}`);
+    const summary = [...extra, sectionText].join(" | ").slice(0, 900);
+    return {
+      hasBlock: false,
+      blockType: "NATURAL_SECTION",
+      rawBlock: sectionText,
+      fields: { next: sectionText },
+      summary,
+      reviewSession,
+      worktreePath,
+      nextStep: sectionText,
+    };
+  }
+
+  const checkpointMatch = raw.match(/【检查点接力】([\s\S]{10,1200})/);
+  if (checkpointMatch) {
+    const fullCk = `【检查点接力】${checkpointMatch[1].trim()}`.replace(/\s+/g, " ");
+    const remainingMatch = fullCk.match(/(?:剩余|下一步|接力指令)\s*[：:]\s*([\s\S]{10,500})/);
+    const nextStep = remainingMatch ? remainingMatch[1].trim() : "";
+    let summary = fullCk.slice(0, 880);
+    // Preserve trailing remaining/session instruction if long completed list pushed it past 880 chars
+    if (fullCk.length > 880 && nextStep) {
+      const headBudget = Math.max(240, 860 - nextStep.length - 12);
+      summary = `${fullCk.slice(0, headBudget)} … 剩余：${nextStep}`.slice(0, 900);
+    }
+    if (reviewSession && !summary.includes(reviewSession)) {
+      summary = `${summary.slice(0, 820)} | 审查会话(--session): ${reviewSession}`;
+    }
+    return {
+      hasBlock: false,
+      blockType: "CHECKPOINT_NOTE",
+      rawBlock: fullCk.slice(0, 1200),
+      fields: { next: nextStep },
+      summary,
+      reviewSession,
+      worktreePath,
+      nextStep,
+    };
+  }
+
+  if (reviewSession || worktreePath) {
+    const tailSnippet = stripFencedCodeBlocks(raw).replace(/\s+/g, " ").trim().slice(-420);
+    const parts = [];
+    if (worktreePath && !tailSnippet.includes(worktreePath)) parts.push(`Worktree: ${worktreePath}`);
+    if (reviewSession && !tailSnippet.includes(reviewSession)) parts.push(`审查会话(--session): ${reviewSession}`);
+    if (tailSnippet) parts.push(tailSnippet);
+    return {
+      hasBlock: false,
+      blockType: "EXTRACTED_META",
+      rawBlock: tailSnippet,
+      fields: {},
+      summary: parts.join(" | ").slice(0, 900),
+      reviewSession,
+      worktreePath,
+      nextStep: tailSnippet,
+    };
+  }
+
+  return null;
+}
+
+export function isCheckpointHandoverTask(task) {
+  if (!task || typeof task !== "object") return false;
+  if (task.handover && typeof task.handover === "object") {
+    if (task.handover.summary || task.handover.nextStep || task.handover.from) return true;
+  }
+  if (String(task.worktree?.status || "").toLowerCase() === "handover") return true;
+  const notes = Array.isArray(task.notes) ? task.notes.slice(-4) : [];
+  return notes.some((n) => {
+    const txt = String(n?.text || "");
+    return /【检查点接力】|<<<\s*(?:SWARM_HANDOFF|HANDOFF_PROMPT)\s*>>>|POLICY_DECISION_DENY|3p_tool_sybill_policy|干净新窗口接力|WIP handover committed|策略拦截停靠检查点/i.test(txt);
+  });
+}
+
+function pickBestHandoverNote(task) {
+  const notes = Array.isArray(task?.notes) ? task.notes : [];
+  if (!notes.length) return "";
+  // Prefer rich worker checkpoint notes over short WIP commit / supervisor boilerplate lines
+  for (let i = notes.length - 1; i >= 0; i--) {
+    const txt = String(notes[i]?.text || "").trim();
+    if (!txt) continue;
+    if (/【检查点接力】|<<<\s*(?:SWARM_HANDOFF|HANDOFF_PROMPT)\s*>>>|干净新窗口接力|剩余[：:]|--session\s+/i.test(txt)) {
+      return txt;
+    }
+  }
+  for (let i = notes.length - 1; i >= 0; i--) {
+    const n = notes[i];
+    const txt = String(n?.text || "").trim();
+    if (!txt || /^WIP handover committed on /i.test(txt)) continue;
+    if (String(n?.by || "").toLowerCase() !== "supervisor") return txt;
+  }
+  return String(notes[notes.length - 1]?.text || "").trim();
+}
+
+export function buildHandoverFocusBrief({ task = null, lastAssistantReply = "", reason = "" } = {}) {
+  const fromReply = extractStructuredHandoff(lastAssistantReply);
+  const storedSummary = String(task?.handover?.summary || "").trim();
+  const noteText = pickBestHandoverNote(task);
+  const fromBoard = extractStructuredHandoff(storedSummary || noteText);
+
+  const primary = fromReply?.hasBlock
+    ? fromReply
+    : fromReply && fromReply.summary
+      ? fromReply
+      : fromBoard;
+
+  const wtPath = primary?.worktreePath || task?.handover?.worktreePath || task?.worktree?.path || "";
+  const wtBranch = task?.worktree?.branch || "";
+  const wtSha = String(task?.handover?.commitSha || task?.worktree?.lastCheckpointSha || "").slice(0, 8);
+  const reviewSession = primary?.reviewSession || fromBoard?.reviewSession || "";
+  const fromAgent = task?.handover?.from || task?.assignee || "";
+
+  const headerParts = [];
+  if (task?.id != null) {
+    headerParts.push(`接力任务 #${task.id}${task.title ? `（${String(task.title).slice(0, 60)}）` : ""}`);
+  }
+  if (fromAgent) headerParts.push(`原窗口: ${fromAgent}`);
+  if (wtPath) headerParts.push(`Worktree: ${wtPath}${wtBranch ? ` (${wtBranch}${wtSha ? ` @ ${wtSha}` : ""})` : ""}`);
+  if (reviewSession) headerParts.push(`外部审查会话(--session): ${reviewSession}`);
+
+  let body = primary?.summary || storedSummary || noteText || "";
+  if (!body && lastAssistantReply) {
+    body = stripFencedCodeBlocks(lastAssistantReply).replace(/\s+/g, " ").trim().slice(-450);
+  }
+  if (!body) {
+    body = reason
+      ? `${reason}。请先核验工作区已有代码进度与测试状态，补齐剩余部分并完成验证与 swarmctl done。`
+      : "请先核验工作区已有代码进度与测试状态，补齐剩余部分并完成验证与 swarmctl done。";
+  }
+
+  // Avoid duplicating wtPath/reviewSession inside body if already prefixed
+  const prefix = headerParts.length ? `【检查点接力】${headerParts.join(" | ")}\n` : "【检查点接力】";
+  const maxBody = Math.max(200, 960 - prefix.length);
+  let cleanBody = body.replace(/\s+/g, " ").trim();
+  if (cleanBody.length > maxBody) {
+    const nextHint = primary?.nextStep || fromBoard?.nextStep || "";
+    if (nextHint && nextHint.length < maxBody - 120) {
+      const headLen = maxBody - nextHint.length - 10;
+      cleanBody = `${cleanBody.slice(0, headLen)} … 剩余：${nextHint}`;
+    } else {
+      cleanBody = `${cleanBody.slice(0, maxBody - 1)}…`;
+    }
+  }
+  return `${prefix}${cleanBody}`.slice(0, 980);
 }
 
 export function hardPreFilterChat({ lastAssistantReply = "", errorBanner = "", hardFilter = null } = {}) {

@@ -9,7 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { existingBoardRoot, listProjects, openBoard } from "./store.js";
+import { existingBoardRoot, listProjects, openBoard, pushEvent } from "./store.js";
+import { isReviewRequired, isolationPolicy } from "./board.js";
 import {
   HARD_MAX_WORKERS,
   detectRunningGeminiInstances,
@@ -20,6 +21,8 @@ import {
   resolveTargetGeminiSpec,
 } from "./launcher.js";
 import { SupervisorCaseStore } from "./supervisor/case_store.js";
+import { buildHandoverFocusBrief, isCheckpointHandoverTask } from "./supervisor/task_diagnostics.js";
+import { releaseTaskForHandover } from "./supervisor/phases/recovery.js";
 
 const IDLE_MS = (Number(process.env.SWARM_IDLE_SECONDS) || 90) * 1000;
 export const RESERVATION_TTL_MS = 60_000;
@@ -41,6 +44,8 @@ Options:
   --cli                 Zero-MCP swarmctl + gbatch + Stop-on-Idle mode (default)
   --mcp                 Legacy Swarm Board MCP prompt mode
   --focus <text>        Optional short focus/task hint appended to worker prompt
+  --task <id>           Pin launched worker to a specific task ID (auto-injects checkpoint handover context)
+  --release-handover    When paired with --task <id>, safely checkpoint/release an in_progress poisoned task before launch
   --paste-only          Paste prompt into Task Mode without pressing Return
   --no-return           Stay on the last opened worker chat instead of returning to manager
   --target-pid <pid>    Target a specific running Gemini.app PID (when multiple Gemini apps run)
@@ -121,6 +126,8 @@ export function parseLaunchCliArgs(argv) {
     role: "worker",
     mode: "cli",
     focus: null,
+    taskId: null,
+    releaseHandover: false,
     autoSend: true,
     returnToPreviousChat: true,
     targetPid: null,
@@ -146,6 +153,11 @@ export function parseLaunchCliArgs(argv) {
       opts.swarmExplicit = true;
     } else if (a === "--role" && argv[i + 1]) opts.role = argv[++i];
     else if (a === "--focus" && argv[i + 1]) opts.focus = argv[++i];
+    else if (a === "--task" && argv[i + 1]) {
+      const tid = Number(argv[++i]);
+      if (!Number.isInteger(tid) || tid <= 0) throw new Error("Invalid --task value");
+      opts.taskId = tid;
+    } else if (a === "--release-handover") opts.releaseHandover = true;
     else if (a === "--target-pid" && argv[i + 1]) {
       const p = Number(argv[++i]);
       if (!Number.isInteger(p) || p <= 0) throw new Error(`Invalid --target-pid value`);
@@ -261,19 +273,71 @@ export function swarmNamePrefix(swarm, role = "worker") {
   return role === "reviewer" ? `${cleanSwarm}-rev` : `${cleanSwarm}-w`;
 }
 
-export function pickNextWorkerNames(state, count, role = "worker", reservedNames = [], swarm = null) {
-  const active = new Set([
-    ...Object.values(state.agents || {})
-      .filter((a) => isAgentLikelyActive(state, a))
-      .map((a) => normalizeWorkerName(a.name)),
-    ...reservedNames.map((n) => normalizeWorkerName(n)).filter(Boolean),
-  ]);
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function pickNextWorkerNames(state, count, role = "worker", reservedNames = [], swarm = null, ops = null) {
   const prefix = swarmNamePrefix(swarm ?? state?.swarm ?? "default", role);
+  const prefixLow = normalizeWorkerName(prefix);
+  const prefixRe = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(prefixLow)}(\\d+)(?=$|[^a-z0-9])`, "gi");
+  const blocked = new Set(
+    [
+      ...Object.values(state?.agents || {})
+        .filter((a) => isAgentLikelyActive(state, a))
+        .map((a) => normalizeWorkerName(a.name)),
+      ...(reservedNames || []).map((n) => normalizeWorkerName(n)),
+    ].filter(Boolean),
+  );
+
+  // Strictly monotonic across all historical names on this board so offline names (w1/w2) are NEVER recycled
+  // into collisions with still-open sidebar chats or stale ops.conversationIdByAgent entries.
+  let maxIdx = 0;
+  const scan = (raw) => {
+    const rawLow = String(raw || "").trim().toLowerCase();
+    if (!rawLow) return;
+    const clean = normalizeWorkerName(rawLow);
+    if (clean.startsWith(prefixLow)) {
+      const suffix = clean.slice(prefixLow.length);
+      if (/^\d+$/.test(suffix)) {
+        const n = Number(suffix);
+        if (n > maxIdx) maxIdx = n;
+        return;
+      }
+    }
+    prefixRe.lastIndex = 0;
+    let m;
+    while ((m = prefixRe.exec(rawLow)) !== null) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxIdx) maxIdx = n;
+    }
+  };
+
+  for (const [k, a] of Object.entries(state?.agents || {})) {
+    scan(k);
+    if (a?.name) scan(a.name);
+  }
+  for (const t of state?.tasks || []) {
+    if (t?.assignee) scan(t.assignee);
+    for (const note of t?.notes || []) {
+      if (note?.by) scan(note.by);
+    }
+  }
+  for (const r of reservedNames || []) scan(r);
+  if (ops && typeof ops === "object") {
+    for (const n of ops.spawnedNames || []) scan(n);
+    for (const n of ops.managerNames || []) scan(n);
+    for (const n of Object.keys(ops.conversationIdByAgent || {})) scan(n);
+    for (const p of ops.pendingLaunches || []) {
+      if (p?.name) scan(p.name);
+    }
+  }
+
   const chosen = [];
-  let n = 1;
-  while (chosen.length < count && n < 200) {
+  let n = maxIdx + 1;
+  while (chosen.length < count && n < maxIdx + count + 200) {
     const candidate = `${prefix}${n}`;
-    if (!active.has(candidate) && !chosen.includes(candidate)) {
+    if (!blocked.has(normalizeWorkerName(candidate)) && !chosen.includes(candidate)) {
       chosen.push(candidate);
     }
     n++;
@@ -317,19 +381,35 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
   const resolvedSwarm = resolveTargetSwarm(opts.swarmExplicit ? opts.swarm : null, resolvedProj.project);
   const store = await openBoard(resolvedSwarm.swarm, resolvedProj.project);
   const recentReserved = readRecentReservations(resolvedProj.project, resolvedSwarm.swarm, nowMs);
+  let boardOps = null;
+  try {
+    boardOps = new SupervisorCaseStore().readBoardOps(resolvedProj.project, resolvedSwarm.swarm);
+  } catch {}
 
   const boardInfo = await store.view((state) => {
     const activeAgents = Object.values(state.agents || {})
       .filter((a) => isAgentLikelyActive(state, a))
       .map((a) => normalizeWorkerName(a.name));
     const openTodos = (state.tasks || []).filter((t) => t.status === "todo");
+    const targetTask = opts.taskId != null ? (state.tasks || []).find((t) => t.id === opts.taskId) || null : null;
+    const allReserved = [...recentReserved, ...(boardOps?.spawnedNames || [])];
     return {
       swarm: state.swarm || resolvedSwarm.swarm,
       project: state.project || resolvedProj.project,
       goal: state.goal || null,
+      requireReview: isReviewRequired(state),
+      isolationMode: isolationPolicy(state).mode,
       activeAgents,
       openTodos,
-      suggestedNames: pickNextWorkerNames(state, opts.count, opts.role, recentReserved, state.swarm || resolvedSwarm.swarm),
+      targetTask,
+      suggestedNames: pickNextWorkerNames(
+        state,
+        opts.count,
+        opts.role,
+        allReserved,
+        state.swarm || resolvedSwarm.swarm,
+        boardOps,
+      ),
     };
   });
 
@@ -343,17 +423,55 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
   }
 
   let focus = opts.focus;
-  if (!focus && opts.role === "worker" && boardInfo.openTodos.length) {
-    const preview = boardInfo.openTodos
-      .slice(0, 3)
-      .map((t) => `#${t.id} ${t.title}`)
-      .join("; ");
-    focus = opts.mode === "cli"
-      ? `当前看板有 ${boardInfo.openTodos.length} 个待执行任务（如 ${preview}），请直接认领推进。`
-      : `Board has ${boardInfo.openTodos.length} open todo task(s) (e.g. ${preview}). Call task_claim() immediately.`;
+  if (opts.taskId != null && boardInfo.targetTask && !focus) {
+    focus = isCheckpointHandoverTask(boardInfo.targetTask) || opts.releaseHandover
+      ? buildHandoverFocusBrief({ task: boardInfo.targetTask })
+      : `请直接认领并推进指定任务 #${boardInfo.targetTask.id}（${boardInfo.targetTask.title}）。`;
+  } else if (!focus && opts.role === "worker" && boardInfo.openTodos.length) {
+    const handoverTodo = boardInfo.openTodos.find((t) => isCheckpointHandoverTask(t));
+    if (handoverTodo && names.length === 1) {
+      focus = buildHandoverFocusBrief({ task: handoverTodo });
+    } else {
+      const preview = boardInfo.openTodos
+        .slice(0, 3)
+        .map((t) => `#${t.id} ${t.title}`)
+        .join("; ");
+      focus = opts.mode === "cli"
+        ? `当前看板有 ${boardInfo.openTodos.length} 个待执行任务（如 ${preview}），请直接认领推进。`
+        : `Board has ${boardInfo.openTodos.length} open todo task(s) (e.g. ${preview}). Call task_claim() immediately.`;
+    }
   }
 
-  const workers = names.map((name) => ({ name, role: opts.role, focus, mode: opts.mode }));
+  let reservedTaskId = null;
+  if (!opts.dryRun && opts.taskId != null && names.length === 1) {
+    if (opts.releaseHandover && boardInfo.targetTask?.status === "in_progress") {
+      const rel = await releaseTaskForHandover(
+        store,
+        opts.taskId,
+        "策略拦截/检查点交接自动释放旧锁并换干净新窗接力",
+        { reserveFor: names[0], handoffSummary: focus || "" },
+      );
+      if (rel.released) reservedTaskId = opts.taskId;
+    } else if (boardInfo.targetTask?.status === "todo" && !boardInfo.targetTask.assignee) {
+      await store.update((st) => {
+        const t = (st.tasks || []).find((x) => x.id === opts.taskId);
+        if (t && t.status === "todo" && !t.assignee) {
+          t.assignee = names[0];
+          t.updatedAt = new Date().toISOString();
+          pushEvent(st, "launch-cli", "task_reserved", `launch-cli reserved #${t.id} for ${names[0]}`);
+          reservedTaskId = t.id;
+        }
+      });
+    }
+  }
+
+  const workers = names.map((name, idx) => ({
+    name,
+    role: opts.role,
+    focus,
+    mode: opts.mode,
+    ...(opts.taskId != null && idx === 0 ? { taskId: opts.taskId } : {}),
+  }));
   let targetSpec = { targetPid: opts.targetPid, targetBundleId: null, targetAppPath: null };
   if (!opts.targetPid && opts.targetApp) {
     const t = String(opts.targetApp).trim();
@@ -387,6 +505,8 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
     mode: opts.mode,
     autoSend: opts.autoSend,
     requireTaskMode: true,
+    requireReview: boardInfo.requireReview,
+    isolationMode: boardInfo.isolationMode,
     returnToPreviousChat: opts.returnToPreviousChat,
     targetPid: targetSpec.targetPid,
     targetBundleId: targetSpec.targetBundleId,
@@ -395,12 +515,44 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
     ...(deps.launcherOptions || {}),
   });
 
+  if (!opts.dryRun && !res.ok && reservedTaskId != null) {
+    await store.update((st) => {
+      const t = (st.tasks || []).find((x) => x.id === reservedTaskId);
+      if (t && t.status === "todo" && t.assignee === names[0]) {
+        t.assignee = null;
+        t.updatedAt = new Date().toISOString();
+      }
+    });
+  }
+
   if (!opts.dryRun) {
-    const launchedNames = (res.results || [])
-      .filter((r) => r.pasted || r.submitted || r.status === "launched")
-      .map((r) => r.name);
+    const launchedEntries = (res.results || []).filter((r) => r.pasted || r.submitted || r.status === "launched");
+    const launchedNames = launchedEntries.map((r) => r.name);
     if (launchedNames.length) {
       recordRecentReservations(boardInfo.project, boardInfo.swarm, launchedNames, nowMs);
+      try {
+        const caseStore = new SupervisorCaseStore();
+        const ops = caseStore.readBoardOps(boardInfo.project, boardInfo.swarm);
+        const boundAt = Date.now();
+        ops.spawnedNames = [...(ops.spawnedNames || []), ...launchedNames];
+        ops.conversationIdByAgent = ops.conversationIdByAgent || {};
+        ops.conversationBoundAtByAgent = ops.conversationBoundAtByAgent || {};
+        ops.pendingLaunches = ops.pendingLaunches || [];
+        for (const r of launchedEntries) {
+          if (r.conversationId) {
+            ops.conversationIdByAgent[r.name] = r.conversationId;
+            ops.conversationBoundAtByAgent[r.name] = boundAt;
+          }
+          ops.pendingLaunches.push({
+            name: r.name,
+            at: boundAt,
+            conversationId: r.conversationId || null,
+            role: opts.role,
+            ...(reservedTaskId != null && r.name === names[0] ? { taskId: reservedTaskId } : {}),
+          });
+        }
+        caseStore.writeBoardOps(boardInfo.project, boardInfo.swarm, ops);
+      } catch {}
     }
   }
 

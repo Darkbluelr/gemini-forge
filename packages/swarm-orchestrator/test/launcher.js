@@ -216,6 +216,29 @@ if (process.platform === "darwin" && fs.existsSync(DEFAULT_LAUNCHER_BIN)) {
   );
   assert.deepEqual(picked, ["worker-3", "worker-4", "worker-5"]);
 
+  // Regression: pickNextWorkerNames MUST be strictly monotonic and NEVER recycle offline w1/w2 when w19 exists!
+  const pickedMonotonic = pickNextWorkerNames(
+    {
+      swarm: "项目真源统一极速并行v34",
+      agents: {
+        "项目真源统一极速并行v34-w1": { name: "项目真源统一极速并行v34-w1", role: "worker", status: "offline", lastSeen: "2020-01-01T00:00:00Z" },
+        "项目真源统一极速并行v34-w2": { name: "项目真源统一极速并行v34-w2", role: "worker", status: "offline", lastSeen: "2020-01-01T00:00:00Z" },
+        "项目真源统一极速并行v34-w19": { name: "项目真源统一极速并行v34-w19", role: "worker", status: "offline", lastSeen: "2020-01-01T00:00:00Z" },
+      },
+      tasks: [],
+    },
+    2,
+    "worker",
+    [],
+    "项目真源统一极速并行v34",
+    { spawnedNames: ["项目真源统一极速并行v34-w19"], conversationIdByAgent: { "项目真源统一极速并行v34-w2": "c_old" } },
+  );
+  assert.deepEqual(
+    pickedMonotonic,
+    ["项目真源统一极速并行v34-w20", "项目真源统一极速并行v34-w21"],
+    "batch launch must allocate w20/w21 monotonically and never recycle offline w1/w2",
+  );
+
   const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-cli-proj-"));
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-cli-home-"));
   const prevHome = process.env.SWARM_MCP_HOME;

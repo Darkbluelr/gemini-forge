@@ -170,6 +170,14 @@ export class SupervisorCaseStore {
       spawnedNames: Array.isArray(base.spawnedNames) ? base.spawnedNames : [],
       poisonedConversations: Array.isArray(base.poisonedConversations) ? base.poisonedConversations : [],
       conversationIdByAgent: base.conversationIdByAgent && typeof base.conversationIdByAgent === "object" ? base.conversationIdByAgent : {},
+      conversationBoundAtByAgent:
+        base.conversationBoundAtByAgent && typeof base.conversationBoundAtByAgent === "object"
+          ? base.conversationBoundAtByAgent
+          : {},
+      retiredConversationsByTask:
+        base.retiredConversationsByTask && typeof base.retiredConversationsByTask === "object"
+          ? base.retiredConversationsByTask
+          : {},
       pendingLaunches: Array.isArray(base.pendingLaunches) ? base.pendingLaunches : [],
       completedNotifiedAt: base.completedNotifiedAt ?? null,
       managerCapEscalated: Boolean(base.managerCapEscalated),
@@ -179,6 +187,19 @@ export class SupervisorCaseStore {
 
   writeBoardOps(project, swarm, ops) {
     const convEntries = Object.entries(ops.conversationIdByAgent || {}).slice(-50);
+    const keptAgents = new Set(convEntries.map(([k]) => k));
+    const boundAtEntries = Object.entries(ops.conversationBoundAtByAgent || {})
+      .filter(([k, v]) => keptAgents.has(k) && typeof v === "number" && Number.isFinite(v) && v > 0)
+      .slice(-50);
+    const retiredRaw = ops.retiredConversationsByTask && typeof ops.retiredConversationsByTask === "object"
+      ? Object.entries(ops.retiredConversationsByTask)
+          .slice(-40)
+          .map(([tid, list]) => [
+            String(tid),
+            [...new Set((Array.isArray(list) ? list : []).map((x) => String(x || "").trim()).filter(Boolean))].slice(-12),
+          ])
+          .filter(([, list]) => list.length > 0)
+      : [];
     const nowMs = Date.now();
     const pending = (ops.pendingLaunches || [])
       .filter((p) => {
@@ -198,6 +219,8 @@ export class SupervisorCaseStore {
       spawnedNames: [...new Set((ops.spawnedNames || []).map((x) => String(x)))].slice(-40),
       poisonedConversations: [...new Set((ops.poisonedConversations || []).map((x) => String(x)))].slice(-40),
       conversationIdByAgent: Object.fromEntries(convEntries),
+      conversationBoundAtByAgent: Object.fromEntries(boundAtEntries),
+      retiredConversationsByTask: Object.fromEntries(retiredRaw),
       pendingLaunches: pending,
       targetGemini: normalizeTargetGemini(ops.targetGemini),
       updatedAt: new Date().toISOString(),
@@ -231,8 +254,10 @@ export class SupervisorCaseStore {
       assignee: card.assignee || "",
       conversationId: card.conversationId || "",
       title: String(card.title || "需要人工确认").slice(0, 100),
-      summary: String(card.summary || "").slice(0, 320),
+      summary: String(card.summary || "").slice(0, 360),
       recommendation: String(card.recommendation || "").slice(0, 180),
+      ...(card.handoffBrief ? { handoffBrief: String(card.handoffBrief).slice(0, 1200) } : {}),
+      ...(card.copyPrompt ? { copyPrompt: String(card.copyPrompt).slice(0, 8000) } : {}),
       actions: Array.isArray(card.actions) ? card.actions.slice(0, 4) : [],
     };
     const isNew = existingIdx < 0;

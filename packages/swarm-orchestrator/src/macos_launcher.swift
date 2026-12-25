@@ -482,9 +482,9 @@ func looksLikeHistoricalWorkerTitle(_ cleanTitle: String, currentWorkerName: Str
     return false
 }
 
-func collectSidebarButtonInfos(_ win: AXUIElement, limit: Int = 55) -> [SidebarButtonInfo] {
+func collectSidebarButtonInfos(_ win: AXUIElement, limit: Int = 55, preferVisible: Bool = true) -> [SidebarButtonInfo] {
     // Sidebar conversations live inside AXOutline -> AXRow -> AXCell -> AXButton("sidebar.conversation.*").
-    // Explicitly descend through AXOutline/AXList while tracking row-level selection from AXOutline.AXSelectedRows.
+    // Prefer kAXVisibleRowsAttribute when scanning top visible chats to avoid SwiftUI List offscreen row churn.
     let skipForSidebar: Set<String> = [
         "AXStaticText", "AXImage", "AXButton", "AXTextArea", "AXTextField",
         "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
@@ -552,7 +552,18 @@ func collectSidebarButtonInfos(_ win: AXUIElement, limit: Int = 55) -> [SidebarB
             }
             return false
         }()
-        let children = axChildren(node)
+        let children: [AXUIElement]
+        if role == "AXOutline" {
+            if preferVisible, let vis = axAttr(node, kAXVisibleRowsAttribute) as? [AXUIElement], !vis.isEmpty {
+                children = vis
+            } else if let rows = axAttr(node, kAXRowsAttribute) as? [AXUIElement], !rows.isEmpty {
+                children = rows
+            } else {
+                children = axChildren(node)
+            }
+        } else {
+            children = axChildren(node)
+        }
         let cap = (role == "AXOutline" || role == "AXList") ? outlineCap : 25
         for c in children.prefix(cap).reversed() {
             stack.append((c, depth + 1, nextSelectedRow))
@@ -566,11 +577,14 @@ func collectSidebarConversationButtons(_ win: AXUIElement, limit: Int = 55) -> [
 }
 
 func listSidebarConversationIds(_ win: AXUIElement) -> [String] {
-    return collectSidebarButtonInfos(win, limit: 80).map { $0.id }
+    return collectSidebarButtonInfos(win, limit: 80, preferVisible: true).map { $0.id }
 }
 
 func findSidebarConversationButton(_ win: AXUIElement, id targetId: String) -> AXUIElement? {
-    return collectSidebarButtonInfos(win, limit: 80).first { $0.id == targetId }?.element
+    if let hit = collectSidebarButtonInfos(win, limit: 50, preferVisible: true).first(where: { $0.id == targetId })?.element {
+        return hit
+    }
+    return collectSidebarButtonInfos(win, limit: 120, preferVisible: false).first { $0.id == targetId }?.element
 }
 
 func findSelectedSidebarConversationId(_ win: AXUIElement) -> String? {

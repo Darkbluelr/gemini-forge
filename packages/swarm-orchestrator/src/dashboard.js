@@ -17,6 +17,7 @@ import { HEARTBEAT_MS, isReviewRequired, isWorktreeIsolation, isolationPolicy, r
 import {
   HARD_MAX_WORKERS,
   buildManagerPrompt,
+  buildWorkerLaunchPrompt,
   detectRunningGeminiInstances,
   launchDesktopWorkers,
   launchManagerCloseoutWindow,
@@ -25,7 +26,13 @@ import {
   remediationForCode,
   resolveTargetGeminiSpec,
 } from "./launcher.js";
-import { SwarmSupervisor, getKnownWorkers } from "./supervisor.js";
+import {
+  SwarmSupervisor,
+  buildHandoverFocusBrief,
+  getKnownWorkers,
+  isCheckpointHandoverTask,
+  nextFreshWorkerName,
+} from "./supervisor.js";
 import {
   pickNextWorkerNames,
   readRecentReservations,
@@ -633,9 +640,39 @@ export async function createDashboardServer({
           );
         }
         const recent = readRecentReservations(proj, sw);
-        const names = pickNextWorkerNames(state, rawCount, role, recent, sw);
-        const focus = body.focus ? String(body.focus).trim() : null;
-        const workers = names.map((name) => ({ name, role, focus, mode }));
+        const requestedTaskId = body.taskId != null && Number.isInteger(Number(body.taskId)) && Number(body.taskId) > 0
+          ? Number(body.taskId)
+          : null;
+        const targetTask = requestedTaskId != null
+          ? (state.tasks || []).find((t) => t.id === requestedTaskId) || null
+          : null;
+        const names = requestedTaskId != null && rawCount === 1
+          ? [nextFreshWorkerName(state, { role, swarm: sw, reservedNames: [...recent, ...(ops.spawnedNames || [])], ops })]
+          : pickNextWorkerNames(state, rawCount, role, [...recent, ...(ops.spawnedNames || [])], sw, ops);
+        let focus = body.focus ? String(body.focus).trim() : null;
+        if (!focus && targetTask && isCheckpointHandoverTask(targetTask)) {
+          focus = buildHandoverFocusBrief({ task: targetTask });
+        }
+        const workers = names.map((name, idx) => ({
+          name,
+          role,
+          focus,
+          mode,
+          ...(requestedTaskId != null && idx === 0 ? { taskId: requestedTaskId } : {}),
+        }));
+
+        let reservedTaskId = null;
+        if (!body.dryRun && requestedTaskId != null && rawCount === 1 && targetTask && targetTask.status === "todo" && !targetTask.assignee) {
+          await store.update((st) => {
+            const t = (st.tasks || []).find((x) => x.id === requestedTaskId);
+            if (t && t.status === "todo" && !t.assignee) {
+              t.assignee = names[0];
+              t.updatedAt = new Date().toISOString();
+              pushEvent(st, "dashboard", "task_reserved", `dashboard reserved #${t.id} for ${names[0]}`);
+              reservedTaskId = t.id;
+            }
+          });
+        }
 
         launchInFlight = true;
         try {
@@ -664,16 +701,38 @@ export async function createDashboardServer({
               try {
                 const ops = supervisor.store.readBoardOps(proj, sw);
                 const nowAt = Date.now();
+                ops.spawnedNames = [...(ops.spawnedNames || []), ...launched];
                 ops.conversationIdByAgent = ops.conversationIdByAgent || {};
+                ops.conversationBoundAtByAgent = ops.conversationBoundAtByAgent || {};
                 ops.pendingLaunches = ops.pendingLaunches || [];
                 for (const r of launchedEntries) {
-                  if (r.conversationId) ops.conversationIdByAgent[r.name] = r.conversationId;
-                  ops.pendingLaunches.push({ name: r.name, at: nowAt, conversationId: r.conversationId || null, role });
+                  if (r.conversationId) {
+                    ops.conversationIdByAgent[r.name] = r.conversationId;
+                    ops.conversationBoundAtByAgent[r.name] = nowAt;
+                  }
+                  ops.pendingLaunches.push({
+                    name: r.name,
+                    at: nowAt,
+                    conversationId: r.conversationId || null,
+                    role,
+                    ...(reservedTaskId != null && r.name === names[0] ? { taskId: reservedTaskId } : {}),
+                  });
                 }
                 supervisor.store.writeBoardOps(proj, sw, ops);
+                if (reservedTaskId != null) {
+                  supervisor.store.clearCardsFor({ project: proj, swarm: sw, taskId: reservedTaskId });
+                }
               } catch {
                 // best-effort binding for live status
               }
+            } else if (reservedTaskId != null) {
+              await store.update((st) => {
+                const t = (st.tasks || []).find((x) => x.id === reservedTaskId);
+                if (t && t.status === "todo" && t.assignee === names[0]) {
+                  t.assignee = null;
+                  t.updatedAt = new Date().toISOString();
+                }
+              });
             }
           }
           return send(res, result.ok ? 200 : 422, "application/json", JSON.stringify({ ...result, launchedNames: names, mode, wave }));
@@ -708,8 +767,33 @@ export async function createDashboardServer({
         const boardOps = supervisor.store.readBoardOps(state.project || rawProject || null, state.swarm || "default");
         const snap = snapshot(state, live);
         const wtById = new Map((state.tasks || []).map((t) => [t.id, t.worktree || null]));
+        const rawById = new Map((state.tasks || []).map((t) => [t.id, t]));
+        const nextHandoverWorkerName = nextFreshWorkerName(state, {
+          role: "worker",
+          swarm: state.swarm || "default",
+          reservedNames: [...readRecentReservations(state.project || rawProject || null, state.swarm || "default"), ...(boardOps.spawnedNames || [])],
+          ops: boardOps,
+        });
         const tasksWithWorktree = Array.isArray(snap.tasks)
-          ? snap.tasks.map((t) => (t.worktree !== undefined ? t : { ...t, worktree: wtById.get(t.id) || null }))
+          ? snap.tasks.map((t) => {
+              const rawTask = rawById.get(t.id) || t;
+              const wt = t.worktree !== undefined ? t.worktree : wtById.get(t.id) || null;
+              const isHandover = t.status === "todo" && !t.waitingOnDeps && isCheckpointHandoverTask(rawTask);
+              const handoffPrompt = isHandover
+                ? buildWorkerLaunchPrompt({
+                    name: nextHandoverWorkerName,
+                    role: "worker",
+                    project: state.project || rawProject || null,
+                    swarm: state.swarm || "default",
+                    focus: buildHandoverFocusBrief({ task: rawTask }),
+                    mode: "cli",
+                    requireReview: isReviewRequired(state),
+                    isolationMode: isoPolicy.mode,
+                    taskId: t.id,
+                  })
+                : null;
+              return { ...t, worktree: wt, isHandover, ...(handoffPrompt ? { handoffPrompt } : {}) };
+            })
           : snap.tasks;
         return send(
           res,
@@ -1249,7 +1333,70 @@ $("launchBtn").onclick = async () => {
 const openMsgs = new Set();
 $("convoWho").onclick = (e) => { const b = e.target.closest("[data-w]"); if (b) { convoWho = b.dataset.w || null; convoLimit = 20; if (last) messages(last); } };
 $("messages").onclick = (e) => { if (e.target.id === "more") { convoLimit += 20; return messages(last); } const m = e.target.closest(".msg"); if (!m || getSelection().toString()) return; const id = Number(m.dataset.m); openMsgs.has(id) ? openMsgs.delete(id) : openMsgs.add(id); m.classList.toggle("open"); };
-$("ledger").onclick = (e) => { const tr = e.target.closest("tr.row"); if (!tr) return; const id = Number(tr.dataset.id); open.has(id) ? open.delete(id) : open.add(id); if (last) ledger(last); };
+async function copyPlainText(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+$("ledger").onclick = async (e) => {
+  const actBtn = e.target.closest("button[data-task-act]");
+  if (actBtn && last) {
+    e.stopPropagation();
+    const tid = Number(actBtn.dataset.taskId);
+    const task = (last.tasks || []).find((x) => x.id === tid);
+    if (actBtn.dataset.taskAct === "copy_handoff" && task && task.handoffPrompt) {
+      const ok = await copyPlainText(task.handoffPrompt);
+      setSupervisorMsg(ok ? "已复制 #" + tid + " 的干净新窗接力提示词到剪贴板，可直接粘贴到新对话。" : "复制失败，请手动复制 Notes 中的接力说明。", ok ? "ok" : "err");
+      return;
+    }
+    if (actBtn.dataset.taskAct === "launch_handoff" && task) {
+      actBtn.disabled = true;
+      setSupervisorMsg("正在为 #" + tid + " 开启干净新窗并注入检查点交接上下文…", "");
+      try {
+        const chosenTarget = getSelectedTargetGeminiPayload();
+        const r = await fetch("/api/launch", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-swarm-token": CSRF },
+          body: JSON.stringify({ swarm: board.swarm, project: board.project, role: "worker", count: 1, taskId: tid, mode: "cli", ...(chosenTarget !== undefined ? { targetGemini: chosenTarget } : {}) }),
+        });
+        const d = await r.json();
+        if (d.ok) {
+          setSupervisorMsg("已为 #" + tid + " 开启干净新窗「" + ((d.launchedNames && d.launchedNames[0]) || "worker") + "」携带交接上下文续跑！", "ok");
+          load();
+          loadSupervisor();
+        } else if (r.status === 403) {
+          setSupervisorMsg("看板服务刚更新重启，请按 ⌘R 刷新页面后再试。", "err");
+        } else {
+          setSupervisorMsg("开新窗失败: " + (d.message || d.code || "未知错误"), "err");
+        }
+      } catch (err) {
+        setSupervisorMsg("开新窗请求失败: " + err.message, "err");
+      } finally {
+        actBtn.disabled = false;
+      }
+      return;
+    }
+  }
+  const tr = e.target.closest("tr.row"); if (!tr) return; const id = Number(tr.dataset.id); open.has(id) ? open.delete(id) : open.add(id); if (last) ledger(last);
+};
 
 function setLive(err) { const el = $("live"); el.className = "live cap " + (err ? "err" : paused ? "off" : "on"); $("liveText").textContent = err ? "disconnected" : paused ? "paused" : "live"; }
 
@@ -1406,8 +1553,10 @@ function ledger(d) {
     const wtBadge = wtActive
       ? ' <span class="tiny mono" style="color:' + (wtConflict ? "var(--stop)" : "var(--go)") + '" title="' + esc(wt.path || wt.branch) + '">🌿 ' + esc(wt.branch) + (wtConflict ? " ⚠ conflict" : wt.status === "handover" ? " (handover)" : "") + "</span>"
       : "";
-    let html = '<tr class="row ' + x.status + '" data-id="' + x.id + '"><td class="n num">#' + x.id + "</td><td>" + esc(x.title) + (x.priority === "high" ? ' <span class="tiny" style="color:var(--signal)">high</span>' : "") + revBadge + wtBadge + (x.files.length ? '<div class="tiny">' + x.files.length + " file" + (x.files.length > 1 ? "s" : "") + " changed</div>" : "") + '</td><td class="w mono">' + (x.assignee ? '<span class="sw" style="background:' + colorOf(x.assignee) + '"></span>' + esc(x.assignee) : '<span class="tiny">open</span>') + '</td><td class="s"><span class="st ' + x.status + '">' + x.status.replace("_", " ") + '</span></td><td class="p">' + progress + '</td><td class="u num">' + rel(x.updatedAt) + "</td></tr>";
+    const handoverBadge = x.isHandover ? ' <span class="tiny" style="color:var(--signal);font-weight:600">🔄 待接力</span>' : "";
+    let html = '<tr class="row ' + x.status + '" data-id="' + x.id + '"><td class="n num">#' + x.id + "</td><td>" + esc(x.title) + (x.priority === "high" ? ' <span class="tiny" style="color:var(--signal)">high</span>' : "") + revBadge + handoverBadge + wtBadge + (x.files.length ? '<div class="tiny">' + x.files.length + " file" + (x.files.length > 1 ? "s" : "") + " changed</div>" : "") + '</td><td class="w mono">' + (x.assignee ? '<span class="sw" style="background:' + colorOf(x.assignee) + '"></span>' + esc(x.assignee) : '<span class="tiny">open</span>') + '</td><td class="s"><span class="st ' + x.status + '">' + x.status.replace("_", " ") + '</span></td><td class="p">' + progress + '</td><td class="u num">' + rel(x.updatedAt) + "</td></tr>";
     if (open.has(x.id)) html += '<tr class="more"><td></td><td colspan="5"><dl class="detail">' +
+      (x.handoffPrompt ? '<dt>Handover</dt><dd><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px"><button class="btn" type="button" data-task-act="launch_handoff" data-task-id="' + x.id + '">🚀 一键开干净新窗接力</button><button class="btn" type="button" data-task-act="copy_handoff" data-task-id="' + x.id + '">📋 复制接力提示词</button></div>' + (x.handover && x.handover.summary ? '<div class="tiny">' + esc(x.handover.summary) + "</div>" : "") + "</dd>" : "") +
       (x.description ? "<dt>Brief</dt><dd>" + esc(x.description) + "</dd>" : "") +
       "<dt>Created</dt><dd>" + rel(x.createdAt) + " ago by " + esc(x.createdBy) + (x.claimedAt ? " · claimed " + rel(x.claimedAt) + " ago" : "") + "</dd>" +
       (x.dependsOn.length ? "<dt>Depends on</dt><dd class=mono>" + x.dependsOn.map((n) => "#" + n).join(", ") + "</dd>" : "") +
@@ -1675,6 +1824,17 @@ $("supervisorWakeMgrBtn").onclick = async () => {
 $("supervisorCards").onclick = async (e) => {
   const btn = e.target.closest("button[data-card]");
   if (!btn) return;
+  if (btn.dataset.act === "copy_prompt") {
+    const cards = (supervisorState && Array.isArray(supervisorState.cards)) ? supervisorState.cards : [];
+    const card = cards.find((c) => c.id === btn.dataset.card);
+    if (card && card.copyPrompt) {
+      const ok = await copyPlainText(card.copyPrompt);
+      setSupervisorMsg(ok ? "已复制完整干净新窗交接提示词到剪贴板！" : "复制失败，请手动复制卡片说明。", ok ? "ok" : "err");
+    } else {
+      setSupervisorMsg("该卡片暂未附带交接提示词。", "err");
+    }
+    return;
+  }
   btn.disabled = true;
   try {
     const r = await fetch("/api/supervisor/action", {

@@ -8,6 +8,7 @@
 - **双运行模式**（菜单栏一键切换，热生效）：
   - **黑名单全自动模式（`blacklist_only`，默认）**：普通开发工具自动放行；始终硬拦截高危命令（`rm -rf`、`git push`、`reset --hard`、`sudo`、`curl | sh`、`npm publish`、`DROP TABLE` 等）、敏感路径（`~/.ssh`、`.env`、`.aws`、`.git/hooks`、`/etc/`、`../`）、高危工具（邮件/日历/信息/通讯录/AppleScript/浏览器表单与支付）以及 Gemini 权限扩大提示。
   - **严格白名单模式（`strict`）**：仅自动放行已登记的安全工具与只读命令前缀，未登记工具交由人工确认。
+- **故障恢复**：AXPress 瞬时失败按 700ms、1.5s、10.1s 有界退避重试；红旗会话滚动到底后仍未识别到按钮时，45 秒后重新检查。真正的安全拦截和卡片无响应继续暂停并告警。
 - **0ms 内存缓存本地 AX Bridge (`127.0.0.1:56433`)**：
   - 仅监听 loopback，凭 `~/.swarm-mcp/ax-bridge.token`（`0600`）鉴权；
   - `GET /health`：返回授权状态、目标进程 PID、启动锁与外部 Supervisor 租约状态；
@@ -31,3 +32,5 @@ open GeminiAXBridge.app
 
 - 配置文件：本仓库仅跟踪脱敏模板 [`config.example.json`](./config.example.json)，首次 `./build.sh` 会自动生成本地 `config.json`（已被 `.gitignore` 忽略）。
 - 命令行排查：`./gemini-ax-bridge --list-apps`、`./gemini-ax-bridge --inspect --app Gemini`。
+
+自动化依赖 Gemini 的无障碍树、macOS 辅助功能授权和应用响应状态，无法保证百分之百无人值守。Gemini 的“Allow”仍可能对敏感操作再次询问，“Always allow”则会取消后续确认；桥接器会继续跳过“Always allow”，并保留高危命令、凭据路径、外发/付款、全盘访问和系统权限拦截。

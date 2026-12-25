@@ -142,26 +142,29 @@ export function buildWorkerLaunchPrompt({
       const targetTaskId = Number.isInteger(Number(taskId)) && Number(taskId) > 0 ? Number(taskId) : null;
       lines.push(
         targetTaskId
-          ? `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags} --task ${targetTaskId}\` 认领已为你预留的接力任务 #${targetTaskId}；如果输出包含 \`[SWARM_IDLE]\` 或提示该任务已被他人认领/完成，直接回复并结束本轮，禁止转抢其他任务。`
-          : `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明；如果输出包含 \`[SWARM_IDLE]\`，说明当前暂无可领任务，直接回复结束本轮即可。`,
-        `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> <文件路径...>\` 登记要修改的文件。`,
+          ? `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags} --task ${targetTaskId}\` 认领已为你预留的接力任务 #${targetTaskId}，并记下输出中的 \`ClaimToken\`（后续每次 \`lock\` / \`progress\` / \`done\` 必须附带 \`--claim-token <ClaimToken>\`）；如果输出包含 \`[SWARM_IDLE]\`、\`[SWARM_AGENT_BUSY]\` 或提示该任务已被他人认领/完成，直接回复并结束本轮，禁止转抢其他任务。`
+          : `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领下一个待执行任务并查看共享设计说明，记下输出中的 \`ClaimToken\`（后续每次 \`lock\` / \`progress\` / \`done\` 必须附带 \`--claim-token <ClaimToken>\`）；如果输出包含 \`[SWARM_IDLE]\` 或 \`[SWARM_AGENT_BUSY]\`，直接回复结束本轮即可。`,
+        `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> --claim-token <ClaimToken> <文件路径...>\` 登记要修改的文件。`,
         isolationRule,
         `3. 严禁调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`（避免云端上传与大仓检索超时）：代码阅读/检索/符号定位/校验统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / sym / outline / check）；改码按形态选工具（单文件含引号/反斜杠/模板字符串/正则或多处改动优先用原生 \`multi_replace_file_content\` / \`replace_file_content\` / \`write_to_file\`，禁止写 \`python3 - <<'PY' .replace()\` 改码脚本；跨文件或须原子生效用 \`gbatch patch\`）；查看截图使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
         `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把只读/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/sym/outline/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
         `4. 结单与独立审查铁律：${
           requireReview
-            ? `【本看板已开启强制必审门禁】本地双门禁（测试 + 静态检查）全绿后，**严禁直接结单**！必须先调用可读取本地目录的外部 Harness（按当前已启用的本地外部 Harness Skill / CLI / 工具协议执行，**严禁使用内置云端子代理**）执行只读独立审查（传入工作区路径、任务 AC、改动文件范围与真实门禁退出码，并显式要求只读不得改码）拿到 \`VERDICT: PASS\`（若为 \`PASS_WITH_MINOR_FIXES\` 则原地修完 Minor 并复跑绿灯；严禁用本窗自审或内置子代理顶替），随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --review PASS --review-ref <外部审查会话或任务ID> --summary "<改动说明、验证退出码与审查结论>"\` 提交结单；缺少有效 \`--review\` / \`--review-ref\` 会被直接拒单（exit 1）。`
-            : `验证通过后，若看板说明/技能要求独立审查（或 \`claim\` 输出提示 \`REVIEW GATE: REQUIRED\`），须先调用可读取本地目录的外部 Harness（按当前已启用的本地外部 Harness Skill / CLI / 工具协议执行，**禁止内置云端子代理**）执行只读独立审查拿到 \`VERDICT: PASS\`（或修完 Minor 复跑绿灯）并带 \`--review PASS --review-ref <外部审查会话或任务ID>\`；随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --summary "<改动说明与验证退出码>"\` 提交结单。`
-        }看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status todo/blocked），禁止只写总结汇报而不结单。若任何 \`swarmctl\` 命令返回 \`[SWARM_NOT_ASSIGNEE]\`（说明任务已交接给其他窗口），必须立即停止修改文件与合并操作并结束本轮。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
+            ? `【本看板已开启强制必审门禁】本地双门禁（测试 + 静态检查）全绿后，**严禁直接结单**！必须先调用可读取本地目录的外部 Harness（按当前已启用的本地外部 Harness Skill / CLI / 工具协议执行，**严禁使用内置云端子代理**）执行只读独立审查（传入工作区路径、任务 AC、改动文件范围与真实门禁退出码，并显式要求只读不得改码）拿到 \`VERDICT: PASS\`（若为 \`PASS_WITH_MINOR_FIXES\` 则原地修完 Minor 并复跑绿灯；严禁用本窗自审或内置子代理顶替），随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --review PASS --review-ref <外部审查会话或任务ID> --summary "<改动说明、验证退出码与审查结论>"\` 提交结单；缺少有效 \`--review\` / \`--review-ref\` 会被直接拒单（exit 1）。`
+            : `验证通过后，若看板说明/技能要求独立审查（或 \`claim\` 输出提示 \`REVIEW GATE: REQUIRED\`），须先调用可读取本地目录的外部 Harness（按当前已启用的本地外部 Harness Skill / CLI / 工具协议执行，**禁止内置云端子代理**）执行只读独立审查拿到 \`VERDICT: PASS\`（或修完 Minor 复跑绿灯）并带 \`--review PASS --review-ref <外部审查会话或任务ID>\`；随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --summary "<改动说明与验证退出码>"\` 提交结单。`
+        }看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status todo/blocked），禁止只写总结汇报而不结单。若任何 \`swarmctl\` 命令返回 \`[SWARM_NOT_ASSIGNEE]\` 或 \`[SWARM_STALE_CLAIM]\`（说明任务已交接给其他窗口），必须立即停止修改文件与合并操作并结束本轮。若输出 \`NEXT_RUNNABLE=0\`、本轮已完成 2 个任务或剩余步骤不多，直接总结结束；否则可继续认领下一项。`,
         `5. 跨代理协作消息（保持看板 Conversations 有效互通）：改动公共接口/Schema/导出符号、踩到影响并行或下游任务的坑、或需要给后续波次留交接提醒时，运行 \`/opt/homebrew/bin/swarmctl msg${baseFlags} --to "*" --text "<简短契约/踩坑提醒>"\`（或在结单时直接附带 \`--broadcast "<提醒>"\`）；\`claim\` / \`lock\` / \`progress\` 输出中若附带 \`Unread messages\`，必须优先阅读并遵守队友约定。`,
         `6. 异常停靠与接力铁律（严格区分三类场景）：`,
         `   - 本机命令通道临时断连，或窗口仍健康仅触及单回合 120 步上限 → 保持 \`in_progress\`（不要解锁、不要标 blocked），简洁列出检查点并请回复「继续」由 Supervisor 原地续跑；`,
-        `   - 上下文已压缩/过长触顶，或触发单会话策略误拦（POLICY_DECISION_DENY）需要换干净新窗接力 → 执行 \`swarmctl done${baseFlags} --task <id> --status todo --summary "【检查点接力】已完成... / 剩余..."\`（自动释放锁并退回 todo，Supervisor 将自动开干净新窗无缝续接；严禁对此类步数/换窗交接标 \`--status blocked\`！）；`,
-        `   - 仅当遇到真实外部阻塞（需求/架构分歧需人工决策、无法安全合并的实质冲突、外部凭证/服务缺失）时，才使用 \`swarmctl done${baseFlags} --task <id> --status blocked --summary "..."\`。`,
+        `   - 上下文已压缩/过长触顶，或触发单会话策略误拦（POLICY_DECISION_DENY）需要换干净新窗接力 →`,
+        `     (a) 若 \`swarmctl\` 仍可执行：立即运行 \`swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --status todo --summary "【检查点接力】触发 POLICY_DECISION_DENY/上下文触顶。已完成：...；worktree/commit：...；review_session：...；剩余与下一步：..."\`（自动保存 WIP commit、释放锁并退回 todo；严禁标 \`--status blocked\`！）；`,
+        `     (b) 无论 \`swarmctl done\` 是否成功（尤其当连 \`swarmctl\` 也被 POLICY_DECISION_DENY 拦截时，立刻停手不要重试），必须在回复**最末尾**附带标准交接块（Supervisor / AX Bridge 会自动提取该块并开干净新窗携带上下文无缝续接，人工也可一键复制）：`,
+        `\`\`\`text\n<<<SWARM_HANDOFF>>>\ntask: #<id>\nworktree: <WorktreePath 或主仓路径>\nreview_session: <外部审查 --session / job_id，无则写 none>\ncompleted: <已完成要点与门禁结果>\nnext: <新窗口认领后要直接执行的精确下一步命令与结单条件>\n<<<END_SWARM_HANDOFF>>>\n\`\`\``,
+        `   - 仅当遇到真实外部阻塞（需求/架构分歧需人工决策、无法安全合并的实质冲突、外部凭证/服务缺失）时，才使用 \`swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --status blocked --summary "..."\`。`,
       );
     }
     if (focus && String(focus).trim()) {
-      lines.push(`补充说明：${String(focus).trim()}`);
+      lines.push(`补充说明：${String(focus).trim().slice(0, 1400)}`);
     }
     return lines.join("\n");
   }

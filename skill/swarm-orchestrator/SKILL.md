@@ -174,7 +174,7 @@ description: >-
    - 输入包: (1) 本卡 AC 与锁定不变量摘录；(2) 完整 git diff 与修改文件全文；(3) 上步真实门禁输出与退出码；(4) 本卡 write_scope 清单。
    - 四维度一票否决: 覆盖完整性 / 真实实现核查 / 写域与契约·ADR 一致性 / 工程术语合规。
    - Verdict-First 闭环: 仅 `VERDICT: PASS` 允许 closeout；最多返工 2 轮，仍未过则停止并标记 `--status blocked` 升级人类。
-6. Swarm 生命周期闭环：claim 后先 `swarmctl lock`（shared 模式必需）；完成后调用 `swarmctl done --agent <name> --task <id> --review PASS --review-ref <harness_job_id> --summary "..."`，之后检查下个可领任务或遇 `[SWARM_IDLE]` 立即停回合。
+6. Swarm 生命周期与 Policy 拦截自动交接闭环：`swarmctl claim` 后记下输出的 `ClaimToken`（后续每次 `lock` / `progress` / `unlock` / `done` 必须附带 `--claim-token <ClaimToken>`；若遇 `[SWARM_AGENT_BUSY]` / `[SWARM_STALE_CLAIM]` / `[SWARM_NOT_ASSIGNEE]` 立即停手）；claim 后先 `swarmctl lock`（shared 模式必需）；完成后调用 `swarmctl done --agent <name> --task <id> --claim-token <ClaimToken> --review PASS --review-ref <harness_job_id> --summary "..."`，之后检查下个可领任务或遇 `[SWARM_IDLE]` 立即停回合。若中途触发 `POLICY_DECISION_DENY` 策略误拦或上下文触顶：严禁标 `blocked`；若 `swarmctl` 仍可执行则运行 `swarmctl done --task <id> --claim-token <ClaimToken> --status todo --summary "【检查点接力】已完成...；worktree/commit...；review_session...；剩余与下一步..."`，且无论 `swarmctl` 是否被拦截，**必须在回复末尾输出标准交接块**（`<<<SWARM_HANDOFF>>>` 含 `task` / `worktree` / `review_session` / `completed` / `next` 到 `<<<END_SWARM_HANDOFF>>>`）后立刻停回合，由 Supervisor / AX Bridge 自动释放旧锁并开干净新窗携带交接上下文无缝接力。
 ```
 
 ### 3. 逐卡作战档案模板（`_swarm_briefings/T<NN>_<slug>.md`）

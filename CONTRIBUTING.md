@@ -23,6 +23,12 @@
      packages/ax-bridge/src/main.swift \
      packages/ax-bridge/src/SwarmAutoResume.swift \
      packages/ax-bridge/src/LocalBridgeServer.swift
+
+   # AXPress 有界重试策略
+   tests/ax-bridge/run_axpress_retry_policy_tests.sh
+
+   # SafetyGuard + foreground input guard red-team suites
+   tests/ax-bridge/run_safety_tests.sh
    swiftc -typecheck -framework Foundation -framework CoreGraphics -framework ImageIO -framework Vision \
      bin/gbatch-vision.swift
    swiftc -typecheck -framework AppKit -framework ApplicationServices \

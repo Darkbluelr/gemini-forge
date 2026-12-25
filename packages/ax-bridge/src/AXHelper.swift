@@ -409,6 +409,17 @@ enum AXHelper {
         return extractElements(arr as AnyObject)
     }
 
+    /// 读取侧边栏 AXOutline 的行列表：优先使用 kAXVisibleRowsAttribute，避免频繁查询 kAXChildrenAttribute
+    /// 触发 macOS SwiftUI List / NSOutlineView 强制物化离屏行与重算行高导致左边栏抖动；
+    /// 仅在 kAXVisibleRowsAttribute 为空时（非标准控件或 Electron）回退至 kAXChildrenAttribute。
+    static func outlineRowsPreferVisible(_ outline: AXUIElement) -> (rows: [AXUIElement], usedVisibleOnly: Bool) {
+        let visRows = elementsAttr(outline, kAXVisibleRowsAttribute)
+        if !visRows.isEmpty {
+            return (visRows, true)
+        }
+        return (elementsAttr(outline, kAXChildrenAttribute), false)
+    }
+
     static func actionNames(_ element: AXUIElement) -> [String] {
         var names: CFArray?
         let err = AXUIElementCopyActionNames(element, &names)

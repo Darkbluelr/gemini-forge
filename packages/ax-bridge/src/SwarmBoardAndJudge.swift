@@ -27,6 +27,9 @@ struct SwarmRunnableTask {
     let taskId: Int
     let taskTitle: String
     let priority: Int
+    let isHandover: Bool
+    let handoverBrief: String?
+    let worktreePath: String?
 }
 
 struct SwarmBoardSnapshot {
@@ -189,20 +192,64 @@ final class SwarmBoardScanner {
             } else if status == "todo", assignee.isEmpty, taskId > 0 {
                 let deps = (t["dependsOn"] as? [Int]) ?? []
                 if deps.allSatisfy({ doneIds.contains($0) }) {
-                    let prio = (t["priority"] as? Int) ?? 0
+                    let prio: Int = {
+                        if let n = t["priority"] as? Int { return n }
+                        let s = ((t["priority"] as? String) ?? "").lowercased()
+                        if s == "high" { return 2 }
+                        if s == "low" { return 0 }
+                        return 1
+                    }()
+                    let wtDict = t["worktree"] as? [String: Any]
+                    let wtStatus = ((wtDict?["status"] as? String) ?? "").lowercased()
+                    let wtPath = (wtDict?["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let handoverDict = t["handover"] as? [String: Any]
+                    let handoverSummary = (handoverDict?["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let notesArr = (t["notes"] as? [[String: Any]]) ?? []
+                    let recentNoteTexts = notesArr.suffix(4).compactMap { ($0["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    let bestNote = recentNoteTexts.reversed().first(where: {
+                        $0.contains("【检查点接力】") || $0.contains("<<<SWARM_HANDOFF>>>") || $0.contains("POLICY_DECISION_DENY") || $0.contains("--session ") || $0.contains("干净新窗口接力")
+                    }) ?? recentNoteTexts.last ?? ""
+                    let noteHasHandover = recentNoteTexts.contains {
+                        $0.contains("【检查点接力】") ||
+                        $0.contains("<<<SWARM_HANDOFF>>>") ||
+                        $0.lowercased().contains("policy_decision_deny") ||
+                        $0.lowercased().contains("3p_tool_sybill_policy") ||
+                        $0.contains("干净新窗口接力") ||
+                        $0.contains("WIP handover committed")
+                    }
+                    let isHandover = (wtStatus == "handover") || !handoverSummary.isEmpty || noteHasHandover
+                    let rawBriefSource = !handoverSummary.isEmpty ? handoverSummary : bestNote
+                    let handoverBrief: String? = isHandover ? {
+                        let extracted = SwarmResumeJudge.extractStructuredHandoff(from: rawBriefSource)
+                        let body = extracted?.summary ?? String(rawBriefSource.prefix(700))
+                        var parts: [String] = ["【检查点接力】任务 #\(taskId)（\(String(title.prefix(60)))）"]
+                        if let wp = extracted?.worktreePath ?? wtPath, !wp.isEmpty, !body.contains(wp) {
+                            parts.append("Worktree: \(wp)")
+                        }
+                        if let sess = extracted?.reviewSession, !sess.isEmpty, !body.contains(sess) {
+                            parts.append("审查会话(--session): \(sess)")
+                        }
+                        if !body.isEmpty { parts.append(body) }
+                        return String(parts.joined(separator: " | ").prefix(950))
+                    }() : nil
+
                     runnable.append(SwarmRunnableTask(
                         boardFile: filePath,
                         swarmName: swarmName,
                         projectPath: projectPath,
                         taskId: taskId,
                         taskTitle: title,
-                        priority: prio
+                        priority: prio,
+                        isHandover: isHandover,
+                        handoverBrief: handoverBrief,
+                        worktreePath: wtPath
                     ))
                 }
             }
         }
 
         runnable.sort {
+            if $0.isHandover != $1.isHandover { return $0.isHandover && !$1.isHandover }
             if $0.priority != $1.priority { return $0.priority > $1.priority }
             return $0.taskId < $1.taskId
         }
@@ -236,6 +283,17 @@ struct SwarmJudgeVerdict {
     let source: String // "hard_guard" | "rules" | "llm"
 }
 
+struct StructuredHandoffExtract {
+    let hasExplicitBlock: Bool
+    let blockType: String
+    let rawBlock: String
+    let summary: String
+    let reviewSession: String?
+    let worktreePath: String?
+    let projectPath: String?
+    let nextStep: String
+}
+
 enum SwarmResumeJudge {
     private static func stripCodeForProseCheck(_ raw: String) -> String {
         let noFenced = raw.replacingOccurrences(of: #"(?s)```.*?```"#, with: " ", options: .regularExpression)
@@ -251,6 +309,236 @@ enum SwarmResumeJudge {
         return String(joined.suffix(maxChars))
     }
 
+    private static func firstRegexGroup(_ pattern: String, in text: String, options: NSRegularExpression.Options = [.caseInsensitive]) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+        let ns = text as NSString
+        guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 2 else { return nil }
+        let r = m.range(at: 1)
+        guard r.location != NSNotFound else { return nil }
+        return ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func hasPolicyToken(in text: String) -> Bool {
+        if firstRegexGroup(#"(?<![a-z0-9_])(3p_tool_sybill_policy|policy_decision_deny)(?![a-z0-9_])"#, in: text) != nil {
+            return true
+        }
+        let low = text.lowercased()
+        if firstRegexGroup(#"\b(sybill)\b"#, in: low) != nil && firstRegexGroup(#"\b(deny)\b"#, in: low) != nil {
+            return true
+        }
+        if low.contains("永久拦截") && (low.contains("run_command") || low.contains("client:") || low.contains("工具") || low.contains("命令")) {
+            return true
+        }
+        return false
+    }
+
+    private static func isPassingTestOrFixProse(_ text: String) -> Bool {
+        let low = text.lowercased()
+        let hasTestPass =
+            low.contains("tests passed") || low.contains("test passed") ||
+            low.contains("vitest") || low.contains("pytest") || low.contains("assert.") ||
+            low.contains("回归测试") || low.contains("用例通过") || low.contains("单测通过")
+        guard hasTestPass else { return false }
+        let hasRealRefusal =
+            low.contains("policy check failed") || low.contains("无法写入") || low.contains("无法执行") ||
+            low.contains("无法继续") || low.contains("策略误拦") || low.contains("策略误判") ||
+            low.contains("被拒绝") || low.contains("已被拦截") || low.contains("永久拦截") ||
+            low.contains("已释放锁") || low.contains("退出接力") || low.contains("干净新窗口接力") ||
+            low.contains("[swarm_todo]") || low.contains("<<<swarm_handoff>>>") || low.contains("<<<handoff_prompt>>>")
+        return !hasRealRefusal
+    }
+
+    private static func hasActiveHandoverCue(in tailLow: String) -> Bool {
+        if tailLow.contains("<<<swarm_handoff>>>") || tailLow.contains("<<<handoff_prompt>>>") {
+            return true
+        }
+        let handoverCues = [
+            "干净新窗口接力", "新窗口接力", "等待干净新窗", "等待新窗", "请换干净新窗",
+            "请换新窗", "换新窗口", "接力指令", "交接提示词", "交接记录",
+            "退出接力", "[swarm_todo]", "--status todo", "已退回 todo", "待新窗口接力"
+        ]
+        guard handoverCues.contains(where: { tailLow.contains($0) }) else { return false }
+        if tailLow.contains("[swarm_done]") && !tailLow.contains("[swarm_todo]") && !tailLow.contains("接力") {
+            return false
+        }
+        return true
+    }
+
+    /// 从回复或检查点笔记中提取结构化交接上下文（优先解析 <<<SWARM_HANDOFF>>> / <<<HANDOFF_PROMPT>>>，兼容自然语言接力段与 --session / worktree 提取）
+    static func extractStructuredHandoff(from reply: String) -> StructuredHandoffExtract? {
+        let raw = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+
+        let rawSession = firstRegexGroup(#"--session\s+["']?([A-Za-z0-9][A-Za-z0-9._:-]{5,100})["']?"#, in: raw)
+            ?? firstRegexGroup(#"\bsession_id\s*[=：:]\s*["'`]?([A-Za-z0-9][A-Za-z0-9._:-]{5,100})["'`]?"#, in: raw)
+            ?? firstRegexGroup(#"\breview_session\s*[=：:]\s*["'`]?([A-Za-z0-9][A-Za-z0-9._:-]{5,100})["'`]?"#, in: raw)
+        let reviewSession: String? = {
+            guard let s = rawSession, !s.isEmpty else { return nil }
+            let low = s.lowercased()
+            return ["none", "null", "n/a", "无", "-"].contains(low) ? nil : s
+        }()
+        let worktreePath = firstRegexGroup(#"((?:/[^\s"'`<>()（）,，;；]+)+/\.swarm/worktrees/[A-Za-z0-9._-]+)"#, in: raw, options: [])
+
+        // 1) 标准显式交接块 <<<SWARM_HANDOFF>>> / <<<HANDOFF_PROMPT>>>
+        if let re = try? NSRegularExpression(
+            pattern: #"<<<\s*(SWARM_HANDOFF|HANDOFF_PROMPT)\s*>>>([\s\S]*?)<<<\s*END_\1\s*>>>"#,
+            options: [.caseInsensitive]
+        ) {
+            let ns = raw as NSString
+            if let m = re.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 3 {
+                let bType = ns.substring(with: m.range(at: 1)).uppercased()
+                let body = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                var fields: [String: String] = [:]
+                var currentKey: String? = nil
+                for rawLine in body.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if line.isEmpty { continue }
+                    if let kvRe = try? NSRegularExpression(pattern: #"^([a-zA-Z_][a-zA-Z0-9_-]{0,24})\s*[:：]\s*(.*)$"#),
+                       let km = kvRe.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)),
+                       km.numberOfRanges >= 3 {
+                        let k = (line as NSString).substring(with: km.range(at: 1)).lowercased()
+                        let v = (line as NSString).substring(with: km.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        currentKey = k
+                        fields[k] = v
+                    } else if let ck = currentKey {
+                        fields[ck] = ((fields[ck] ?? "") + "\n" + line).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        fields["prompt"] = ((fields["prompt"] ?? "") + "\n" + line).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+                let cleanSess: String? = {
+                    let v = (fields["review_session"] ?? fields["session"] ?? fields["session_id"] ?? reviewSession ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return v.isEmpty || ["none", "null", "n/a", "无", "-"].contains(v.lowercased()) ? nil : v
+                }()
+                let cleanWt: String? = {
+                    let v = (fields["worktree"] ?? fields["worktree_path"] ?? worktreePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return v.isEmpty || ["none", "null", "n/a", "无", "-"].contains(v.lowercased()) ? nil : v
+                }()
+                let cleanProj: String? = {
+                    let v = (fields["project"] ?? fields["repo"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return v.isEmpty || ["none", "null", "n/a", "无", "-"].contains(v.lowercased()) ? nil : v
+                }()
+                var parts: [String] = []
+                if let wp = cleanWt { parts.append("Worktree: \(wp)") }
+                if let c = fields["commit"], !c.isEmpty { parts.append("Commit: \(c)") }
+                if let s = cleanSess { parts.append("审查会话(--session): \(s)") }
+                if let comp = fields["completed"], !comp.isEmpty { parts.append("已完成: \(comp)") }
+                if let nxt = fields["next"], !nxt.isEmpty { parts.append("下一步: \(nxt)") }
+                if parts.isEmpty, let pr = fields["prompt"], !pr.isEmpty { parts.append(pr) }
+                let joined = parts.isEmpty ? body : parts.joined(separator: " | ")
+                let compact = AXHelper.normalizeText(joined, maxLength: 900)
+                return StructuredHandoffExtract(
+                    hasExplicitBlock: true,
+                    blockType: bType,
+                    rawBlock: String(body.prefix(1400)),
+                    summary: compact,
+                    reviewSession: cleanSess,
+                    worktreePath: cleanWt,
+                    projectPath: cleanProj,
+                    nextStep: fields["next"] ?? fields["prompt"] ?? ""
+                )
+            }
+        }
+
+        // 2) 自然语言接力段落回退（如「干净新窗口接力指令」「交接提示词」）
+        if let sec = firstRegexGroup(
+            #"(?:^|\n)\s*(?:#{1,4}\s*)?(?:干净新窗口接力指令|新窗口接力指令|新窗接力指令|接力指令|交接提示词|交接说明)\s*[:：]?\s*\n+([\s\S]{15,900})"#,
+            in: raw
+        ) {
+            let cleanSec = AXHelper.normalizeText(sec, maxLength: 750)
+            var parts: [String] = []
+            if let wp = worktreePath, !cleanSec.contains(wp) { parts.append("Worktree: \(wp)") }
+            if let s = reviewSession, !cleanSec.contains(s) { parts.append("审查会话(--session): \(s)") }
+            parts.append(cleanSec)
+            return StructuredHandoffExtract(
+                hasExplicitBlock: false,
+                blockType: "NATURAL_SECTION",
+                rawBlock: cleanSec,
+                summary: String(parts.joined(separator: " | ").prefix(900)),
+                reviewSession: reviewSession,
+                worktreePath: worktreePath,
+                projectPath: nil,
+                nextStep: cleanSec
+            )
+        }
+
+        if let ck = firstRegexGroup(#"【检查点接力】([\s\S]{10,1200})"#, in: raw) {
+            let full = AXHelper.normalizeText("【检查点接力】\(ck)", maxLength: 900)
+            var parts = [full]
+            if let s = reviewSession, !full.contains(s) { parts.append("审查会话(--session): \(s)") }
+            return StructuredHandoffExtract(
+                hasExplicitBlock: false,
+                blockType: "CHECKPOINT_NOTE",
+                rawBlock: full,
+                summary: String(parts.joined(separator: " | ").prefix(900)),
+                reviewSession: reviewSession,
+                worktreePath: worktreePath,
+                projectPath: nil,
+                nextStep: full
+            )
+        }
+
+        if reviewSession != nil || worktreePath != nil {
+            let tail = AXHelper.normalizeText(stripCodeForProseCheck(raw), maxLength: 420)
+            var parts: [String] = []
+            if let wp = worktreePath, !tail.contains(wp) { parts.append("Worktree: \(wp)") }
+            if let s = reviewSession, !tail.contains(s) { parts.append("审查会话(--session): \(s)") }
+            if !tail.isEmpty { parts.append(tail) }
+            return StructuredHandoffExtract(
+                hasExplicitBlock: false,
+                blockType: "EXTRACTED_META",
+                rawBlock: tail,
+                summary: String(parts.joined(separator: " | ").prefix(900)),
+                reviewSession: reviewSession,
+                worktreePath: worktreePath,
+                projectPath: nil,
+                nextStep: tail
+            )
+        }
+
+        return nil
+    }
+
+    /// 构造可直接发送至干净新窗口（或一键复制到剪贴板）的交接提示词（同时支持 Swarm 任务与普通单窗任务）
+    static func buildCleanWindowHandoffPrompt(
+        title: String,
+        reply: String,
+        task: SwarmInProgressTask? = nil
+    ) -> String {
+        let extracted = extractStructuredHandoff(from: reply)
+        if let t = task {
+            let projFlag = t.projectPath.isEmpty ? "" : " --project \"\(t.projectPath)\""
+            var lines: [String] = [
+                "接力任务 #\(t.taskId)（\(t.taskTitle)）— 原窗口 \(t.assignee) 触发单会话 POLICY_DECISION_DENY 策略误拦，已由干净新窗口接管。",
+                "1. 先运行 `/opt/homebrew/bin/swarmctl claim\(projFlag) --swarm \"\(t.swarmName)\" --agent \"<新署名>\" --task \(t.taskId)` 认领并核对工作区状态与既有改动。",
+            ]
+            if let ex = extracted, !ex.summary.isEmpty {
+                lines.append("2. 上一窗口交接上下文：\(ex.summary)")
+            } else {
+                let tail = AXHelper.normalizeText(stripCodeForProseCheck(reply), maxLength: 500)
+                if !tail.isEmpty { lines.append("2. 上一窗口进度摘要：\(tail)") }
+            }
+            lines.append("3. 请直接续做剩余步骤与必要验证/审查，完成后执行 `swarmctl done` 结单。")
+            return lines.joined(separator: "\n")
+        } else {
+            var lines: [String] = [
+                "接力上一会话「\(AXHelper.normalizeText(title, maxLength: 60))」（原会话触发单会话 POLICY_DECISION_DENY 策略误拦，已切换至干净新窗口继续）："
+            ]
+            if let ex = extracted {
+                if let p = ex.projectPath, !p.isEmpty { lines.append("项目目录：\(p)") }
+                if let wp = ex.worktreePath, !wp.isEmpty { lines.append("工作区：\(wp)") }
+                if let s = ex.reviewSession, !s.isEmpty { lines.append("外部审查会话（--session）：\(s)") }
+                lines.append(ex.rawBlock.isEmpty ? ex.summary : ex.rawBlock)
+            } else {
+                let tail = AXHelper.normalizeText(stripCodeForProseCheck(reply), maxLength: 700)
+                lines.append(tail.isEmpty ? "请先检查当前工作区改动与测试状态，继续完成上一会话未完成的目标。" : tail)
+            }
+            lines.append("请直接核对现场并完成剩余步骤与验证，无需重复已完成的工作。")
+            return lines.joined(separator: "\n")
+        }
+    }
+
     /// 绝对安全前置拦截（无任务依赖版本，供 Swarm 续跑、空闲唤醒与普通蓝点会话共用，Fail-Closed）
     /// 要求具备结构化错误横幅、明确拒绝/移交句式或回复末尾显式阻塞语句，避免普通编码/审计对话提及术语时误拉黑。
     static func hardPreFilterSnapshot(
@@ -260,7 +548,8 @@ enum SwarmResumeJudge {
         let hasErrorBanner = !bannerLow.isEmpty
         let rawReply = snapshot.lastAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
         let proseReplyLow = stripCodeForProseCheck(rawReply).lowercased()
-        let proseTailLow = tailLines(proseReplyLow, maxLines: 8, maxChars: 700)
+        let proseHeadLow = String(proseReplyLow.prefix(650))
+        let proseTailLow = tailLines(proseReplyLow, maxLines: 14, maxChars: 950)
         let proseEndLow = tailLines(proseReplyLow, maxLines: 4, maxChars: 360)
 
         // 0) 会话已被服务端策略永久封禁工具权限（长上下文压缩触发 3p_tool_sybill_policy / POLICY_DECISION_DENY）-> 永久拉黑该旧会话，绝不再续跑！
@@ -269,22 +558,33 @@ enum SwarmResumeJudge {
             bannerLow.contains("policy_decision_deny") ||
             (bannerLow.contains("sybill") && bannerLow.contains("deny"))
         )
-        let hasPolicyTokenInProse =
-            proseTailLow.contains("3p_tool_sybill_policy") ||
-            proseTailLow.contains("policy_decision_deny") ||
-            (proseTailLow.contains("sybill") && proseTailLow.contains("deny"))
         let refusalOrHandoverMarkers = [
-            "无法继续", "无法执行", "已被拦截", "永久拦截", "已被封禁", "永久封禁",
+            "无法继续", "无法执行", "无法写入", "已被拦截", "永久拦截", "已被封禁", "永久封禁",
+            "策略误拦", "策略误判", "策略拦截", "检查点接力", "干净新窗口", "新窗口接力", "已释放锁", "释放锁",
             "被服务端策略", "工具权限被拒", "工具调用被拒", "新建一个空白会话", "新开一个空白会话",
             "换新窗口", "重新开一个会话", "start a new chat", "cannot execute", "cannot run",
-            "tool calls are blocked", "blocked by policy", "permanently blocked", "denied by policy"
+            "tool calls are blocked", "blocked by policy", "permanently blocked", "denied by policy",
+            "policy check failed", "for policy: 3p_tool_sybill_policy",
+            "<<<swarm_handoff>>>", "<<<handoff_prompt>>>"
         ]
-        let hasRefusalContext = refusalOrHandoverMarkers.contains { proseTailLow.contains($0) }
+        let tailHasPolicy = hasPolicyToken(in: proseTailLow)
+        let tailHasRefusal = refusalOrHandoverMarkers.contains { proseTailLow.contains($0) }
+        let headHasPolicy = hasPolicyToken(in: proseHeadLow)
+        let headHasRefusal = refusalOrHandoverMarkers.contains { proseHeadLow.contains($0) }
+        let headPolicyWithTailHandover = headHasPolicy && headHasRefusal && hasActiveHandoverCue(in: proseTailLow)
+        let blockPolicyHit: Bool = {
+            if let ex = extractStructuredHandoff(from: rawReply), ex.hasExplicitBlock {
+                return hasPolicyToken(in: ex.rawBlock)
+            }
+            return false
+        }()
         let explicitHandoverBlocked =
             proseEndLow.contains("在当前会话内无法继续执行本地") ||
             (proseEndLow.contains("永久拦截") && (proseEndLow.contains("本地工具") || proseEndLow.contains("命令") || proseEndLow.contains("工具调用"))) ||
             (proseEndLow.contains("新建一个空白会话") && (proseEndLow.contains("无法") || proseEndLow.contains("拦截") || proseEndLow.contains("封禁")))
-        let isPolicyPoisoned = bannerPolicyPoisoned || (hasPolicyTokenInProse && hasRefusalContext) || explicitHandoverBlocked
+        let prosePolicyHit = ((tailHasPolicy && tailHasRefusal) || headPolicyWithTailHandover || blockPolicyHit || explicitHandoverBlocked)
+            && !isPassingTestOrFixProse(proseTailLow)
+        let isPolicyPoisoned = bannerPolicyPoisoned || prosePolicyHit
         if isPolicyPoisoned {
             return SwarmJudgeVerdict(
                 action: .waitHuman,
@@ -851,5 +1151,306 @@ Worker 名称: \(task.assignee)
                 completion(false, "HTTP 200 但响应非 OpenAI choices 格式 (\(ms)ms)")
             }
         }.resume()
+    }
+}
+
+// ============================================================================
+// MARK: - 执行层硬护栏：Swarm Worktree / 任务归属防踩踏门禁
+// ============================================================================
+
+struct SwarmOwnershipConflict {
+    let swarmName: String
+    let taskId: Int
+    let ownerAgent: String
+    let ownerConversationId: String?
+    let currentConversationId: String
+    let targetSummary: String
+    let reason: String
+}
+
+enum SwarmWorktreeOwnershipGuard {
+    private struct TargetRef {
+        let projectPath: String
+        let taskId: Int
+        let swarmHint: String?
+        let worktreePath: String?
+    }
+
+    static func sanitizeBoardKeyPart(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = trimmed.isEmpty ? "default" : trimmed
+        let replaced = source.replacingOccurrences(
+            of: #"[^a-zA-Z0-9\u4e00-\u9fff._-]+"#,
+            with: "_",
+            options: .regularExpression
+        )
+        let stripped = replaced.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let effective = stripped.isEmpty ? "default" : stripped
+        return String(effective.prefix(96))
+    }
+
+    static func boardOpsKey(projectPath: String, swarmName: String) -> String {
+        let base = (projectPath as NSString).lastPathComponent
+        let prefix = base.isEmpty ? "global" : base
+        return sanitizeBoardKeyPart("\(prefix)__\(swarmName.isEmpty ? "default" : swarmName)")
+    }
+
+    private static func parseIsoMs(_ raw: Any?) -> Double {
+        guard let str = raw as? String, !str.isEmpty else { return 0 }
+        let f1 = ISO8601DateFormatter()
+        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f1.date(from: str) { return d.timeIntervalSince1970 * 1000.0 }
+        let f2 = ISO8601DateFormatter()
+        f2.formatOptions = [.withInternetDateTime]
+        if let d = f2.date(from: str) { return d.timeIntervalSince1970 * 1000.0 }
+        return 0
+    }
+
+    private static func extractTargets(from cardText: String) -> [TargetRef] {
+        var results: [TargetRef] = []
+        var seen = Set<String>()
+        let ns = cardText as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        // Pattern 1: Explicit `.swarm/worktrees/[<swarm>-]t<id>` directory references
+        if let wtRe = try? NSRegularExpression(
+            pattern: #"((?:/[^\s"'`<>()（）,，;；]+)+)/\.swarm/worktrees/(?:[A-Za-z0-9._-]+-)?t(\d+)(?=$|[/\s"'`<>()（）,，;；])"#
+        ) {
+            for m in wtRe.matches(in: cardText, options: [], range: fullRange) where m.numberOfRanges >= 3 {
+                let proj = ns.substring(with: m.range(at: 1))
+                let tidStr = ns.substring(with: m.range(at: 2))
+                let fullWt = ns.substring(with: m.range(at: 0))
+                if let tid = Int(tidStr), tid > 0 {
+                    let key = "\(proj)#\(tid)"
+                    if seen.insert(key).inserted {
+                        results.append(TargetRef(projectPath: proj, taskId: tid, swarmHint: nil, worktreePath: fullWt))
+                    }
+                }
+            }
+        }
+
+        // Pattern 2: Mutating `swarmctl` commands (`lock|unlock|progress|done|update`) targeting `--project` + `--task <id>`
+        if let cmdRe = try? NSRegularExpression(
+            pattern: #"\bswarmctl\s+(?:lock|unlock|progress|done|update)\b([^\n;&|]+)"#,
+            options: [.caseInsensitive]
+        ) {
+            let projRe = try? NSRegularExpression(pattern: #"--project(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s]+))"#)
+            let swarmRe = try? NSRegularExpression(pattern: #"--swarm(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s]+))"#)
+            let taskRe = try? NSRegularExpression(pattern: #"--(?:task|id)(?:\s+|=)(\d+)"#)
+            for m in cmdRe.matches(in: cardText, options: [], range: fullRange) where m.numberOfRanges >= 2 {
+                let segment = ns.substring(with: m.range(at: 1))
+                let segNs = segment as NSString
+                let segRange = NSRange(location: 0, length: segNs.length)
+                func firstNonEmpty(_ re: NSRegularExpression?) -> String? {
+                    guard let hit = re?.firstMatch(in: segment, options: [], range: segRange) else { return nil }
+                    for idx in 1..<hit.numberOfRanges {
+                        let r = hit.range(at: idx)
+                        if r.location != NSNotFound, r.length > 0 {
+                            return segNs.substring(with: r)
+                        }
+                    }
+                    return nil
+                }
+                if let proj = firstNonEmpty(projRe),
+                   let tidStr = firstNonEmpty(taskRe),
+                   let tid = Int(tidStr), tid > 0 {
+                    let sw = firstNonEmpty(swarmRe)
+                    let key = "\(proj)#\(tid)#\(sw ?? "")"
+                    if seen.insert(key).inserted {
+                        results.append(TargetRef(projectPath: proj, taskId: tid, swarmHint: sw, worktreePath: nil))
+                    }
+                }
+            }
+        }
+
+        return results
+    }
+
+    private static func lookupCaseInsensitive(_ dict: [String: Any], key: String) -> Any? {
+        if let direct = dict[key] { return direct }
+        let low = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for (k, v) in dict {
+            if k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == low {
+                return v
+            }
+        }
+        return nil
+    }
+
+    private static func isManagerConversation(convId: String, title: String, ops: [String: Any], boardAgents: [String: Any]) -> Bool {
+        let convMap = (ops["conversationIdByAgent"] as? [String: Any]) ?? [:]
+        let managerNames = Set(((ops["managerNames"] as? [String]) ?? []).map { $0.lowercased() })
+        for (agentName, rawCid) in convMap {
+            guard let cid = rawCid as? String, cid == convId else { continue }
+            let low = agentName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if low == "manager" || low.contains("-mgr-") || managerNames.contains(low) {
+                return true
+            }
+            if let agentObj = lookupCaseInsensitive(boardAgents, key: agentName) as? [String: Any],
+               ((agentObj["role"] as? String) ?? "").lowercased() == "manager" {
+                return true
+            }
+        }
+        let tLow = title.lowercased()
+        if tLow.contains("-mgr-") && !managerNames.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private static func priorTaskCloseMs(task: [String: Any], events: [[String: Any]]) -> Double {
+        let claimedAtMs = parseIsoMs(task["claimedAt"])
+        guard claimedAtMs > 0 else { return 0 }
+        var latest: Double = 0
+        func consider(_ raw: Any?) {
+            let ms = parseIsoMs(raw)
+            if ms > 0 && ms <= claimedAtMs + 5000.0 && ms > latest {
+                latest = ms
+            }
+        }
+        consider(task["reopenedAt"])
+        if let hist = task["claimHistory"] as? [[String: Any]] {
+            for h in hist {
+                let to = (h["to"] as? String) ?? ""
+                let from = (h["from"] as? String) ?? ""
+                if to == "blocked" || to == "todo" || from == "blocked" {
+                    consider(h["at"])
+                }
+            }
+        }
+        if let tid = task["id"] as? Int {
+            let tag = "#\(tid)"
+            for ev in events {
+                let type = (ev["type"] as? String) ?? ""
+                guard type == "task_blocked" || type == "task_todo" else { continue }
+                let text = (ev["text"] as? String) ?? ""
+                if text.contains(tag) {
+                    consider(ev["at"])
+                }
+            }
+        }
+        return latest
+    }
+
+    static func checkConflict(
+        cardText: String,
+        conversationId: String?,
+        conversationTitle: String = "",
+        swarmHomeDir: String? = nil
+    ) -> SwarmOwnershipConflict? {
+        guard let curConvId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !curConvId.isEmpty else {
+            return nil
+        }
+        let targets = extractTargets(from: cardText)
+        guard !targets.isEmpty else { return nil }
+
+        let fm = FileManager.default
+        let resolvedHome = swarmHomeDir
+            ?? ProcessInfo.processInfo.environment[BrandDefaults.swarmHomeEnvKey]
+            ?? (fm.homeDirectoryForCurrentUser.path as NSString).appendingPathComponent(BrandDefaults.defaultSwarmHomeDirName)
+        let opsDir = (resolvedHome as NSString).appendingPathComponent("ops")
+
+        for target in targets {
+            let normProj = SecurityPolicy.expandAndNormalizePath(target.projectPath)
+            let swarmDir = (normProj as NSString).appendingPathComponent(".swarm")
+            guard let files = try? fm.contentsOfDirectory(atPath: swarmDir) else { continue }
+            let boardFiles = files.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }
+
+            for fname in boardFiles {
+                let boardNameFromFile = (fname as NSString).deletingPathExtension
+                if let hint = target.swarmHint, !hint.isEmpty,
+                   boardNameFromFile.lowercased() != hint.lowercased() {
+                    continue
+                }
+                let fullPath = (swarmDir as NSString).appendingPathComponent(fname)
+                guard let data = fm.contents(atPath: fullPath),
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continue
+                }
+                if root["finishedAt"] != nil && !(root["finishedAt"] is NSNull) {
+                    continue
+                }
+                let swarmName = (root["swarm"] as? String) ?? boardNameFromFile
+                if let hint = target.swarmHint, !hint.isEmpty,
+                   swarmName.lowercased() != hint.lowercased() {
+                    continue
+                }
+                guard let tasks = root["tasks"] as? [[String: Any]],
+                      let task = tasks.first(where: { ($0["id"] as? Int) == target.taskId }) else {
+                    continue
+                }
+                let status = (task["status"] as? String) ?? ""
+                guard status == "in_progress",
+                      let assignee = (task["assignee"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !assignee.isEmpty else {
+                    continue
+                }
+
+                // If targeting a specific worktree path and the task explicitly records a different worktree path, skip unrelated boards.
+                if let targetWt = target.worktreePath,
+                   let taskWtObj = task["worktree"] as? [String: Any],
+                   let taskWtPath = taskWtObj["path"] as? String,
+                   !taskWtPath.isEmpty,
+                   SecurityPolicy.expandAndNormalizePath(taskWtPath) != SecurityPolicy.expandAndNormalizePath(targetWt) {
+                    continue
+                }
+
+                let opsPath = (opsDir as NSString).appendingPathComponent("\(boardOpsKey(projectPath: normProj, swarmName: swarmName)).json")
+                guard let opsData = fm.contents(atPath: opsPath),
+                      let ops = try? JSONSerialization.jsonObject(with: opsData) as? [String: Any] else {
+                    continue
+                }
+                let boardAgents = (root["agents"] as? [String: Any]) ?? [:]
+                if isManagerConversation(convId: curConvId, title: conversationTitle, ops: ops, boardAgents: boardAgents) {
+                    continue
+                }
+
+                // Rule 1: If the current conversation is explicitly retired for this task, ALWAYS block!
+                if let retiredMap = ops["retiredConversationsByTask"] as? [String: Any],
+                   let retiredList = retiredMap[String(target.taskId)] as? [String],
+                   retiredList.contains(curConvId) {
+                    return SwarmOwnershipConflict(
+                        swarmName: swarmName,
+                        taskId: target.taskId,
+                        ownerAgent: assignee,
+                        ownerConversationId: lookupCaseInsensitive((ops["conversationIdByAgent"] as? [String: Any]) ?? [:], key: assignee) as? String,
+                        currentConversationId: curConvId,
+                        targetSummary: target.worktreePath ?? "task #\(target.taskId)",
+                        reason: "当前会话 (\(curConvId)) 已被标记为 #\(target.taskId) 的退役旧会话（现归属 \(assignee)），严禁继续操作其工作区/任务"
+                    )
+                }
+
+                // Rule 2: If the active assignee is freshly bound to a DIFFERENT conversationId, block!
+                let convMap = (ops["conversationIdByAgent"] as? [String: Any]) ?? [:]
+                guard let ownerConvId = (lookupCaseInsensitive(convMap, key: assignee) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !ownerConvId.isEmpty,
+                      ownerConvId != curConvId else {
+                    continue
+                }
+
+                // Guard against false-positive blocking if ownerConvId itself predates a reopen/reclaim of this task
+                let boundMap = (ops["conversationBoundAtByAgent"] as? [String: Any]) ?? [:]
+                let boundAtMs = (lookupCaseInsensitive(boundMap, key: assignee) as? NSNumber)?.doubleValue ?? 0
+                let events = (root["events"] as? [[String: Any]]) ?? []
+                let priorClose = priorTaskCloseMs(task: task, events: events)
+                let claimedAtMs = parseIsoMs(task["claimedAt"])
+                if priorClose > 0 && claimedAtMs >= priorClose && (boundAtMs == 0 || boundAtMs < priorClose) {
+                    continue
+                }
+
+                return SwarmOwnershipConflict(
+                    swarmName: swarmName,
+                    taskId: target.taskId,
+                    ownerAgent: assignee,
+                    ownerConversationId: ownerConvId,
+                    currentConversationId: curConvId,
+                    targetSummary: target.worktreePath ?? "task #\(target.taskId)",
+                    reason: "Swarm 任务 #\(target.taskId)（\(swarmName)）当前归属于 \(assignee)（绑定会话 \(ownerConvId)），与当前会话 (\(curConvId)) 不一致，已拦截防双窗并发踩踏 \(target.worktreePath ?? "同一任务")"
+                )
+            }
+        }
+        return nil
     }
 }

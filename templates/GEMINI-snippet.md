@@ -16,6 +16,7 @@
     * 并发校验：`gbatch check -c "cmd1" -c "cmd2"`（默认并发压进 10 秒同步返回，减少 `command_status` 轮询；有前后依赖时加 `--serial`）
     * 一次调用混合批处理：`gbatch batch <<'JSON' {"steps":[{"read":["a.ts:1-80"]},{"sym":{"names":["Foo"],"scope":"src"}},{"refs":{"pattern":"Foo","scope":"src"}},{"patch":[...]},{"check":["<test>"]}]} JSON`（只读步骤并行、patch 原子、失败即停）；同一轮只发 1 个 `run_command`，后台命令用 `command_status` 且 `WaitDurationSeconds=45`
     * 离线读图/截图诊断：`gbatch image shot1.png shot2.png`（本地 Apple Vision OCR + 黑白屏/主题/坐标诊断，0 网络依赖；仅当网络正常且需像素级美学评审时才对图片使用 `view_file`）。
+    * 单会话 `POLICY_DECISION_DENY` 策略误拦自动交接：立即停止重试被拦命令；若在 Swarm 看板且 `swarmctl` 仍可用，执行 `swarmctl done --task <id> --status todo --summary "【检查点接力】..."` 留存 worktree/commit/审查 `--session` 与下一步指令，并始终在回复末尾附带 `<<<SWARM_HANDOFF>>> ... <<<END_SWARM_HANDOFF>>>`（单窗非 Swarm 任务用 `<<<HANDOFF_PROMPT>>> ... <<<END_HANDOFF_PROMPT>>>`）交接块，供 Supervisor / AX Bridge 自动开干净新窗无缝接力。
 ```
 
 ---
