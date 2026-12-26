@@ -574,15 +574,6 @@ export async function launchHandoverWorker(
       reserveFor: nextName,
       handoffSummary: handoffBrief,
     });
-    if (releaseRes.released && releaseRes.oldAssignee && taskId != null) {
-      const oldKey = lookupAgentKey(ops.conversationIdByAgent, releaseRes.oldAssignee);
-      if (oldKey && ops.conversationIdByAgent[oldKey]) {
-        retireConversationForTask(ops, taskId, ops.conversationIdByAgent[oldKey]);
-        delete ops.conversationIdByAgent[oldKey];
-        if (ops.conversationBoundAtByAgent) delete ops.conversationBoundAtByAgent[oldKey];
-        ctx.store.writeBoardOps(proj, sw, ops);
-      }
-    }
 
     const res = await ctx.launchFn({
       workers: [{ name: nextName, role: "worker", mode: "cli", focus: handoffBrief, ...(taskId != null ? { taskId } : {}) }],
@@ -602,6 +593,14 @@ export async function launchHandoverWorker(
 
     const doneAt = Date.now();
     if (res.ok) {
+      if (releaseRes.released && releaseRes.oldAssignee && taskId != null) {
+        const oldKey = lookupAgentKey(ops.conversationIdByAgent, releaseRes.oldAssignee);
+        if (oldKey && ops.conversationIdByAgent[oldKey]) {
+          retireConversationForTask(ops, taskId, ops.conversationIdByAgent[oldKey]);
+          delete ops.conversationIdByAgent[oldKey];
+          if (ops.conversationBoundAtByAgent) delete ops.conversationBoundAtByAgent[oldKey];
+        }
+      }
       const convId = res.results?.[0]?.conversationId || null;
       ops.respawnCount = (ops.respawnCount || 0) + 1;
       ops.lastRespawnAt = doneAt;

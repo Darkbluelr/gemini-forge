@@ -2260,9 +2260,7 @@ final class AppWatcher {
             app: app,
             button: button,
             matchedTitle: matchedTitle,
-            context: ctx,
-            conversationId: currentConvId ?? activeSwitchedConversation?.id,
-            conversationTitle: convTitle.isEmpty ? (activeSwitchedConversation?.title ?? "") : convTitle
+            context: ctx
         )
 
         if !decision.allowed {

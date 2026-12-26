@@ -627,9 +627,7 @@ final class SafetyGuard {
         app: NSRunningApplication,
         button: AXUIElement,
         matchedTitle: String,
-        context: ParentContext,
-        conversationId: String? = nil,
-        conversationTitle: String = ""
+        context: ParentContext
     ) -> SafetyDecision {
         // L1：系统高危进程硬拦截
         if SafetyGuard.isForbiddenProcess(app) {
@@ -734,15 +732,11 @@ final class SafetyGuard {
             )
         }
 
-        return evaluateCardContext(context, conversationId: conversationId, conversationTitle: conversationTitle)
+        return evaluateCardContext(context)
     }
 
     /// 卡片内容与分级策略核心评估入口（与 AXUIElement 解耦，便于直接做确定性安全单测）
-    func evaluateCardContext(
-        _ context: ParentContext,
-        conversationId: String? = nil,
-        conversationTitle: String = ""
-    ) -> SafetyDecision {
+    func evaluateCardContext(_ context: ParentContext) -> SafetyDecision {
         let modeLower = policy.mode.lowercased()
         let isStrictAllowlistMode = (modeLower == "allowlist_tiered")
         let isTurboOvernightMode = (modeLower == "turbo_overnight")
@@ -933,19 +927,6 @@ final class SafetyGuard {
             if let relViolation = validateRelativePaths(in: context.decodedCardText) {
                 return SafetyDecision(allowed: false, reason: relViolation, tier: "L3-PathTraversal")
             }
-        }
-
-        // L3c：Swarm Worktree / 任务归属防双窗踩踏门禁（即便是 TurboOvernight 模式也严禁放行非持有者操作他人 worktree）
-        if let conflict = SwarmWorktreeOwnershipGuard.checkConflict(
-            cardText: context.decodedCardText,
-            conversationId: conversationId,
-            conversationTitle: conversationTitle
-        ) {
-            return SafetyDecision(
-                allowed: false,
-                reason: conflict.reason,
-                tier: "L3-SwarmOwnershipConflict"
-            )
         }
 
         // 可选全局上下文关键词白名单
