@@ -193,37 +193,38 @@ function retireConversationForTask(ops, taskId, convId) {
   }
 }
 
-function findPriorTaskCloseMs(task, state) {
+function findPriorTaskCloseBySameAgentMs(task, state) {
   const claimedAtMs = parseMs(task?.claimedAt);
-  if (!claimedAtMs) return 0;
+  const assigneeLow = String(task?.assignee || "").trim().toLowerCase();
+  if (!claimedAtMs || !assigneeLow) return 0;
   let latestCloseMs = 0;
-  const consider = (ts) => {
+  const consider = (ts, by) => {
+    const byLow = String(by || "").trim().toLowerCase();
+    if (!byLow || byLow !== assigneeLow) return;
     const ms = parseMs(ts);
     if (ms > 0 && ms <= claimedAtMs + 5_000 && ms > latestCloseMs) {
       latestCloseMs = ms;
     }
   };
-  consider(task?.reopenedAt);
   if (Array.isArray(task?.claimHistory)) {
     for (const h of task.claimHistory) {
       if (h && (h.to === "blocked" || h.to === "todo" || h.from === "blocked")) {
-        consider(h.at);
+        consider(h.at, h.by);
       }
     }
   }
   const taskTag = `#${task?.id}`;
+  const exactTaskRe = new RegExp(`#${task.id}(?![0-9])`);
   for (const ev of state?.events || []) {
     if (!ev || !["task_blocked", "task_todo"].includes(ev.type)) continue;
     const txt = String(ev.text || "");
-    if (!txt.includes(taskTag)) continue;
-    if (new RegExp(`#${task.id}(?![0-9])`).test(txt)) {
-      consider(ev.at);
-    }
+    if (!txt.includes(taskTag) || !exactTaskRe.test(txt)) continue;
+    consider(ev.at, ev.by);
   }
   return latestCloseMs;
 }
 
-function detectStaleBoundConversation(ops, task, state) {
+function detectStaleBoundConversation(ops, task, state, sidebarEntries = []) {
   if (!ops || !task?.assignee) return null;
   const convKey = lookupAgentKey(ops.conversationIdByAgent, task.assignee);
   if (!convKey) return null;
@@ -235,20 +236,38 @@ function detectStaleBoundConversation(ops, task, state) {
     return { reason: "retired_for_task", convKey, mappedId };
   }
 
-  const boundKey = lookupAgentKey(ops.conversationBoundAtByAgent, task.assignee);
-  const boundAt = boundKey ? Number(ops.conversationBoundAtByAgent[boundKey] || 0) : 0;
-  const claimedAtMs = parseMs(task?.claimedAt);
-  const priorCloseMs = findPriorTaskCloseMs(task, state);
-
-  // If this task was previously blocked/returned/reopened before the current claim, and the agent's
-  // conversationId binding predates that close (or has no post-reopen boundAt), it points to an OLD
-  // zombie conversation from a prior attempt — NEVER poke it!
-  if (priorCloseMs > 0 && claimedAtMs >= priorCloseMs && (boundAt === 0 || boundAt < priorCloseMs)) {
-    return { reason: "bound_before_task_reopen_or_reclaim", convKey, mappedId };
+  // Never falsely retire a conversation that is actively streaming or waiting on tool approval right now
+  const liveMappedEntry = Array.isArray(sidebarEntries)
+    ? sidebarEntries.find((e) => e?.id === mappedId) || null
+    : null;
+  if (liveMappedEntry?.is_in_progress || liveMappedEntry?.is_flagged) {
+    return null;
   }
 
-  if (Number(task?.claimEpoch || 0) >= 2 && boundAt > 0 && claimedAtMs > 0 && boundAt < claimedAtMs - 5 * 60_000) {
-    return { reason: "bound_before_reclaim_epoch", convKey, mappedId };
+  const boundKey = lookupAgentKey(ops.conversationBoundAtByAgent, task.assignee);
+  let boundAt = boundKey ? Number(ops.conversationBoundAtByAgent[boundKey] || 0) : 0;
+  if (!boundAt && Array.isArray(ops.pendingLaunches)) {
+    const assigneeLow = String(task.assignee || "").trim().toLowerCase();
+    for (const p of ops.pendingLaunches) {
+      if (
+        p?.conversationId === mappedId &&
+        String(p?.name || "").trim().toLowerCase() === assigneeLow &&
+        typeof p.at === "number" &&
+        p.at > boundAt
+      ) {
+        boundAt = p.at;
+      }
+    }
+  }
+
+  // Only consider a binding stale when THIS SAME agent previously closed/blocked THIS SAME task,
+  // AND we have a real recorded boundAt timestamp strictly predating that close!
+  // Never treat legacy ops with missing boundAt (0) or closes by OTHER agents (e.g. w2 handing off to w1)
+  // as stale, and never penalize a healthy multi-task worker whose boundAt predates its 2nd task's claimedAt.
+  const claimedAtMs = parseMs(task?.claimedAt);
+  const priorCloseBySameAgentMs = findPriorTaskCloseBySameAgentMs(task, state);
+  if (priorCloseBySameAgentMs > 0 && claimedAtMs >= priorCloseBySameAgentMs && boundAt > 0 && boundAt < priorCloseBySameAgentMs) {
+    return { reason: "bound_before_same_agent_reclaim", convKey, mappedId };
   }
 
   return null;
@@ -746,7 +765,7 @@ export async function runRecoveryPhase(
       // Anti-zombie binding guard: if this task was blocked/reopened/reclaimed after the agent's
       // conversationId binding was created, retire and unbind the stale old conversation so Supervisor
       // NEVER pokes an old zombie window into hijacking/resetting the live window's claim!
-      const staleBind = detectStaleBoundConversation(ops, task, state);
+      const staleBind = detectStaleBoundConversation(ops, task, state, boardSidebarEntries);
       if (staleBind) {
         retireConversationForTask(ops, task.id, staleBind.mappedId);
         delete ops.conversationIdByAgent[staleBind.convKey];

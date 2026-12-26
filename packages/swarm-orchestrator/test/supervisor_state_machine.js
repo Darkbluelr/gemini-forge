@@ -1864,6 +1864,64 @@ try {
     sup.decideInterruptedTask = async () => ({ action: "mark_done_and_clear", reason: "空闲无信号", source: "rules" });
     await sup.runCycle({ force: false });
     assert.equal(sentReplies.length, 0, "freshly claimed task (<5m, no final report) must defer instead of premature nudge_done");
+
+    // Part C (Anti-false-positive regression!):
+    // When ANOTHER agent (w2) previously handed off #20 to todo, and w1 claims #20 —
+    // BOTH with legacy missing conversationBoundAtByAgent (boundAt=0) AND when w1 is an existing
+    // multi-task window launched earlier (boundAt < w2's close) — Supervisor MUST NOT unbind or retire w1!
+    const tW2Todo = new Date(nowMs - 12 * 60_000).toISOString();
+    const tW1Claim = new Date(nowMs - 10 * 60_000).toISOString();
+    await store.update((st) => {
+      st.agents["防僵尸错戳-w1"] = { name: "防僵尸错戳-w1", role: "worker", status: "online", lastSeen: tW1Claim };
+      st.tasks.push({
+        id: 20,
+        title: "T20 Cross-Agent Handover Task",
+        status: "in_progress",
+        assignee: "防僵尸错戳-w1",
+        dependsOn: [],
+        claimedAt: tW1Claim,
+        progressAt: tW1Claim,
+        updatedAt: tW1Claim,
+        claimEpoch: 2,
+        notes: [],
+      });
+      st.events.push({ id: 2, at: tW2Todo, by: "防僵尸错戳-w2", type: "task_todo", text: "防僵尸错戳-w2 marked #20 todo: handoff" });
+    });
+
+    // Case C1: legacy ops with missing boundAt (boundAt=0)
+    const opsC = sup.store.readBoardOps(proj, swName);
+    opsC.conversationIdByAgent["防僵尸错戳-w1"] = "c_legit_w1";
+    delete opsC.conversationBoundAtByAgent["防僵尸错戳-w1"];
+    sup.store.writeBoardOps(proj, swName, opsC);
+    sup.bridge.listSidebar = async () => ({
+      ok: true,
+      user_interacting: false,
+      idle_seconds: 60,
+      entries: [
+        { id: "c_fresh_w2", title: "Demo Task 19 修复", is_in_progress: true, is_ready: false, is_flagged: false },
+        { id: "c_legit_w1", title: "Demo Parallel Dev", is_in_progress: false, is_ready: true, is_flagged: false },
+      ],
+    });
+    await sup.runCycle({ force: false });
+    const opsAfterC1 = sup.store.readBoardOps(proj, swName);
+    assert.equal(opsAfterC1.conversationIdByAgent["防僵尸错戳-w1"], "c_legit_w1", "legacy w1 with boundAt=0 MUST NOT be unbound after w2's close");
+    assert.equal(
+      (opsAfterC1.retiredConversationsByTask["20"] || []).includes("c_legit_w1"),
+      false,
+      "legacy w1 MUST NOT be falsely retired for #20",
+    );
+
+    // Case C2: existing multi-task w1 whose boundAt predates w2's handoff by 40m
+    opsAfterC1.conversationBoundAtByAgent["防僵尸错戳-w1"] = nowMs - 52 * 60_000;
+    sup.store.writeBoardOps(proj, swName, opsAfterC1);
+    await sup.runCycle({ force: false });
+    const opsAfterC2 = sup.store.readBoardOps(proj, swName);
+    assert.equal(opsAfterC2.conversationIdByAgent["防僵尸错戳-w1"], "c_legit_w1", "multi-task w1 launched before w2 handoff MUST NOT be unbound");
+    assert.equal(
+      (opsAfterC2.retiredConversationsByTask["20"] || []).includes("c_legit_w1"),
+      false,
+      "multi-task w1 MUST NOT be falsely retired for #20",
+    );
   }
 
   console.log("supervisor_state_machine tests passed");

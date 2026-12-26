@@ -231,6 +231,20 @@ struct PolicyHandoffTests {
         )
         expect(readOnlyStatus == nil, "read-only swarmctl status MUST NOT be blocked")
 
+        // Active owner binding must ALWAYS take precedence even if retiredConversationsByTask had a stale entry
+        var opsWithStaleRetire = ownOps
+        opsWithStaleRetire["retiredConversationsByTask"] = ["19": ["sidebar.conversation.c_owner_w1"]]
+        if let od2 = try? JSONSerialization.data(withJSONObject: opsWithStaleRetire) {
+            try? od2.write(to: ownOpsDir.appendingPathComponent("\(opsKey).json"))
+        }
+        let ownerOverridesStaleRetire = SwarmWorktreeOwnershipGuard.checkConflict(
+            cardText: wtCmd,
+            conversationId: "sidebar.conversation.c_owner_w1",
+            conversationTitle: "Demo Parallel Dev",
+            swarmHomeDir: ownHome.path
+        )
+        expect(ownerOverridesStaleRetire == nil, "active bound owner conversation MUST NOT be blocked by stale retired list")
+
         if failed > 0 {
             fputs("POLICY HANDOFF TESTS FAILED: \(passed) passed, \(failed) failed\n", stderr)
             exit(1)

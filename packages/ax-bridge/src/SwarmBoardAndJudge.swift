@@ -1298,23 +1298,25 @@ enum SwarmWorktreeOwnershipGuard {
         return false
     }
 
-    private static func priorTaskCloseMs(task: [String: Any], events: [[String: Any]]) -> Double {
+    private static func priorTaskCloseBySameAgentMs(task: [String: Any], assignee: String, events: [[String: Any]]) -> Double {
         let claimedAtMs = parseIsoMs(task["claimedAt"])
-        guard claimedAtMs > 0 else { return 0 }
+        let assigneeLow = assignee.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard claimedAtMs > 0, !assigneeLow.isEmpty else { return 0 }
         var latest: Double = 0
-        func consider(_ raw: Any?) {
+        func consider(_ raw: Any?, by: Any?) {
+            let byLow = ((by as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !byLow.isEmpty, byLow == assigneeLow else { return }
             let ms = parseIsoMs(raw)
             if ms > 0 && ms <= claimedAtMs + 5000.0 && ms > latest {
                 latest = ms
             }
         }
-        consider(task["reopenedAt"])
         if let hist = task["claimHistory"] as? [[String: Any]] {
             for h in hist {
                 let to = (h["to"] as? String) ?? ""
                 let from = (h["from"] as? String) ?? ""
                 if to == "blocked" || to == "todo" || from == "blocked" {
-                    consider(h["at"])
+                    consider(h["at"], by: h["by"])
                 }
             }
         }
@@ -1325,7 +1327,7 @@ enum SwarmWorktreeOwnershipGuard {
                 guard type == "task_blocked" || type == "task_todo" else { continue }
                 let text = (ev["text"] as? String) ?? ""
                 if text.contains(tag) {
-                    consider(ev["at"])
+                    consider(ev["at"], by: ev["by"])
                 }
             }
         }
@@ -1406,7 +1408,16 @@ enum SwarmWorktreeOwnershipGuard {
                     continue
                 }
 
-                // Rule 1: If the current conversation is explicitly retired for this task, ALWAYS block!
+                let convMap = (ops["conversationIdByAgent"] as? [String: Any]) ?? [:]
+                let ownerConvId = (lookupCaseInsensitive(convMap, key: assignee) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                // If the active assignee is currently bound to THIS conversation, allow immediately!
+                if let ownerCid = ownerConvId, !ownerCid.isEmpty, ownerCid == curConvId {
+                    continue
+                }
+
+                // Rule 1: If the current conversation is explicitly retired for this task (and is NOT the active owner), block!
                 if let retiredMap = ops["retiredConversationsByTask"] as? [String: Any],
                    let retiredList = retiredMap[String(target.taskId)] as? [String],
                    retiredList.contains(curConvId) {
@@ -1414,7 +1425,7 @@ enum SwarmWorktreeOwnershipGuard {
                         swarmName: swarmName,
                         taskId: target.taskId,
                         ownerAgent: assignee,
-                        ownerConversationId: lookupCaseInsensitive((ops["conversationIdByAgent"] as? [String: Any]) ?? [:], key: assignee) as? String,
+                        ownerConversationId: ownerConvId,
                         currentConversationId: curConvId,
                         targetSummary: target.worktreePath ?? "task #\(target.taskId)",
                         reason: "当前会话 (\(curConvId)) 已被标记为 #\(target.taskId) 的退役旧会话（现归属 \(assignee)），严禁继续操作其工作区/任务"
@@ -1422,21 +1433,17 @@ enum SwarmWorktreeOwnershipGuard {
                 }
 
                 // Rule 2: If the active assignee is freshly bound to a DIFFERENT conversationId, block!
-                let convMap = (ops["conversationIdByAgent"] as? [String: Any]) ?? [:]
-                guard let ownerConvId = (lookupCaseInsensitive(convMap, key: assignee) as? String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                      !ownerConvId.isEmpty,
-                      ownerConvId != curConvId else {
+                guard let ownerCid = ownerConvId, !ownerCid.isEmpty, ownerCid != curConvId else {
                     continue
                 }
 
-                // Guard against false-positive blocking if ownerConvId itself predates a reopen/reclaim of this task
+                // Guard against false-positive blocking if ownerCid itself predates a same-agent reopen/reclaim of this task
                 let boundMap = (ops["conversationBoundAtByAgent"] as? [String: Any]) ?? [:]
                 let boundAtMs = (lookupCaseInsensitive(boundMap, key: assignee) as? NSNumber)?.doubleValue ?? 0
                 let events = (root["events"] as? [[String: Any]]) ?? []
-                let priorClose = priorTaskCloseMs(task: task, events: events)
+                let priorClose = priorTaskCloseBySameAgentMs(task: task, assignee: assignee, events: events)
                 let claimedAtMs = parseIsoMs(task["claimedAt"])
-                if priorClose > 0 && claimedAtMs >= priorClose && (boundAtMs == 0 || boundAtMs < priorClose) {
+                if priorClose > 0 && claimedAtMs >= priorClose && boundAtMs > 0 && boundAtMs < priorClose {
                     continue
                 }
 
@@ -1444,10 +1451,10 @@ enum SwarmWorktreeOwnershipGuard {
                     swarmName: swarmName,
                     taskId: target.taskId,
                     ownerAgent: assignee,
-                    ownerConversationId: ownerConvId,
+                    ownerConversationId: ownerCid,
                     currentConversationId: curConvId,
                     targetSummary: target.worktreePath ?? "task #\(target.taskId)",
-                    reason: "Swarm 任务 #\(target.taskId)（\(swarmName)）当前归属于 \(assignee)（绑定会话 \(ownerConvId)），与当前会话 (\(curConvId)) 不一致，已拦截防双窗并发踩踏 \(target.worktreePath ?? "同一任务")"
+                    reason: "Swarm 任务 #\(target.taskId)（\(swarmName)）当前归属于 \(assignee)（绑定会话 \(ownerCid)），与当前会话 (\(curConvId)) 不一致，已拦截防双窗并发踩踏 \(target.worktreePath ?? "同一任务")"
                 )
             }
         }
