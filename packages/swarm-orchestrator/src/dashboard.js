@@ -79,11 +79,29 @@ const readJson = (file) => {
   }
 };
 
+const BOARD_JSON_CACHE = new Map();
+
+function readBoardJsonCached(file) {
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(file).mtimeMs;
+  } catch {
+    BOARD_JSON_CACHE.delete(file);
+    return null;
+  }
+  const hit = BOARD_JSON_CACHE.get(file);
+  if (hit && hit.mtimeMs === mtimeMs) return hit.data;
+  const data = readJson(file);
+  if (BOARD_JSON_CACHE.size > 256) BOARD_JSON_CACHE.clear();
+  BOARD_JSON_CACHE.set(file, { mtimeMs, data });
+  return data;
+}
+
 function readBoardProgress(project, swarm, supervisor = null) {
   const file = project
     ? path.join(project, ".swarm", `${swarm}.json`)
     : path.join(swarmHome(), `${swarm}.json`);
-  const data = readJson(file);
+  const data = readBoardJsonCached(file);
   if (!data || !Array.isArray(data.tasks)) {
     return { done: 0, total: 0, percent: 0, inProgress: 0, activeRunning: 0, stalledInProgress: 0, finished: false };
   }
@@ -305,8 +323,24 @@ export async function createDashboardServer({
   });
 
   const prevSummaries = new Map();
+  const prevBoardMtimes = new Map();
   const sentNotifKeys = new Map();
+  const apiWaveCache = new Map();
   let watcherTimer = null;
+  let watcherInFlight = false;
+
+  function getCachedWaveSummary(boardFile, state) {
+    const rev = Number(state?.rev || 0);
+    const nowMs = Date.now();
+    const hit = apiWaveCache.get(boardFile);
+    if (hit && hit.rev === rev && nowMs - hit.at < 3000) {
+      return hit.wave;
+    }
+    const wave = boardWaveSummary(state);
+    apiWaveCache.set(boardFile, { rev, at: nowMs, wave });
+    if (apiWaveCache.size > 128) apiWaveCache.clear();
+    return wave;
+  }
 
   async function listLiveGeminiInstances() {
     if (typeof detectGeminiInstancesFn === "function") {
@@ -323,23 +357,55 @@ export async function createDashboardServer({
   }
 
   async function pollBoardsForNotifications() {
-    if (!notifyEnabled) return;
-    for (const b of boards()) {
-      const bKey = `${b.project || "global"}::${b.swarm}`;
-      try {
-        const store = await followMove(new SwarmStore(b.swarm, { project: b.project || null }));
-        const state = await store.view();
-        const cur = boardWaveSummary(state);
-        const prev = prevSummaries.get(bKey);
-        prevSummaries.set(bKey, cur);
-        const ev = evaluateWaveNotification(b.label || b.swarm, prev, cur);
-        if (ev && sentNotifKeys.get(bKey) !== ev.key) {
-          sentNotifKeys.set(bKey, ev.key);
-          notifyFn(ev.title, ev.body);
+    if (!notifyEnabled || watcherInFlight) return;
+    watcherInFlight = true;
+    try {
+      const rawBoards = [
+        ...listProjects().map((p) => ({
+          swarm: p.swarm,
+          project: p.root,
+          label: `${path.basename(p.root)}${p.swarm === "default" ? "" : ` / ${p.swarm}`}`,
+        })),
+        ...listSwarms().map((swarm) => ({ swarm, project: null, label: `${swarm} (global)` })),
+      ];
+      for (const b of rawBoards) {
+        const bKey = `${b.project || "global"}::${b.swarm}`;
+        const boardFile = b.project
+          ? path.join(b.project, ".swarm", `${b.swarm}.json`)
+          : path.join(swarmHome(), `${b.swarm}.json`);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(boardFile).mtimeMs;
+        } catch {
+          continue;
         }
-      } catch {
-        // ignore transient unreadable board files
+        // Skip unchanged boards (zero locks, zero JSON parsing, zero synchronous git spawns)
+        if (prevBoardMtimes.get(bKey) === mtimeMs && prevSummaries.has(bKey)) {
+          continue;
+        }
+        try {
+          const cached = readBoardJsonCached(boardFile);
+          if (cached?.finishedAt && prevSummaries.has(bKey)) {
+            prevBoardMtimes.set(bKey, mtimeMs);
+            continue;
+          }
+          const store = await followMove(new SwarmStore(b.swarm, { project: b.project || null }));
+          const state = await store.view();
+          const cur = boardWaveSummary(state);
+          prevBoardMtimes.set(bKey, mtimeMs);
+          const prev = prevSummaries.get(bKey);
+          prevSummaries.set(bKey, cur);
+          const ev = evaluateWaveNotification(b.label || b.swarm, prev, cur);
+          if (ev && sentNotifKeys.get(bKey) !== ev.key) {
+            sentNotifKeys.set(bKey, ev.key);
+            notifyFn(ev.title, ev.body);
+          }
+        } catch {
+          // ignore transient unreadable board files
+        }
       }
+    } finally {
+      watcherInFlight = false;
     }
   }
 
@@ -751,7 +817,7 @@ export async function createDashboardServer({
         }
         const store = await followMove(new SwarmStore(u.searchParams.get("swarm") || "default", { project: rawProject }));
         const state = await store.view();
-        const wave = boardWaveSummary(state);
+        const wave = getCachedWaveSummary(store.file, state);
         const system = {
           board: store.file,
           serverTime: new Date().toISOString(),

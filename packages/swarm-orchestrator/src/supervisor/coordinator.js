@@ -1,5 +1,6 @@
 // Main SwarmSupervisor Coordinator orchestrating lifecycle, dashboard state, and Phases A/B/C.
 
+import fs from "node:fs";
 import path from "node:path";
 import { SwarmStore, followMove, listProjects, listSwarms, swarmHome } from "../store.js";
 import { isolationPolicy } from "../board.js";
@@ -104,6 +105,7 @@ export class SwarmSupervisor {
     this.foregroundBlockedSince = 0;
     this.foregroundBlockedNotifiedAt = 0;
     this.skipStats = { lastReason: null, lastAt: null, counts: {} };
+    this._finishedBoardCache = new Map();
   }
 
   _noteSkip(reason) {
@@ -622,14 +624,32 @@ export class SwarmSupervisor {
         }
       }
 
-      // Load all boards
+      // Load all boards (skip lock/JSON re-read for unchanged historical finishedAt boards)
       const boardList = this.listBoardsFn();
       const loadedBoards = [];
       for (const b of boardList) {
         try {
+          const boardFile = b.project
+            ? path.join(b.project, ".swarm", `${b.swarm}.json`)
+            : path.join(this.homeDir, `${b.swarm}.json`);
+          let fileMtimeMs = 0;
+          try {
+            fileMtimeMs = fs.statSync(boardFile).mtimeMs;
+          } catch {}
+          const finHit = fileMtimeMs > 0 ? this._finishedBoardCache.get(boardFile) : null;
+          if (finHit && finHit.mtimeMs === fileMtimeMs) {
+            loadedBoards.push({ meta: b, store: finHit.store, state: finHit.state, ops: finHit.ops });
+            continue;
+          }
           const store = await this.openStoreFn(b.swarm, b.project);
           const state = await store.view();
           const ops = this.store.readBoardOps(state.project || b.project || null, state.swarm || b.swarm || "default");
+          if (state?.finishedAt && fileMtimeMs > 0) {
+            if (this._finishedBoardCache.size > 256) this._finishedBoardCache.clear();
+            this._finishedBoardCache.set(boardFile, { mtimeMs: fileMtimeMs, store, state, ops });
+          } else {
+            this._finishedBoardCache.delete(boardFile);
+          }
           loadedBoards.push({ meta: b, store, state, ops });
         } catch {
           // skip transient unreadable board

@@ -229,6 +229,27 @@ export function collectTransitiveDepIds(tasks, task) {
   return [...visited].sort((a, b) => a - b);
 }
 
+// Positive Merkle-DAG ancestry memoization: for fixed (root, commitSha, headSha),
+// if commitSha is an ancestor of headSha, that relationship is immutable in Git.
+const POSITIVE_ANCESTOR_CACHE = new Set();
+const MAX_POSITIVE_ANCESTOR_CACHE = 4096;
+
+function isCommitAncestorOfHead(root, mergeCommit, headSha, localCache = null) {
+  const key = `${root}|${mergeCommit}|${headSha || ""}`;
+  if (headSha && POSITIVE_ANCESTOR_CACHE.has(key)) return true;
+  if (localCache && localCache.has(mergeCommit)) return localCache.get(mergeCommit);
+  const ancRes = runGit(root, ["merge-base", "--is-ancestor", mergeCommit, "HEAD"]);
+  const ok = Boolean(ancRes.ok);
+  if (localCache) localCache.set(mergeCommit, ok);
+  if (ok && headSha) {
+    if (POSITIVE_ANCESTOR_CACHE.size >= MAX_POSITIVE_ANCESTOR_CACHE) {
+      POSITIVE_ANCESTOR_CACHE.clear();
+    }
+    POSITIVE_ANCESTOR_CACHE.add(key);
+  }
+  return ok;
+}
+
 /**
  * Fail-closed gate verifying all transitive `done` upstream dependencies of `task`
  * have safely landed in main git HEAD (no unmerged worktrees, non-ancestor mergeCommits,
@@ -275,8 +296,8 @@ export function verifyUpstreamLanded(project, state, task, opts = {}) {
     }
 
     if (mergeCommit && !wt?.noChanges) {
-      const ancRes = runGit(root, ["merge-base", "--is-ancestor", mergeCommit, "HEAD"]);
-      if (!ancRes.ok) {
+      const isAnc = isCommitAncestorOfHead(root, mergeCommit, gitInfo.head, opts.ancestorCache || null);
+      if (!isAnc) {
         blockers.push({
           depId: up.id,
           title: up.title || "",

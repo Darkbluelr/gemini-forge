@@ -19,9 +19,17 @@ const MAX_CONSECUTIVE_DEFERS_PER_TASK = Number(supervisorConstants.MAX_CONSECUTI
 const WORKSPACE_ACTIVE_WINDOW_MS = 15 * 60_000;
 const SKIP_WALK_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", ".next", ".swarm"]);
 
+let cachedPsSnapshot = { at: 0, text: "" };
+
 function listLiveOsProcesses() {
+  const now = Date.now();
+  if (now - cachedPsSnapshot.at < 5000 && cachedPsSnapshot.text) {
+    return cachedPsSnapshot.text;
+  }
   try {
-    return execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8", timeout: 1500 });
+    const out = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8", timeout: 1500 });
+    cachedPsSnapshot = { at: now, text: out };
+    return out;
   } catch {
     return "";
   }
