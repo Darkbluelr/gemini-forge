@@ -782,7 +782,7 @@ struct SwarmAutoResumeConfig: Codable {
             max_respawns_per_board: 6,
             respawn_cooldown_sec: 60,
             idle_before_respawn_sec: 12,
-            max_tasks_per_session: 2,
+            max_tasks_per_session: 1,
             wake_idle_swarm_workers: false,
             wakeup_reply_text: "",
             resume_blue_dot_general_chats: BrandDefaults.defaultResumeBlueDotGeneralChats,
@@ -802,7 +802,7 @@ struct SwarmAutoResumeConfig: Codable {
     var maxRespawnsPerBoard: Int { max(1, min(20, max_respawns_per_board ?? 6)) }
     var respawnCooldownSec: TimeInterval { TimeInterval(max(20, respawn_cooldown_sec ?? 60)) }
     var idleBeforeRespawnSec: TimeInterval { TimeInterval(max(0, idle_before_respawn_sec ?? 12)) }
-    var maxTasksPerSession: Int { max(1, min(6, max_tasks_per_session ?? 2)) }
+    var maxTasksPerSession: Int { max(1, min(6, max_tasks_per_session ?? 1)) }
     var isWakeIdleSwarmWorkersEnabled: Bool { wake_idle_swarm_workers ?? false }
     var isBlueDotGeneralChatsEnabled: Bool { resume_blue_dot_general_chats ?? BrandDefaults.defaultResumeBlueDotGeneralChats }
     var isAutoScrollSidebarEnabled: Bool { auto_scroll_sidebar ?? false }

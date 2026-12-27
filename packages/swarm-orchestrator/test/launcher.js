@@ -472,6 +472,22 @@ if (process.platform === "darwin" && fs.existsSync(DEFAULT_LAUNCHER_BIN)) {
     assert.equal(errRes.message, "target_app_not_attached");
     assert.ok(errRes.remediation && errRes.remediation.includes("GeminiAXBridge"));
 
+    // Verify Line-1 【T<NN>】 task badge for Gemini App sidebar auto-naming + One-Window-One-Task Iron Law + --takeover docs
+    const titledPrompt = buildWorkerLaunchPrompt({
+      name: "riffa-v03-w10",
+      role: "worker",
+      project: "/Volumes/SSD/Projects/Riffa",
+      swarm: "riffa_v03",
+      mode: "cli",
+      taskId: 20,
+      taskTitle: "[W1b][coder][T20] L2 多语出海 LanguageRippleRetimer",
+    });
+    const firstLine = titledPrompt.split("\n")[0];
+    assert.match(firstLine, /^【T20】Riffa T20 /, "Line 1 must open with 【T20】 so Gemini App auto-title carries the task ID");
+    assert.match(titledPrompt, /一窗一任务铁律/);
+    assert.match(titledPrompt, /--takeover/);
+    assert.doesNotMatch(titledPrompt, /允许顺手再认领/, "must never invite worker to claim a 2nd task");
+
     console.log("launcher & host CLI tests passed");
   } finally {
     await client.close();

@@ -7,16 +7,28 @@ import { fileURLToPath } from "node:url";
 
 export const DEFAULT_BRIDGE_URL = "http://127.0.0.1:56433";
 
-export function resolveDefaultAxConfigPath() {
-  const candidates = [
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "ax-bridge", "config.json"),
-    path.join(os.homedir(), "Projects", "gemini-forge", "packages", "ax-bridge", "config.json"),
-    path.join(os.homedir(), ".swarm-mcp", "ax-bridge-config.json"),
-  ];
+export function resolveDefaultAxConfigPath(candidatesOverride = null) {
+  const candidates = Array.isArray(candidatesOverride) && candidatesOverride.length
+    ? candidatesOverride
+    : [
+        path.join(os.homedir(), ".swarm-mcp", "ax-bridge-config.json"),
+        path.join(os.homedir(), "Projects", "MacAXAutoClicker", "config.json"),
+        path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "ax-bridge", "config.json"),
+        path.join(os.homedir(), "Projects", "gemini-forge", "packages", "ax-bridge", "config.json"),
+      ];
+  let firstExisting = null;
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    if (!fs.existsSync(c)) continue;
+    if (!firstExisting) firstExisting = c;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(c, "utf8"));
+      const sar = parsed?.swarm_auto_resume || {};
+      if (String(sar.llm_api_key || "").trim()) return c;
+    } catch {
+      // ignore malformed candidate and keep scanning
+    }
   }
-  return candidates[0];
+  return firstExisting || candidates[0];
 }
 
 export const DEFAULT_AX_CONFIG_PATH = resolveDefaultAxConfigPath();

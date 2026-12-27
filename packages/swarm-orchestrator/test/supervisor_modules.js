@@ -14,6 +14,7 @@ import {
   MAX_CASE_BYTES,
   MAX_CONSECUTIVE_DEFERS_PER_TASK,
   MAX_REPLY_LEN,
+  resolveDefaultAxConfigPath,
 } from "../src/supervisor/constants.js";
 import { loadSupervisorConfig, saveSupervisorOverride } from "../src/supervisor/config.js";
 import { buildRelayChatBody } from "../src/supervisor/llm_client.js";
@@ -835,6 +836,26 @@ try {
     assert.match(brief, /01a2a730-6c43-7173-b21f-91d4c5ded53e/, "long checkpoint note must preserve trailing --session");
     assert.match(brief, /\/\.swarm\/worktrees\/t5/);
     assert.match(brief, /6cd84b29/);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. constants.js: resolveDefaultAxConfigPath prefers non-empty llm_api_key
+  // ---------------------------------------------------------------------------
+  {
+    const blankCfg = path.join(tmpDir, "blank-ax.json");
+    const filledCfg = path.join(tmpDir, "filled-ax.json");
+    fs.writeFileSync(blankCfg, JSON.stringify({ swarm_auto_resume: { llm_api_key: "", llm_model: "gpt-4o-mini" } }));
+    fs.writeFileSync(filledCfg, JSON.stringify({ swarm_auto_resume: { llm_api_key: "sk-test-123", llm_model: "gpt-6.2-sol" } }));
+    assert.equal(
+      resolveDefaultAxConfigPath([path.join(tmpDir, "missing.json"), blankCfg, filledCfg]),
+      filledCfg,
+      "must prefer the candidate config that actually carries a non-empty llm_api_key over an earlier blank template",
+    );
+    assert.equal(
+      resolveDefaultAxConfigPath([path.join(tmpDir, "missing.json"), blankCfg]),
+      blankCfg,
+      "must fall back to first existing config when none carry an API key",
+    );
   }
 
   console.log("supervisor_modules tests passed");

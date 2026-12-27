@@ -309,6 +309,7 @@ export async function runWaveRelayPhase(
         requireReview: isReviewRequired(state),
         isolationMode: isolationPolicy(state).mode,
         taskId: priorityHandoverTask.id,
+        taskTitle: priorityHandoverTask.title || null,
       });
       ctx.store.upsertCard({
         dedupKey: `handover_queued:${bKey}#${priorityHandoverTask.id}`,
@@ -414,33 +415,48 @@ export async function runWaveRelayPhase(
     const recent = [...readRecentReservations(proj, sw), ...(ops.spawnedNames || [])];
     const nextName = boardPolicy.nextFreshWorkerName(state, { role: "worker", swarm: sw, reservedNames: recent, sidebarEntries: boardSidebarEntries, ops });
 
-    // If a checkpoint handover task is ready (e.g. returned via `swarmctl done --status todo` after POLICY_DECISION_DENY),
-    // reserve it atomically for `nextName` and pass its extracted handover context (`--session`, worktree, remaining steps)
-    // directly into the fresh window's launch prompt!
+    // Always atomically reserve a concrete runnable task (preferring checkpoint handover tasks first)
+    // so every launched window receives explicit `taskId` + `taskTitle` and Gemini App's background
+    // auto-titler automatically puts `T<NN>` into the sidebar conversation title!
     const targetHandoverTask = priorityHandoverTask;
+    const targetLaunchTask = targetHandoverTask || claimableTodos[0] || null;
     const handoverFocus = targetHandoverTask
       ? taskDiagnostics.buildHandoverFocusBrief({ task: targetHandoverTask })
       : null;
-    let reservedHandoverTaskId = null;
+    let reservedTaskId = null;
 
     ctx.setLaunchBusyFn(true);
     try {
-      if (targetHandoverTask && typeof store?.update === "function") {
+      if (targetLaunchTask && typeof store?.update === "function") {
         await store.update((st) => {
-          const t = (st.tasks || []).find((x) => x.id === targetHandoverTask.id);
+          const t = (st.tasks || []).find((x) => x.id === targetLaunchTask.id);
           if (!t || t.status !== "todo" || t.assignee) return;
           t.assignee = nextName;
           t.updatedAt = new Date().toISOString();
-          pushEvent(st, "supervisor", "task_reserved", `supervisor reserved checkpoint handover #${t.id} for ${nextName}`);
-          reservedHandoverTaskId = t.id;
+          pushEvent(
+            st,
+            "supervisor",
+            "task_reserved",
+            targetHandoverTask
+              ? `supervisor reserved checkpoint handover #${t.id} for ${nextName}`
+              : `supervisor reserved runnable #${t.id} for ${nextName}`,
+          );
+          reservedTaskId = t.id;
         });
-        if (reservedHandoverTaskId != null) {
-          targetHandoverTask.assignee = nextName;
+        if (reservedTaskId != null) {
+          targetLaunchTask.assignee = nextName;
         }
       }
 
-      const workerSpec = reservedHandoverTaskId != null
-        ? { name: nextName, role: "worker", mode: "cli", taskId: reservedHandoverTaskId, focus: handoverFocus }
+      const workerSpec = reservedTaskId != null
+        ? {
+            name: nextName,
+            role: "worker",
+            mode: "cli",
+            taskId: reservedTaskId,
+            taskTitle: targetLaunchTask?.title || null,
+            ...(handoverFocus ? { focus: handoverFocus } : {}),
+          }
         : { name: nextName, role: "worker", mode: "cli" };
 
       const res = await ctx.launchFn({
@@ -476,38 +492,38 @@ export async function runWaveRelayPhase(
             at: doneAt,
             conversationId: convId,
             role: "worker",
-            ...(reservedHandoverTaskId != null ? { taskId: reservedHandoverTaskId } : {}),
+            ...(reservedTaskId != null ? { taskId: reservedTaskId } : {}),
           },
         ];
         ctx.store.writeBoardOps(proj, sw, ops);
         recordRecentReservations(proj, sw, [nextName]);
-        if (reservedHandoverTaskId != null) {
-          ctx.store.clearCardsFor({ project: proj, swarm: sw, taskId: reservedHandoverTaskId });
+        if (reservedTaskId != null) {
+          ctx.store.clearCardsFor({ project: proj, swarm: sw, taskId: reservedTaskId });
         }
         ctx.store.appendTimeline({
-          kind: reservedHandoverTaskId != null ? "handover" : "wave_relay",
+          kind: targetHandoverTask && reservedTaskId != null ? "handover" : "wave_relay",
           swarm: sw,
-          ...(reservedHandoverTaskId != null ? { taskId: reservedHandoverTaskId } : {}),
+          ...(reservedTaskId != null ? { taskId: reservedTaskId } : {}),
           summary:
-            reservedHandoverTaskId != null
-              ? `检查点接力 #${reservedHandoverTaskId}，已自动开干净新窗「${nextName}」携带交接上下文续接`
-              : `新波次已解锁 (${effectiveRunnable} 项待领)，自动开干净新窗「${nextName}」接力`,
+            targetHandoverTask && reservedTaskId != null
+              ? `检查点接力 #${reservedTaskId}，已自动开干净新窗「${nextName}」携带交接上下文续接`
+              : `新波次已解锁 (${effectiveRunnable} 项待领)，自动开干净新窗「${nextName}」认领 #${reservedTaskId ?? "?"}`,
         });
         uiActionsTaken++;
         launchedCount++;
         perBoardActive[bKey] = boardActive + 1;
         if (perBoardPending) perBoardPending[bKey] = pendingCount + 1;
       } else if (res.code === "USER_KEYBOARD_ACTIVE") {
-        // Polite defer when keyboard is active; roll back any handover reservation cleanly so next idle tick retries.
-        if (reservedHandoverTaskId != null && typeof store?.update === "function") {
+        // Polite defer when keyboard is active; roll back any reservation cleanly so next idle tick retries.
+        if (reservedTaskId != null && typeof store?.update === "function") {
           await store.update((st) => {
-            const t = (st.tasks || []).find((x) => x.id === reservedHandoverTaskId);
+            const t = (st.tasks || []).find((x) => x.id === reservedTaskId);
             if (t && t.status === "todo" && t.assignee === nextName) {
               t.assignee = null;
               t.updatedAt = new Date().toISOString();
             }
           });
-          targetHandoverTask.assignee = null;
+          if (targetLaunchTask) targetLaunchTask.assignee = null;
         }
         wantedForegroundLaunch = true;
         if (typeof ctx._noteSkip === "function") ctx._noteSkip("user_keyboard_active");
@@ -529,7 +545,7 @@ export async function runWaveRelayPhase(
             conversationId: convId,
             role: "worker",
             status: "timeout_uncertain",
-            ...(reservedHandoverTaskId != null ? { taskId: reservedHandoverTaskId } : {}),
+            ...(reservedTaskId != null ? { taskId: reservedTaskId } : {}),
           },
         ];
         ctx.store.writeBoardOps(proj, sw, ops);
@@ -537,26 +553,26 @@ export async function runWaveRelayPhase(
         ctx.store.appendTimeline({
           kind: "warn",
           swarm: sw,
-          ...(reservedHandoverTaskId != null ? { taskId: reservedHandoverTaskId } : {}),
+          ...(reservedTaskId != null ? { taskId: reservedTaskId } : {}),
           summary: `自动开窗「${nextName}」超时 (${res.code || "LAUNCHER_TIMEOUT"})，已登记幽灵追踪防双开与重名`,
         });
       } else {
-        if (reservedHandoverTaskId != null && typeof store?.update === "function") {
+        if (reservedTaskId != null && typeof store?.update === "function") {
           await store.update((st) => {
-            const t = (st.tasks || []).find((x) => x.id === reservedHandoverTaskId);
+            const t = (st.tasks || []).find((x) => x.id === reservedTaskId);
             if (t && t.status === "todo" && t.assignee === nextName) {
               t.assignee = null;
               t.updatedAt = new Date().toISOString();
             }
           });
-          targetHandoverTask.assignee = null;
+          if (targetLaunchTask) targetLaunchTask.assignee = null;
         }
         ops.lastRespawnAt = doneAt;
         ctx.store.writeBoardOps(proj, sw, ops);
         ctx.store.appendTimeline({
           kind: "warn",
           swarm: sw,
-          ...(reservedHandoverTaskId != null ? { taskId: reservedHandoverTaskId } : {}),
+          ...(reservedTaskId != null ? { taskId: reservedTaskId } : {}),
           summary: `自动开窗「${nextName}」失败 (${res.code || "FAILED"})，进入冷却`,
         });
       }

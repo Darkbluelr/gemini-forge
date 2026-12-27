@@ -881,7 +881,12 @@ try {
         assert.equal(rPa.acted, true, "must unassign stale pre-assigned todo and launch 1 fresh worker");
         assert.ok(spawnedWaveWorker, "must launch a fresh wave worker");
         const afterPa = await paBoard.view();
-        assert.equal(afterPa.tasks[1].assignee, null, "stale offline pre-assignment must be cleared so new worker can claim #2");
+        assert.notEqual(afterPa.tasks[1].assignee, "预指派防空转-w2", "stale offline pre-assignment must be cleared");
+        assert.equal(
+          afterPa.tasks[1].assignee,
+          spawnedWaveWorker,
+          "wave_relay must immediately reserve #2 for the freshly launched worker so Line 1 carries its task badge",
+        );
       }
 
       // Regression: Missing-worker anti-false-alarm (partial snapshot + 3-cycle debounce + allowScroll verify) & live-title rebind
@@ -1284,9 +1289,14 @@ try {
           const t12 = st1.tasks.find((x) => x.id === 12);
           const t18 = st1.tasks.find((x) => x.id === 18);
           assert.equal(t12.status, "todo", "unlocked step-cap blocked task must be auto-requeued to todo");
-          assert.equal(t12.assignee, null, "assignee must be cleared on requeue");
           assert.equal(t18.status, "blocked", "task locked by manager must NOT be requeued");
           assert.equal(rqLaunched.length, 1, "wave_relay must immediately launch a fresh worker in the same cycle");
+          assert.equal(
+            t12.assignee,
+            rqLaunched[0].workers[0].name,
+            "requeued task must be reserved for the newly launched fresh worker (not left on old blocked owner)",
+          );
+          assert.equal(rqLaunched[0].workers[0].taskId, 12, "fresh worker must receive taskId=12 for Line-1 task badge");
 
           const rqStore = new SupervisorCaseStore(rqHome);
           assert.equal(rqStore.readTaskCase(rqProj, "步数误标自愈验证", 12).blockedRequeueCount, 1);

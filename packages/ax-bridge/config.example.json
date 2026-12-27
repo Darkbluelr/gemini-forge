@@ -235,7 +235,7 @@
     "max_concurrent_workers_per_board": 4,
     "max_respawns_per_board": 6,
     "max_resumes_per_task": 3,
-    "max_tasks_per_session": 2,
+    "max_tasks_per_session": 1,
     "respawn_cooldown_sec": 60,
     "respawn_fresh_window_for_new_tasks": true,
     "resume_blue_dot_general_chats": false,

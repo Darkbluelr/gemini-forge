@@ -1012,7 +1012,75 @@ try {
     const stMid = await leaseStore.view();
     assert.equal(stMid.tasks[0].status, "in_progress");
     assert.equal(stMid.locks["src/t19.rs"]?.by, "w2");
-    assert.equal((await rawCtl(["done", ...leaseBase, "--agent", "w2", "--task", "1", "--claim-token", jB.claimToken, "--summary", "Window B cleanly finished"])).code, 0);
+    const doneB = await rawCtl(["done", ...leaseBase, "--agent", "w2", "--task", "1", "--claim-token", jB.claimToken, "--summary", "Window B cleanly finished"]);
+    assert.equal(doneB.code, 0);
+    assert.match(doneB.out, /ONE_TASK_DONE -> STOP THIS TURN IMMEDIATELY/);
+
+    // 19. Regression: One-Window-One-Task Iron Law (SWARM_ONE_TASK_LIMIT), blocked --takeover, and slim Shared Board Notes
+    const ironProj = path.join(tmp, "proj-iron-law");
+    fs.mkdirSync(ironProj, { recursive: true });
+    const ironBase = ["--project", ironProj, "--swarm", "iron-law"];
+    assert.equal((await rawCtl(["join", ...ironBase, "--agent", "mgr", "--role", "manager", "--goal", "One task + takeover"])).code, 0);
+    assert.equal((await rawCtl(["create", ...ironBase, "--agent", "mgr", "--title", "[W1][coder][T01] Task One"])).code, 0);
+    assert.equal((await rawCtl(["create", ...ironBase, "--agent", "mgr", "--title", "[W1][coder][T02] Task Two"])).code, 0);
+    assert.equal((await rawCtl(["create", ...ironBase, "--agent", "mgr", "--title", "[W1][coder][T03] Blocked Takeover Target"])).code, 0);
+    // Add a short note (printed inline) and a huge multi-line note (must print pointer only to avoid POLICY_DECISION_DENY)
+    assert.equal((await rawCtl(["note-set", ...ironBase, "--agent", "mgr", "--key", "short_hint", "--value", "keep it short"])).code, 0);
+    const hugeNote = "RULE LINE 1\n" + "DO NOT DUMP THIS INTO STDOUT ".repeat(30);
+    assert.equal((await rawCtl(["note-set", ...ironBase, "--agent", "mgr", "--key", "global_review_command", "--value", hugeNote])).code, 0);
+
+    // w1 claims #1 -> stdout shows short_hint inline, pointer-summarizes huge note
+    const c1 = await rawCtl(["claim", ...ironBase, "--agent", "w1"]);
+    assert.equal(c1.code, 0);
+    assert.match(c1.out, /short_hint: keep it short/);
+    assert.match(c1.out, /global_review_command: \(.*swarmctl note-get --key global_review_command/);
+    assert.doesNotMatch(c1.out, /DO NOT DUMP THIS INTO STDOUT/, "long shared notes must NOT flood claim stdout");
+    const c1Tok = c1.out.match(/ClaimToken\s*:\s*([a-zA-Z0-9_-]+)/)?.[1];
+    assert.ok(c1Tok);
+
+    // w1 finishes #1 -> done hint forbids second claim
+    const d1 = await rawCtl(["done", ...ironBase, "--agent", "w1", "--task", "1", "--claim-token", c1Tok, "--summary", "done #1"]);
+    assert.equal(d1.code, 0);
+    assert.match(d1.out, /NEXT_RUNNABLE=2 \| ONE_TASK_DONE -> STOP THIS TURN IMMEDIATELY/);
+
+    // w1 tries to claim #2 in same window -> MUST BE REJECTED with [SWARM_ONE_TASK_LIMIT] (exit 1)
+    const c1Second = await rawCtl(["claim", ...ironBase, "--agent", "w1"]);
+    assert.equal(c1Second.code, 1, "worker must be blocked from claiming a 2nd task in the same window");
+    assert.match(c1Second.out, /\[SWARM_ONE_TASK_LIMIT\]/);
+
+    // Explicit --allow-multi escape hatch works if operator overrides
+    const c1Multi = await rawCtl(["claim", ...ironBase, "--agent", "w1", "--allow-multi", "--json"]);
+    assert.equal(c1Multi.code, 0);
+    const jMulti = JSON.parse(c1Multi.out);
+    assert.equal(jMulti.task.id, 2);
+
+    // w2 claims #3, locks a file, then marks #3 blocked
+    const c3 = await rawCtl(["claim", ...ironBase, "--agent", "w2", "--task", "3", "--json"]);
+    assert.equal(c3.code, 0);
+    const j3 = JSON.parse(c3.out);
+    assert.equal((await rawCtl(["lock", ...ironBase, "--agent", "w2", "--task", "3", "--claim-token", j3.claimToken, "src/t3.rs"])).code, 0);
+    assert.equal((await rawCtl(["done", ...ironBase, "--agent", "w2", "--task", "3", "--claim-token", j3.claimToken, "--status", "blocked", "--summary", "window poisoned"])).code, 0);
+
+    // w3 tries to claim blocked #3 WITHOUT --takeover -> rejected with clear guidance
+    await assert.rejects(
+      () => rawCtl(["claim", ...ironBase, "--agent", "w3", "--task", "3"]),
+      /--takeover/,
+    );
+
+    // w3 claims blocked #3 WITH --takeover -> atomic takeover succeeds, bumps epoch, releases old lock, records history!
+    const c3Takeover = await rawCtl(["claim", ...ironBase, "--agent", "w3", "--task", "3", "--takeover", "--json"]);
+    assert.equal(c3Takeover.code, 0);
+    const j3Take = JSON.parse(c3Takeover.out);
+    assert.equal(j3Take.task.id, 3);
+    assert.equal(j3Take.task.assignee, "w3");
+    assert.equal(j3Take.claimEpoch, 2);
+    assert.notEqual(j3Take.claimToken, j3.claimToken);
+    const ironStore = await openBoard("iron-law", ironProj);
+    const stIron = await ironStore.view();
+    assert.equal(stIron.locks["src/t3.rs"], undefined, "takeover must release previous agent's locks on the task");
+    const t3 = stIron.tasks.find((t) => t.id === 3);
+    assert.equal(t3?.handover?.from, "w2");
+    assert.equal(t3?.claimHistory?.at(-1)?.takeoverFrom, "w2");
   }
 
   console.log("swarmctl & dashboard launch tests passed");

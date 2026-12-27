@@ -715,30 +715,55 @@ export async function createDashboardServer({
         const names = requestedTaskId != null && rawCount === 1
           ? [nextFreshWorkerName(state, { role, swarm: sw, reservedNames: [...recent, ...(ops.spawnedNames || [])], ops })]
           : pickNextWorkerNames(state, rawCount, role, [...recent, ...(ops.spawnedNames || [])], sw, ops);
-        let focus = body.focus ? String(body.focus).trim() : null;
-        if (!focus && targetTask && isCheckpointHandoverTask(targetTask)) {
-          focus = buildHandoverFocusBrief({ task: targetTask });
-        }
-        const workers = names.map((name, idx) => ({
-          name,
-          role,
-          focus,
-          mode,
-          ...(requestedTaskId != null && idx === 0 ? { taskId: requestedTaskId } : {}),
-        }));
+        const explicitFocus = body.focus ? String(body.focus).trim() : null;
+        const doneIds = new Set((state.tasks || []).filter((t) => t.status === "done").map((t) => t.id));
+        const runnableTodos = (state.tasks || [])
+          .filter((t) => t.status === "todo" && !t.assignee && (t.dependsOn || []).every((d) => doneIds.has(d)))
+          .sort((a, b) => (isCheckpointHandoverTask(b) ? 1 : 0) - (isCheckpointHandoverTask(a) ? 1 : 0) || a.id - b.id);
+        const assignedTaskByIdx = names.map((_, idx) => {
+          if (requestedTaskId != null && idx === 0) return targetTask;
+          if (role === "worker" && requestedTaskId == null) return runnableTodos[idx] || null;
+          return null;
+        });
 
-        let reservedTaskId = null;
-        if (!body.dryRun && requestedTaskId != null && rawCount === 1 && targetTask && targetTask.status === "todo" && !targetTask.assignee) {
-          await store.update((st) => {
-            const t = (st.tasks || []).find((x) => x.id === requestedTaskId);
-            if (t && t.status === "todo" && !t.assignee) {
-              t.assignee = names[0];
-              t.updatedAt = new Date().toISOString();
-              pushEvent(st, "dashboard", "task_reserved", `dashboard reserved #${t.id} for ${names[0]}`);
-              reservedTaskId = t.id;
-            }
-          });
+        const reservedByWorker = new Map();
+        if (!body.dryRun) {
+          const toReserve = names
+            .map((name, idx) => ({ name, task: assignedTaskByIdx[idx] }))
+            .filter((x) => x.task && x.task.status === "todo" && !x.task.assignee);
+          if (toReserve.length) {
+            await store.update((st) => {
+              for (const { name, task: candidate } of toReserve) {
+                const t = (st.tasks || []).find((x) => x.id === candidate.id);
+                if (t && t.status === "todo" && !t.assignee) {
+                  t.assignee = name;
+                  t.updatedAt = new Date().toISOString();
+                  pushEvent(st, "dashboard", "task_reserved", `dashboard reserved #${t.id} for ${name}`);
+                  reservedByWorker.set(name, t.id);
+                }
+              }
+            });
+          }
         }
+
+        const workers = names.map((name, idx) => {
+          const assigned = assignedTaskByIdx[idx];
+          const effectiveTaskId = requestedTaskId != null && idx === 0
+            ? requestedTaskId
+            : (assigned && (body.dryRun || reservedByWorker.get(name) === assigned.id) ? assigned.id : null);
+          let workerFocus = explicitFocus;
+          if (!workerFocus && assigned && effectiveTaskId != null && isCheckpointHandoverTask(assigned)) {
+            workerFocus = buildHandoverFocusBrief({ task: assigned });
+          }
+          return {
+            name,
+            role,
+            focus: workerFocus,
+            mode,
+            ...(effectiveTaskId != null ? { taskId: effectiveTaskId } : {}),
+            ...(assigned?.title && effectiveTaskId != null ? { taskTitle: assigned.title } : {}),
+          };
+        });
 
         launchInFlight = true;
         try {
@@ -761,6 +786,19 @@ export async function createDashboardServer({
           });
           if (!body.dryRun) {
             const launchedEntries = (result.results || []).filter((r) => r.pasted || r.submitted || r.status === "launched");
+            const launchedNameSet = new Set(launchedEntries.map((r) => r.name));
+            const unlaunchedReservations = [...reservedByWorker.entries()].filter(([wName]) => !launchedNameSet.has(wName));
+            if (unlaunchedReservations.length) {
+              await store.update((st) => {
+                for (const [wName, tId] of unlaunchedReservations) {
+                  const t = (st.tasks || []).find((x) => x.id === tId);
+                  if (t && t.status === "todo" && t.assignee === wName) {
+                    t.assignee = null;
+                    t.updatedAt = new Date().toISOString();
+                  }
+                }
+              });
+            }
             const launched = launchedEntries.map((r) => r.name);
             if (launched.length) {
               recordRecentReservations(proj, sw, launched);
@@ -776,29 +814,22 @@ export async function createDashboardServer({
                     ops.conversationIdByAgent[r.name] = r.conversationId;
                     ops.conversationBoundAtByAgent[r.name] = nowAt;
                   }
+                  const resTaskId = reservedByWorker.get(r.name);
                   ops.pendingLaunches.push({
                     name: r.name,
                     at: nowAt,
                     conversationId: r.conversationId || null,
                     role,
-                    ...(reservedTaskId != null && r.name === names[0] ? { taskId: reservedTaskId } : {}),
+                    ...(resTaskId != null ? { taskId: resTaskId } : {}),
                   });
+                  if (resTaskId != null) {
+                    supervisor.store.clearCardsFor({ project: proj, swarm: sw, taskId: resTaskId });
+                  }
                 }
                 supervisor.store.writeBoardOps(proj, sw, ops);
-                if (reservedTaskId != null) {
-                  supervisor.store.clearCardsFor({ project: proj, swarm: sw, taskId: reservedTaskId });
-                }
               } catch {
                 // best-effort binding for live status
               }
-            } else if (reservedTaskId != null) {
-              await store.update((st) => {
-                const t = (st.tasks || []).find((x) => x.id === reservedTaskId);
-                if (t && t.status === "todo" && t.assignee === names[0]) {
-                  t.assignee = null;
-                  t.updatedAt = new Date().toISOString();
-                }
-              });
             }
           }
           return send(res, result.ok ? 200 : 422, "application/json", JSON.stringify({ ...result, launchedNames: names, mode, wave }));
@@ -856,6 +887,7 @@ export async function createDashboardServer({
                     requireReview: isReviewRequired(state),
                     isolationMode: isoPolicy.mode,
                     taskId: t.id,
+                    taskTitle: rawTask.title || t.title || null,
                   })
                 : null;
               return { ...t, worktree: wt, isHandover, ...(handoffPrompt ? { handoffPrompt } : {}) };

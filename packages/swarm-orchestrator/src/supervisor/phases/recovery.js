@@ -557,6 +557,7 @@ export async function launchHandoverWorker(
   try {
     const store = await ctx.openStoreFn(swarm, project);
     const preState = await store.view();
+    const preTask = taskId != null ? (preState.tasks || []).find((t) => t.id === taskId) || null : null;
     const proj = preState.project || project;
     const sw = preState.swarm || swarm;
     const ops = ctx.store.readBoardOps(proj, sw);
@@ -584,7 +585,14 @@ export async function launchHandoverWorker(
     });
 
     const res = await ctx.launchFn({
-      workers: [{ name: nextName, role: "worker", mode: "cli", focus: handoffBrief, ...(taskId != null ? { taskId } : {}) }],
+      workers: [{
+        name: nextName,
+        role: "worker",
+        mode: "cli",
+        focus: handoffBrief,
+        ...(taskId != null ? { taskId } : {}),
+        ...(preTask?.title ? { taskTitle: preTask.title } : {}),
+      }],
       project: proj,
       swarm: sw,
       mode: "cli",
@@ -766,7 +774,7 @@ export async function runRecoveryPhase(
 
       // P1-5: Accurate lastMovedMs across progressAt, updatedAt, claimedAt, and agent.lastSeen
       const rawLastMovedMs = taskLastMovedMs(task, state);
-      const caseFile = ctx.store.readTaskCase(proj, sw, task.id);
+      let caseFile = ctx.store.readTaskCase(proj, sw, task.id);
       const lastMovedMs = Math.max(rawLastMovedMs, Number(caseFile?.lastWorkActivityAt || 0));
 
       // Anti-zombie binding guard: if this task was blocked/reopened/reclaimed after the agent's
@@ -799,9 +807,24 @@ export async function runRecoveryPhase(
         matchedBy = "none";
       }
 
-      // Board heartbeat guard: if task moved within the last 120s, worker is actively alive
-      // Exception: if Gemini sidebar explicitly flags an error indicator (entry.is_error), inspect immediately!
-      if (!force && !entry?.is_error && lastMovedMs > 0 && nowMs - lastMovedMs < 120_000) {
+      // If board progress moved at or after our last supervisor action, clear any accumulated defer streak
+      // BEFORE heartbeat-guard or cooldown checks so fresh progress always resets consecutiveDeferCount.
+      if (
+        caseFile &&
+        (caseFile.consecutiveDeferCount || 0) > 0 &&
+        rawLastMovedMs > 0 &&
+        (!caseFile.lastActionAt || rawLastMovedMs >= Number(caseFile.lastActionAt))
+      ) {
+        caseFile = { ...caseFile, consecutiveDeferCount: 0 };
+        ctx.store.writeTaskCase(proj, sw, task.id, caseFile);
+      }
+
+      // Board heartbeat guard: if task moved within the last 120s, worker is actively alive.
+      // Exception: if Gemini sidebar explicitly flags an error indicator (entry.is_error) OR shows the chat
+      // has already stopped with a blue ready dot (entry.is_ready && !is_in_progress && !is_flagged, e.g. 120-step cap),
+      // proceed immediately to grace/inspect instead of stalling for 2 minutes!
+      const visiblyStoppedReady = Boolean(entry && entry.is_ready && !entry.is_in_progress && !entry.is_flagged);
+      if (!force && !entry?.is_error && !visiblyStoppedReady && lastMovedMs > 0 && nowMs - lastMovedMs < 120_000) {
         ctx.stoppedFirstSeen.delete(trackKey);
         ctx.missingStreaks.delete(trackKey);
         if (caseFile && (caseFile.consecutiveDeferCount || 0) > 0) {
@@ -881,8 +904,16 @@ export async function runRecoveryPhase(
 
       // Pre-check local workspace/subprocess activity BEFORE touching Gemini UI (deep sidebar scan or inspectChat):
       // avoids interrupting or switching chats every 3 minutes when a worktree is actively running cargo/codex/tests.
+      // CRITICAL FIX for 120-step cap: when the sidebar ALREADY confirms this chat stopped (`!is_in_progress && !is_flagged`),
+      // do NOT skip inspection for 15 minutes merely because a file/git mtime was touched 1-5m ago before the 120-step stop!
+      // Only defer a visibly stopped chat when a live OS subprocess is still running OR a file was written within 30s.
       if (!force && !entry?.is_error) {
-        const wsEarly = hasRecentWorkspaceActivity(proj, state, task, nowMs, { listProcessesFn: ctx.listWorktreeProcessesFn });
+        const chatVisiblyStopped = Boolean(entry && !entry.is_in_progress && !entry.is_flagged);
+        const wsWindowMs = chatVisiblyStopped ? 30_000 : WORKSPACE_ACTIVE_WINDOW_MS;
+        const wsEarly = hasRecentWorkspaceActivity(proj, state, task, nowMs, {
+          windowMs: wsWindowMs,
+          listProcessesFn: ctx.listWorktreeProcessesFn,
+        });
         if (wsEarly.active) {
           ctx.stoppedFirstSeen.delete(trackKey);
           ctx.missingStreaks.delete(trackKey);
@@ -1332,6 +1363,7 @@ export async function runRecoveryPhase(
           requireReview: isReviewRequired(state),
           isolationMode: isolationPolicy(state).mode,
           taskId: task.id,
+          taskTitle: task.title || null,
         });
         // P1-4 + P0-6: poisoned_session handover MUST check canLaunchForeground and use 1-for-1 effectiveGlobalAfterRelease!
         if ((curCase.handoverCount || 0) < 1) {

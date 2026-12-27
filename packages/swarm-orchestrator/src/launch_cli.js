@@ -391,6 +391,10 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
       .filter((a) => isAgentLikelyActive(state, a))
       .map((a) => normalizeWorkerName(a.name));
     const openTodos = (state.tasks || []).filter((t) => t.status === "todo");
+    const doneIds = new Set((state.tasks || []).filter((t) => t.status === "done").map((t) => t.id));
+    const runnableTodos = openTodos
+      .filter((t) => !t.assignee && (t.dependsOn || []).every((d) => doneIds.has(d)))
+      .sort((a, b) => (isCheckpointHandoverTask(b) ? 1 : 0) - (isCheckpointHandoverTask(a) ? 1 : 0) || a.id - b.id);
     const targetTask = opts.taskId != null ? (state.tasks || []).find((t) => t.id === opts.taskId) || null : null;
     const allReserved = [...recentReserved, ...(boardOps?.spawnedNames || [])];
     return {
@@ -401,6 +405,7 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
       isolationMode: isolationPolicy(state).mode,
       activeAgents,
       openTodos,
+      runnableTodos,
       targetTask,
       suggestedNames: pickNextWorkerNames(
         state,
@@ -442,36 +447,64 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
     }
   }
 
-  let reservedTaskId = null;
-  if (!opts.dryRun && opts.taskId != null && names.length === 1) {
-    if (opts.releaseHandover && boardInfo.targetTask?.status === "in_progress") {
+  // Pre-assign a concrete unassigned runnable task to each worker whenever possible so every launched
+  // Gemini conversation gets an explicit `【T<NN>】` badge on Line 1 (making sidebar titles identify the task).
+  const assignedTaskByIdx = names.map((_, idx) => {
+    if (opts.taskId != null && idx === 0) return boardInfo.targetTask;
+    if (opts.role === "worker" && opts.taskId == null) return boardInfo.runnableTodos[idx] || null;
+    return null;
+  });
+
+  const reservedByWorker = new Map();
+  if (!opts.dryRun) {
+    if (opts.taskId != null && names.length === 1 && opts.releaseHandover && boardInfo.targetTask?.status === "in_progress") {
       const rel = await releaseTaskForHandover(
         store,
         opts.taskId,
         "策略拦截/检查点交接自动释放旧锁并换干净新窗接力",
         { reserveFor: names[0], handoffSummary: focus || "" },
       );
-      if (rel.released) reservedTaskId = opts.taskId;
-    } else if (boardInfo.targetTask?.status === "todo" && !boardInfo.targetTask.assignee) {
-      await store.update((st) => {
-        const t = (st.tasks || []).find((x) => x.id === opts.taskId);
-        if (t && t.status === "todo" && !t.assignee) {
-          t.assignee = names[0];
-          t.updatedAt = new Date().toISOString();
-          pushEvent(st, "launch-cli", "task_reserved", `launch-cli reserved #${t.id} for ${names[0]}`);
-          reservedTaskId = t.id;
-        }
-      });
+      if (rel.released) reservedByWorker.set(names[0], opts.taskId);
+    } else {
+      const toReserve = names
+        .map((name, idx) => ({ name, task: assignedTaskByIdx[idx] }))
+        .filter((x) => x.task && x.task.status === "todo" && !x.task.assignee);
+      if (toReserve.length) {
+        await store.update((st) => {
+          for (const { name, task: candidate } of toReserve) {
+            const t = (st.tasks || []).find((x) => x.id === candidate.id);
+            if (t && t.status === "todo" && !t.assignee) {
+              t.assignee = name;
+              t.updatedAt = new Date().toISOString();
+              pushEvent(st, "launch-cli", "task_reserved", `launch-cli reserved #${t.id} for ${name}`);
+              reservedByWorker.set(name, t.id);
+            }
+          }
+        });
+      }
     }
   }
 
-  const workers = names.map((name, idx) => ({
-    name,
-    role: opts.role,
-    focus,
-    mode: opts.mode,
-    ...(opts.taskId != null && idx === 0 ? { taskId: opts.taskId } : {}),
-  }));
+  const workers = names.map((name, idx) => {
+    const assigned = assignedTaskByIdx[idx];
+    const effectiveTaskId = opts.taskId != null && idx === 0
+      ? opts.taskId
+      : (assigned && (opts.dryRun || reservedByWorker.get(name) === assigned.id) ? assigned.id : null);
+    let workerFocus = focus;
+    if (!opts.focus && assigned && effectiveTaskId != null) {
+      workerFocus = isCheckpointHandoverTask(assigned) || (opts.taskId != null && idx === 0 && opts.releaseHandover)
+        ? buildHandoverFocusBrief({ task: assigned })
+        : `请直接认领并推进指定任务 #${assigned.id}（${assigned.title}）。`;
+    }
+    return {
+      name,
+      role: opts.role,
+      focus: workerFocus,
+      mode: opts.mode,
+      ...(effectiveTaskId != null ? { taskId: effectiveTaskId } : {}),
+      ...(assigned?.title && effectiveTaskId != null ? { taskTitle: assigned.title } : {}),
+    };
+  });
   let targetSpec = { targetPid: opts.targetPid, targetBundleId: null, targetAppPath: null };
   if (!opts.targetPid && opts.targetApp) {
     const t = String(opts.targetApp).trim();
@@ -515,18 +548,21 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
     ...(deps.launcherOptions || {}),
   });
 
-  if (!opts.dryRun && !res.ok && reservedTaskId != null) {
-    await store.update((st) => {
-      const t = (st.tasks || []).find((x) => x.id === reservedTaskId);
-      if (t && t.status === "todo" && t.assignee === names[0]) {
-        t.assignee = null;
-        t.updatedAt = new Date().toISOString();
-      }
-    });
-  }
-
   if (!opts.dryRun) {
     const launchedEntries = (res.results || []).filter((r) => r.pasted || r.submitted || r.status === "launched");
+    const launchedNameSet = new Set(launchedEntries.map((r) => r.name));
+    const unlaunchedReservations = [...reservedByWorker.entries()].filter(([wName]) => !launchedNameSet.has(wName));
+    if (unlaunchedReservations.length) {
+      await store.update((st) => {
+        for (const [wName, tId] of unlaunchedReservations) {
+          const t = (st.tasks || []).find((x) => x.id === tId);
+          if (t && t.status === "todo" && t.assignee === wName) {
+            t.assignee = null;
+            t.updatedAt = new Date().toISOString();
+          }
+        }
+      });
+    }
     const launchedNames = launchedEntries.map((r) => r.name);
     if (launchedNames.length) {
       recordRecentReservations(boardInfo.project, boardInfo.swarm, launchedNames, nowMs);
@@ -543,12 +579,13 @@ export async function runLaunchCli(argv = process.argv.slice(2), deps = {}) {
             ops.conversationIdByAgent[r.name] = r.conversationId;
             ops.conversationBoundAtByAgent[r.name] = boundAt;
           }
+          const resTaskId = reservedByWorker.get(r.name);
           ops.pendingLaunches.push({
             name: r.name,
             at: boundAt,
             conversationId: r.conversationId || null,
             role: opts.role,
-            ...(reservedTaskId != null && r.name === names[0] ? { taskId: reservedTaskId } : {}),
+            ...(resTaskId != null ? { taskId: resTaskId } : {}),
           });
         }
         caseStore.writeBoardOps(boardInfo.project, boardInfo.swarm, ops);

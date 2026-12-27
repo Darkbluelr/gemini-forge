@@ -1924,6 +1924,88 @@ try {
     );
   }
 
+  // -------------------------------------------------------------------------
+  // 14. Regression (120-step cap blind spot): a visibly stopped blue-dot chat
+  //     whose workspace file was touched 2m ago MUST NOT be deferred for 15m!
+  // -------------------------------------------------------------------------
+  {
+    const { home, proj } = mkEnv("t14-120step-fast-inspect");
+    const swName = "步数上限速查";
+    const store = await openBoard(swName, proj);
+    const twoMinAgoMs = Date.now() - 2 * 60_000;
+    const recentFile = path.join(proj, "recent_edit.txt");
+    fs.writeFileSync(recentFile, "edited 2m ago before hitting 120-step cap\n");
+    fs.utimesSync(recentFile, new Date(twoMinAgoMs), new Date(twoMinAgoMs));
+
+    const tenMinAgoIso = new Date(Date.now() - 10 * 60_000).toISOString();
+    await store.update((st) => {
+      st.goal = "120-step cap quick resume";
+      st.project = proj;
+      st.agents["步数上限速查-w1"] = { name: "步数上限速查-w1", role: "worker", status: "online", lastSeen: tenMinAgoIso };
+      st.tasks.push({
+        id: 11,
+        title: "[W1][coder][T11] 120-step cap test",
+        status: "in_progress",
+        assignee: "步数上限速查-w1",
+        dependsOn: [],
+        claimedAt: tenMinAgoIso,
+        progressAt: new Date(Date.now() - 40_000).toISOString(), // moved 40s ago (inside old 120s guard!)
+        updatedAt: tenMinAgoIso,
+        notes: [],
+      });
+    });
+
+    let inspectCalls = 0;
+    let replyCalls = 0;
+    const sup = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "none.json"),
+      supervisorConfigPath: path.join(home, "sup-14.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: swName, project: proj, label: swName }],
+      openStoreFn: async () => store,
+      listWorktreeProcessesFn: () => [],
+      llmDecideFn: async () => ({
+        action: "send_reply",
+        reply_text: "继续",
+        confidence: 0.96,
+        reason: "120-step turn cap reached, send 继续",
+      }),
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async () => ({
+          ok: true,
+          user_interacting: false,
+          idle_seconds: 60,
+          entries: [{ id: "c_120", title: "【T11】Demo 步数上限速查-w1", is_in_progress: false, is_ready: true, is_flagged: false }],
+        }),
+        inspectChat: async () => {
+          inspectCalls++;
+          return {
+            ok: true,
+            is_streaming: false,
+            has_composer: true,
+            composer_draft_empty: true,
+            last_assistant_reply: "已完成大部分实现，正准备跑测试时达到单次回复步数上限。",
+            error_banner: "",
+          };
+        },
+        sendReply: async () => {
+          replyCalls++;
+          return { ok: true, sent: true };
+        },
+      },
+    });
+    sup.config.enabled = true;
+    sup.config.stoppedGraceSec = 0;
+
+    const r14 = await sup.runCycle({ force: false });
+    assert.equal(inspectCalls, 1, "visibly stopped blue-dot chat must NOT be skipped for 15m on 2m-old file mtime or 120s heartbeat guard");
+    assert.equal(replyCalls, 1, "must send '继续' reply immediately once grace passes");
+    assert.equal(r14.acted, true);
+  }
+
   console.log("supervisor_state_machine tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

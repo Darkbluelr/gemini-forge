@@ -400,7 +400,13 @@ function fmtTaskBlock(t, notes = {}, locks = {}) {
     out.push("Shared Board Notes:");
     for (const k of noteKeys) {
       const v = String(notes[k].value || "");
-      out.push(`  - ${k}: ${v.length > 600 ? v.slice(0, 600) + "... (use swarmctl note-get --key " + k + ")" : v}`);
+      // Keep short notes inline; summarize long multi-line rule notes as pointers so `swarmctl claim`
+      // stdout does not echo multi-KB imperative instructions that trigger client POLICY_DECISION_DENY.
+      if (v.length <= 240 && !v.includes("\n")) {
+        out.push(`  - ${k}: ${v}`);
+      } else {
+        out.push(`  - ${k}: (${Buffer.byteLength(v, "utf8")}B — run \`swarmctl note-get --key ${k}\` if needed)`);
+      }
     }
   }
   const lockEntries = Object.entries(locks || {});
@@ -420,7 +426,7 @@ Commands:
   config    [--require-review on|off|auto] [--isolation worktree|shared|auto]   (Inspect or update board policy toggles)
   status    Show board totals, runnable count, agents, tasks, locks, and notes
   create    --agent <name> (--file <json> | stdin JSON | --title "..." [--desc "..."] [--depends 1,2] [--isolation worktree|shared])
-  claim     --agent <name> [--task <id>] [--isolation worktree|shared | --shared | --no-worktree] [--reclaim-stale]   (Non-blocking! Prints [SWARM_IDLE] if nothing runnable -> STOP TURN)
+  claim     --agent <name> [--task <id>] [--takeover] [--allow-multi] [--isolation worktree|shared | --shared | --no-worktree] [--reclaim-stale]   (1-task-per-window; prints [SWARM_IDLE] if nothing runnable -> STOP TURN)
   lock      --agent <name> <file1> [file2 ...] [--task <id>]
   unlock    --agent <name> [file1 ...]
   progress  --agent <name> --task <id> --pct <0-100> [--eta "..."] [--note "..."]
@@ -732,6 +738,22 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
     const wantedId = flags.task || flags.id ? Number(flags.task || flags.id) : null;
     const claimIsolationOverride = parseIsolationFlag(flags, { allowAuto: false, allowShorthand: true });
     const providedToken = extractClaimToken(flags);
+    const allowTakeover = Boolean(flags.takeover);
+    const allowMulti = Boolean(flags["allow-multi"] || flags.force);
+
+    // If taking over a blocked worktree task from another window, safely checkpoint any dirty WIP first
+    let takeoverHandoverCommit = null;
+    if (allowTakeover && wantedId != null) {
+      const pre = await store.view((st) => {
+        const t = (st.tasks || []).find((x) => x.id === wantedId);
+        return t ? { status: t.status, worktree: t.worktree ? structuredClone(t.worktree) : null, project: st.project || project } : null;
+      });
+      if (pre && pre.status === "blocked" && pre.worktree?.path && pre.project) {
+        const cp = checkpointHandoverWorktree(pre.project, wantedId, pre.worktree, `takeover-by-${agent}`);
+        if (cp?.ok && cp.commitSha) takeoverHandoverCommit = cp.commitSha;
+      }
+    }
+
     const res = await store.update((state) => {
       ensureAgent(state, agent, "worker");
       if (flags["reclaim-stale"]) returnStalledTasks(state);
@@ -774,15 +796,40 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         };
       }
 
+      // Hard One-Task-Per-Window enforcement for workers: prevent long-context compaction & POLICY_DECISION_DENY
+      const agentRole = String(state.agents?.[agent]?.role || "worker").trim().toLowerCase();
+      if (!allowMulti && agentRole === "worker") {
+        const prevDone = (state.tasks || []).find((t) => t.status === "done" && t.assignee === agent);
+        if (prevDone) {
+          state.agents[agent].status = "offline";
+          state.agents[agent].waitingUntil = null;
+          return {
+            status: "ONE_TASK_LIMIT",
+            assignee: agent,
+            completedTask: { id: prevDone.id, title: prevDone.title },
+            messages: msgs,
+            project: state.project || project,
+            swarm: state.swarm || swarm,
+          };
+        }
+      }
+
       let task = null;
       let blockedTasks = [];
+      let tookOverFrom = null;
       if (wantedId) {
         task = state.tasks.find((t) => t.id === wantedId);
         if (!task) throw new Error(`No task #${wantedId}`);
-        if (task.status !== "todo" && !(task.assignee === agent && task.status === "blocked")) {
+        const isBlockedTakeover = allowTakeover && task.status === "blocked";
+        if (task.status !== "todo" && !(task.assignee === agent && task.status === "blocked") && !isBlockedTakeover) {
+          if (task.status === "blocked") {
+            throw new Error(
+              `Task #${wantedId} is blocked (assigned to ${task.assignee || "unassigned"}). To take it over in a fresh window, re-run with \`--takeover\` (or reset via \`swarmctl done --task ${wantedId} --status todo --force\`).`,
+            );
+          }
           throw new Error(`Task #${wantedId} is ${task.status}, not claimable`);
         }
-        if (task.assignee && task.assignee !== agent) {
+        if (task.assignee && task.assignee !== agent && !isBlockedTakeover) {
           throw new Error(`Task #${wantedId} is assigned to ${task.assignee}`);
         }
         if (!depsDone(state, task)) {
@@ -803,6 +850,39 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
               swarm: state.swarm || swarm,
             };
           }
+        }
+        if (isBlockedTakeover) {
+          tookOverFrom = task.assignee || "unassigned";
+          // Release any stale locks left by previous owner on this blocked task
+          for (const [k, l] of Object.entries(state.locks || {})) {
+            if (l?.taskId === task.id) delete state.locks[k];
+          }
+          const prevBlockerSummary = String(task.result || task.notes?.at(-1)?.text || "").trim();
+          task.handover = {
+            from: tookOverFrom,
+            at: now(),
+            summary: prevBlockerSummary || `Takeover of blocked #${task.id} from ${tookOverFrom}`,
+            ...(task.worktree?.path ? { worktreePath: task.worktree.path } : {}),
+            ...(takeoverHandoverCommit ? { commitSha: takeoverHandoverCommit } : {}),
+          };
+          task.claimHistory = Array.isArray(task.claimHistory) ? task.claimHistory : [];
+          task.claimHistory.push({
+            by: agent,
+            from: "blocked",
+            to: "in_progress",
+            takeoverFrom: tookOverFrom,
+            epoch: (task.claimEpoch || 0) + 1,
+            at: now(),
+          });
+          if (task.worktree) {
+            task.worktree = {
+              ...task.worktree,
+              status: "active",
+              ...(takeoverHandoverCommit ? { lastHandoverCommit: takeoverHandoverCommit } : {}),
+              handoverAt: now(),
+            };
+          }
+          pushEvent(state, agent, "task_takeover", `${agent} took over blocked #${task.id} from ${tookOverFrom}`);
         }
       } else {
         const part = partitionRunnableTasks(state, agent, { isolationOverride: claimIsolationOverride });
@@ -866,6 +946,23 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         swarm: state.swarm || swarm,
       };
     });
+
+    if (res.status === "ONE_TASK_LIMIT") {
+      const msgBlock = formatUnreadBlock(res.messages);
+      emit(
+        {
+          ok: false,
+          code: "SWARM_ONE_TASK_LIMIT",
+          assignee: res.assignee,
+          completedTask: res.completedTask,
+        },
+        [
+          `[SWARM_ONE_TASK_LIMIT] Refused to claim a second task as "${res.assignee}": this window ALREADY completed #${res.completedTask.id} ("${res.completedTask.title}").`,
+          `One-Window-One-Task Iron Law: STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT claim another task in this window; a fresh clean window will pick up the next task.${msgBlock}`,
+        ].join("\n"),
+      );
+      return 1;
+    }
 
     if (res.status === "AGENT_BUSY") {
       const msgBlock = formatUnreadBlock(res.messages);
@@ -1610,8 +1707,8 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
       res.status === "todo"
         ? `HANDOFF_REQUEUED -> STOP THIS TURN IMMEDIATELY so a fresh clean window can claim #${res.id}.`
         : res.nextRunnable > 0
-          ? `NEXT_RUNNABLE=${res.nextRunnable} (you may call 'swarmctl claim --agent ${agent}' for the next task)`
-          : `NEXT_RUNNABLE=0 -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll or call \`swarmctl finish\` (manager only).`;
+          ? `NEXT_RUNNABLE=${res.nextRunnable} | ONE_TASK_DONE -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT call 'swarmctl claim' again in this window; a fresh clean window will pick up the next task.`
+          : `NEXT_RUNNABLE=0 | ONE_TASK_DONE -> STOP THIS TURN IMMEDIATELY (0 quota burn). Do NOT poll or call \`swarmctl finish\` (manager only).`;
     const revTag = res.review ? ` [review:${res.review.verdict} ref=${res.review.ref}]` : "";
     const mergeTag = res.mergeCommit ? ` [merged=${res.mergeCommit.slice(0, 8)}]` : "";
     const msgTag = res.broadcastedId ? ` [broadcast:#${res.broadcastedId}]` : "";
