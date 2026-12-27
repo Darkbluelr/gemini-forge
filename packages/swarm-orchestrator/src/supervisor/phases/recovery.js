@@ -1682,8 +1682,13 @@ export async function runRecoveryPhase(
         const claimedAtMs = parseMs(task?.claimedAt);
         const minNudgeGraceMs = Math.max(5 * 60_000, Math.round((ctx.config.staleSilenceMinutes || 10) * 60_000 * 0.5));
         const pastStaleSilence = force || nowMs - effMoved >= ctx.config.staleSilenceMinutes * 60_000;
+        // Chat is already confirmed non-streaming & stopped by inspectChat above: only defer when a live OS
+        // subprocess is active OR a file was written within 30s (never blind-defer 15m on pre-stop file edits!).
         const wsActivity = !force
-          ? hasRecentWorkspaceActivity(proj, state, task, nowMs, { listProcessesFn: ctx.listWorktreeProcessesFn })
+          ? hasRecentWorkspaceActivity(proj, state, task, nowMs, {
+              windowMs: 30_000,
+              listProcessesFn: ctx.listWorktreeProcessesFn,
+            })
           : { active: false };
 
         if (!force && !isFinalReport && claimedAtMs > 0 && nowMs - claimedAtMs < minNudgeGraceMs) {

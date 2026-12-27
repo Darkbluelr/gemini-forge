@@ -2006,6 +2006,84 @@ try {
     assert.equal(r14.acted, true);
   }
 
+  // -------------------------------------------------------------------------
+  // 15. Regression (mark_done_and_clear 2nd 15m blind spot): a stopped chat
+  //     hitting mark_done_and_clear with a 5m-old file mtime MUST nudge
+  //     immediately instead of deferring for 15 minutes!
+  // -------------------------------------------------------------------------
+  {
+    const { home, proj } = mkEnv("t15-mark-done-fast-nudge");
+    const swName = "停机速催单";
+    const store = await openBoard(swName, proj);
+    const fiveMinAgoMs = Date.now() - 5 * 60_000;
+    const recentFile = path.join(proj, "T47.md");
+    fs.writeFileSync(recentFile, "written 5m before chat stopped\n");
+    fs.utimesSync(recentFile, new Date(fiveMinAgoMs), new Date(fiveMinAgoMs));
+
+    const twentyMinAgoIso = new Date(Date.now() - 20 * 60_000).toISOString();
+    await store.update((st) => {
+      st.goal = "mark_done_and_clear 30s ws window";
+      st.project = proj;
+      st.agents["停机速催单-w1"] = { name: "停机速催单-w1", role: "worker", status: "online", lastSeen: twentyMinAgoIso };
+      st.tasks.push({
+        id: 47,
+        title: "[W3][test-owner][T47] Stopped chat nudge test",
+        status: "in_progress",
+        assignee: "停机速催单-w1",
+        dependsOn: [],
+        claimedAt: twentyMinAgoIso,
+        progressAt: twentyMinAgoIso,
+        updatedAt: twentyMinAgoIso,
+        notes: [],
+      });
+    });
+
+    let nudgeCalls = 0;
+    const sup = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "none.json"),
+      supervisorConfigPath: path.join(home, "sup-15.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: swName, project: proj, label: swName }],
+      openStoreFn: async () => store,
+      listWorktreeProcessesFn: () => [],
+      llmDecideFn: async () => ({
+        action: "mark_done_and_clear",
+        confidence: 0.92,
+        reason: "chat stopped after writing report",
+      }),
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async () => ({
+          ok: true,
+          user_interacting: false,
+          idle_seconds: 60,
+          entries: [{ id: "c_47", title: "【T47】Demo 停机速催单-w1", is_in_progress: false, is_ready: false, is_flagged: false }],
+        }),
+        inspectChat: async () => ({
+          ok: true,
+          is_streaming: false,
+          has_composer: true,
+          composer_draft_empty: true,
+          last_assistant_reply: "已完成全部文件修改和本地门禁验证，结果全绿。",
+          error_banner: "",
+        }),
+        sendReply: async () => {
+          nudgeCalls++;
+          return { ok: true, sent: true };
+        },
+      },
+    });
+    sup.config.enabled = true;
+    // Simulate grace period already elapsed for a non-blue-dot stopped chat
+    sup.stoppedFirstSeen.set(`${path.basename(proj)}__${swName}#47@停机速催单-w1`, Date.now() - 60_000);
+
+    const r15 = await sup.runCycle({ force: false });
+    assert.equal(nudgeCalls, 1, "stopped chat with 5m-old file mtime must nudge immediately (not wait 15m)");
+    assert.equal(r15.acted, true);
+  }
+
   console.log("supervisor_state_machine tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

@@ -342,10 +342,89 @@ enum SwarmChatInspector {
         return nil
     }
 
+    /// 按与 Composer 水平列对齐程度筛选主聊天区 AXTable，排除左侧边栏与右侧「已改文件/Artifacts」抽屉表
+    static func selectPrimaryChatTables(
+        tables: [(index: Int, frame: CGRect?)],
+        composerFrame: CGRect?
+    ) -> [Int] {
+        guard !tables.isEmpty else { return [] }
+        if let cf = composerFrame, cf.width >= 80 {
+            var aligned: [(index: Int, overlapRatio: CGFloat, width: CGFloat)] = []
+            for item in tables {
+                guard let tf = item.frame, tf.width >= 80, tf.height >= 40 else { continue }
+                // 排除完全位于输入框右侧（文件抽屉）或左侧（对话侧边栏）的表
+                if tf.minX >= cf.maxX - 16 || tf.maxX <= cf.minX + 16 { continue }
+                // 主聊天表应位于输入框上方或与输入区垂直相交
+                if tf.minY > cf.maxY + 60 { continue }
+                let overlapX = max(0, min(tf.maxX, cf.maxX) - max(tf.minX, cf.minX))
+                let denom = max(1, min(tf.width, cf.width))
+                let ratio = overlapX / denom
+                if ratio >= 0.45 {
+                    aligned.append((item.index, ratio, tf.width))
+                }
+            }
+            if !aligned.isEmpty {
+                return aligned
+                    .sorted { lhs, rhs in
+                        if abs(lhs.overlapRatio - rhs.overlapRatio) > 0.08 {
+                            return lhs.overlapRatio > rhs.overlapRatio
+                        }
+                        if abs(lhs.width - rhs.width) > 24 {
+                            return lhs.width > rhs.width
+                        }
+                        return lhs.index > rhs.index
+                    }
+                    .map { $0.index }
+            }
+        }
+        // 无可用几何信息时的兼容回退：维持原倒序
+        return tables.map { $0.index }.reversed()
+    }
+
+    /// 兜底识别右侧「已改文件」抽屉行（仅由文件名、日期时间戳或 +/- 变更计数构成，避免污染 last_assistant_reply）
+    static func isSideDrawerFileListRow(_ text: String) -> Bool {
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return false }
+
+        let filenameRe = try? NSRegularExpression(
+            pattern: #"^[A-Za-z0-9_.\-/]{1,96}\.[A-Za-z0-9]{1,8}$"#,
+            options: []
+        )
+        let timeRe = try? NSRegularExpression(
+            pattern: #"^(\d{1,2}月\d{1,2}日(\s*(上午|下午|凌晨|中午)?\d{1,2}:\d{2})?|(今天|昨天|前天)\s*\d{1,2}:\d{2}|(上午|下午)?\d{1,2}:\d{2}|刚刚|\d+\s*(秒|分钟|小时)前|(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}.*|\d+[smhd]\s+ago|just now|yesterday|today)$"#,
+            options: [.caseInsensitive]
+        )
+        let badgeRe = try? NSRegularExpression(
+            pattern: #"^([+\-]\d+(\s+[+\-]\d+)?|已修改|已新增|已删除|新建|Modified|Added|Deleted|Created|Updated)$"#,
+            options: [.caseInsensitive]
+        )
+
+        var hasFilename = false
+        for line in lines {
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            if let fn = filenameRe, fn.firstMatch(in: line, options: [], range: range) != nil {
+                hasFilename = true
+                continue
+            }
+            if let tm = timeRe, tm.firstMatch(in: line, options: [], range: range) != nil {
+                continue
+            }
+            if let bg = badgeRe, bg.firstMatch(in: line, options: [], range: range) != nil {
+                continue
+            }
+            return false
+        }
+        return hasFilename
+    }
+
     /// 从 AXTable 尾部自底向上提取最近的消息行（AXTableRow）
     private static func collectBottomMessageRows(
         from tables: [AXUIElement],
         directRows: [AXUIElement],
+        composerFrame: CGRect?,
         deadline: Date
     ) -> [AXUIElement] {
         var rows: [AXUIElement] = []
@@ -359,7 +438,13 @@ enum SwarmChatInspector {
             }
         }
 
-        for table in tables.reversed() {
+        let indexedTables: [(index: Int, frame: CGRect?)] = tables.enumerated().map { idx, tbl in
+            (index: idx, frame: composerFrame != nil ? AXHelper.frame(tbl) : nil)
+        }
+        let orderedTableIndices = selectPrimaryChatTables(tables: indexedTables, composerFrame: composerFrame)
+
+        for idx in orderedTableIndices {
+            let table = tables[idx]
             if Date() >= deadline || rows.count >= 16 { break }
             let kids = AXHelper.elementsAttr(table, kAXChildrenAttribute)
             for child in kids.suffix(24).reversed() {
@@ -393,8 +478,12 @@ enum SwarmChatInspector {
         }
 
         // directRows 来自 Composer 优先正序遍历，倒序后即为自底向上（最新消息在前）
+        // 若已知 composerFrame，过滤掉明确落在侧边栏或右侧文件抽屉列的 directRows
         for r in directRows.reversed() {
             if rows.count >= 16 { break }
+            if let cf = composerFrame, cf.width >= 80, let rf = AXHelper.frame(r), rf.width >= 40 {
+                if rf.minX >= cf.maxX - 16 || rf.maxX <= cf.minX + 16 { continue }
+            }
             appendRow(r)
         }
         return rows
@@ -424,9 +513,11 @@ enum SwarmChatInspector {
                 maxNodes: 450,
                 collectTablesAndBanners: true
             )
+            let composerFrame = chrome.composer.flatMap { AXHelper.frame($0.element) }
             let rows = collectBottomMessageRows(
                 from: chrome.tables,
                 directRows: chrome.directRows,
+                composerFrame: composerFrame,
                 deadline: deadline
             )
 
@@ -449,10 +540,13 @@ enum SwarmChatInspector {
         var assistantSegments: [String] = []
         var lastUserMessage = ""
 
-        for row in messageRows.prefix(8) {
+        for row in messageRows.prefix(12) {
             if Date() >= deadline { break }
             let extracted = extractRowContent(row, deadline: deadline)
             if extracted.isDisclaimer || extracted.text.isEmpty { continue }
+            if !extracted.isUserMessage && !extracted.isAssistantMessage && isSideDrawerFileListRow(extracted.text) {
+                continue
+            }
             if extracted.isUserMessage {
                 lastUserMessage = extracted.text
                 break
