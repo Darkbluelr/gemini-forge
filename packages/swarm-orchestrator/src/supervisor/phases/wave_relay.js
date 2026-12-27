@@ -76,12 +76,21 @@ export async function runWaveRelayPhase(
 
     // ---- PURE-STORE MAINTENANCE (P1-3): Always runs even when canLaunchForeground === false ----
     // 1) Auto-requeue false-blocked step-cap / policy-deny checkpoint handoffs ONCE per task
+    //    (releases stale locks owned ONLY by the same blocked assignee; never touches manager/peer locks!)
     const allTasks = state.tasks || [];
     if (typeof store?.update === "function") {
-      const lockedTaskIds = new Set(Object.values(state.locks || {}).map((l) => l?.taskId).filter(Boolean));
+      const hasForeignLock = (taskObj, locksMap) => {
+        const owner = String(taskObj.assignee || "").trim().toLowerCase();
+        for (const l of Object.values(locksMap || {})) {
+          if (l?.taskId !== taskObj.id) continue;
+          const by = String(l.by || "").trim().toLowerCase();
+          if (!by || !owner || by !== owner) return true;
+        }
+        return false;
+      };
       const requeueCandidates = allTasks.filter((t) => {
         if (t.status !== "blocked") return false;
-        if (lockedTaskIds.has(t.id)) return false;
+        if (hasForeignLock(t, state.locks)) return false;
         if (!taskDiagnostics.isStepCapHandoffBlocked(t)) return false;
         const cf = ctx.store.readTaskCase(proj, sw, t.id);
         if ((cf?.blockedRequeueCount || 0) >= 1) return false;
@@ -91,11 +100,16 @@ export async function runWaveRelayPhase(
         const requeued = [];
         await store.update((st) => {
           const nowIso = new Date().toISOString();
-          const liveLocked = new Set(Object.values(st.locks || {}).map((l) => l?.taskId).filter(Boolean));
           for (const cand of requeueCandidates) {
             const target = (st.tasks || []).find((x) => x.id === cand.id);
-            if (!target || target.status !== "blocked" || liveLocked.has(target.id)) continue;
+            if (!target || target.status !== "blocked" || hasForeignLock(target, st.locks)) continue;
             const prev = target.assignee || "previous-worker";
+            for (const [lp, li] of Object.entries(st.locks || {})) {
+              if (li?.taskId === target.id && String(li.by || "").toLowerCase() === String(prev).toLowerCase()) {
+                delete st.locks[lp];
+                if (state.locks) delete state.locks[lp];
+              }
+            }
             target.status = "todo";
             target.assignee = null;
             target.updatedAt = nowIso;
@@ -113,7 +127,7 @@ export async function runWaveRelayPhase(
         });
         for (const rq of requeued) {
           const prevCase = ctx.store.readTaskCase(proj, sw, rq.id);
-          ctx.store.appendTaskEvent(proj, sw, rq.task, "auto_requeue_step_cap", `原窗 ${rq.prev} 步数触顶误标 blocked，已自动回退 todo 交由新窗接力`, {
+          ctx.store.appendTaskEvent(proj, sw, rq.task, "auto_requeue_step_cap", `原窗 ${rq.prev} 步数触顶/策略拦截误标 blocked，已自动回退 todo 交由新窗接力`, {
             blockedRequeueCount: (prevCase?.blockedRequeueCount || 0) + 1,
             lastActionAt: Date.now(),
           });
@@ -124,6 +138,66 @@ export async function runWaveRelayPhase(
             taskId: rq.id,
             summary: `识别到 #${rq.id} 仅为 120 步/策略拦截检查点交接（误标 blocked），已自动回退 todo 准备新窗接力`,
           });
+        }
+      }
+    }
+
+    // 1b) Surface genuine blocked tasks (e.g. upstream compile/architecture blockers) as actionable Supervisor cards
+    //     so boards NEVER silently stall with an empty card list, and auto-clear once resolved.
+    const activeBlockedIds = new Set();
+    for (const blk of allTasks) {
+      if (blk.status !== "blocked") continue;
+      activeBlockedIds.add(blk.id);
+      const dedupKey = `blocked_task:${bKey}#${blk.id}`;
+      const latestNote = Array.isArray(blk.notes) && blk.notes.length ? String(blk.notes[blk.notes.length - 1]?.text || "").trim() : "";
+      const blkSummary = latestNote || String(blk.result || "").trim() || `任务 #${blk.id} 处于 blocked 状态，需要介入处理。`;
+      const handoffBrief = taskDiagnostics.buildHandoverFocusBrief({ task: blk, reason: blkSummary });
+      const previewName = boardPolicy.nextFreshWorkerName(state, {
+        role: "worker",
+        swarm: sw,
+        reservedNames: [...readRecentReservations(proj, sw), ...(ops.spawnedNames || [])],
+        sidebarEntries: boardSidebarEntries,
+        ops,
+      });
+      const copyPrompt = buildWorkerLaunchPrompt({
+        name: previewName,
+        role: "worker",
+        project: proj,
+        swarm: sw,
+        focus: handoffBrief,
+        mode: "cli",
+        requireReview: isReviewRequired(state),
+        isolationMode: isolationPolicy(state).mode,
+        taskId: blk.id,
+        taskTitle: blk.title || null,
+      });
+      const { isNew } = ctx.store.upsertCard({
+        dedupKey,
+        severity: "error",
+        swarm: sw,
+        project: proj,
+        taskId: blk.id,
+        assignee: blk.assignee || "",
+        title: `#${blk.id} 已阻塞待处理（${blk.assignee || "unassigned"}）`,
+        summary: blkSummary.slice(0, 420),
+        recommendation: `解决外部阻塞后点下方「一键换新窗接管」，或在新窗执行 swarmctl claim --task ${blk.id} --takeover（--swarm "${sw}" --agent ${previewName}）。`,
+        handoffBrief,
+        copyPrompt,
+        actions: [
+          { id: "handover_new_window", label: "🚀 一键换新窗接管" },
+          { id: "copy_prompt", label: "📋 复制接管提示词" },
+          { id: "dismiss", label: "忽略" },
+        ],
+      });
+      if (isNew) {
+        ctx.notifyFn(`AI Supervisor · ${sw} 任务阻塞`, `#${blk.id} 阻塞：${blkSummary.slice(0, 120)}`);
+      }
+    }
+    if (typeof ctx.store.readCards === "function" && typeof ctx.store.dismissCard === "function") {
+      const staleBlkPrefix = `blocked_task:${bKey}#`;
+      for (const c of ctx.store.readCards()) {
+        if (String(c.dedupKey || "").startsWith(staleBlkPrefix) && !activeBlockedIds.has(c.taskId)) {
+          ctx.store.dismissCard(c.id);
         }
       }
     }

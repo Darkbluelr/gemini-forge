@@ -1015,6 +1015,52 @@ try {
     assert.equal(t3After.assignee, null, "failed prepareTaskWorktree must clear assignee");
   }
 
+  // -------------------------------------------------------------------------
+  // 14. Regression: WIP handover / blocked checkpoint bypasses failing pre-commit
+  //     hooks (--no-verify), --takeover commits WIP properly, and untracked
+  //     .serena/.pnpm-store/.tmp caches are excluded from worktree merges!
+  // -------------------------------------------------------------------------
+  {
+    const { dir } = initTempGitRepo("repo-hook-takeover", {
+      "src/app.js": "export const v = 1;\n",
+    });
+    // Install a strict pre-commit hook that rejects commits unless ALLOW_HOOK_PASS=1
+    const hookPath = path.join(dir, ".git", "hooks", "pre-commit");
+    fs.writeFileSync(hookPath, "#!/bin/sh\n[ \"$ALLOW_HOOK_PASS\" = \"1\" ] && exit 0\necho 'hook rejected' >&2\nexit 1\n", { mode: 0o755 });
+
+    const base = ["--project", dir, "--swarm", "hook-takeover"];
+    assert.equal((await ctl(["join", ...base, "--agent", "mgr", "--role", "manager", "--goal", "Hook & takeover WIP"])).code, 0);
+    assert.equal((await ctl(["create", ...base, "--agent", "mgr", "--title", "WIP blocked takeover"])).code, 0);
+
+    assert.equal((await ctl(["claim", ...base, "--agent", "w1", "--task", "1"])).code, 0);
+    const wt1 = taskWorktreeDir(dir, 1);
+    fs.writeFileSync(path.join(wt1, "src/app.js"), "export const v = 2;\n");
+    // Drop untracked tool cache inside worktree -> must be excluded by .git/info/exclude!
+    fs.mkdirSync(path.join(wt1, ".serena"), { recursive: true });
+    fs.writeFileSync(path.join(wt1, ".serena/project.yml"), "local_cache: true\n");
+
+    // Marking blocked MUST checkpoint WIP even when pre-commit hook fails!
+    const blkRes = await ctl(["done", ...base, "--agent", "w1", "--task", "1", "--status", "blocked", "--summary", "upstream broken"]);
+    assert.equal(blkRes.code, 0, `blocked checkpoint must succeed despite strict pre-commit hook: ${blkRes.out}`);
+    const stAfterBlk = JSON.parse((await ctl(["status", ...base, "--json"])).out);
+    const t1Blk = stAfterBlk.tasks.find((t) => t.id === 1);
+    assert.equal(t1Blk.status, "blocked");
+    assert.ok(t1Blk.handover?.commitSha, "blocked status must record WIP commitSha");
+
+    // Verify .serena/project.yml was NOT committed into the branch!
+    const committedFiles = git(wt1, "show", "--name-only", "--pretty=format:", t1Blk.handover.commitSha);
+    assert.doesNotMatch(committedFiles, /\.serena/, "untracked .serena cache must never be committed by worktree checkpoint");
+    assert.match(committedFiles, /src\/app\.js/);
+
+    // Edit another file while blocked and verify --takeover ALSO commits WIP via object args!
+    fs.writeFileSync(path.join(wt1, "src/extra.js"), "export const x = 3;\n");
+    const takeRes = await ctl(["claim", ...base, "--agent", "w2", "--task", "1", "--takeover", "--json"]);
+    assert.equal(takeRes.code, 0, `takeover must succeed and commit extra WIP: ${takeRes.out}`);
+    const jTake = JSON.parse(takeRes.out);
+    assert.equal(jTake.task.assignee, "w2");
+    assert.equal(git(wt1, "status", "--porcelain").trim(), "", "takeover must have cleanly checkpointed dirty WIP");
+  }
+
   console.log("worktree test passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

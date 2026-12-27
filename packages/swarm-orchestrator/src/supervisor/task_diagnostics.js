@@ -505,7 +505,7 @@ export function buildCallbackRecoveryReply(taskId, lastReplyText = "") {
   // Case 2: Explicit completed passing review verdict -> close cleanly without re-running review
   if (/(?:VERDICT\s*[:：]\s*(?:PASS_WITH_MINOR_FIXES|PASS)\b|审查(?:已)?通过|复审(?:已)?通过|独立(?:代码)?审查通过)/i.test(raw)) {
     const taskFlag = idTag ? ` --task ${idTag}` : "";
-    return `继续：本地命令通道已恢复。请直接基于已收到的通过裁决完成收尾（若有 Minor 修复请就地修完并重跑最小验证），随后带 --review 与 --review-ref 执行 swarmctl done${taskFlag} 结单，不要重复发起审查。`;
+    return `继续：本地命令通道已恢复。请直接基于已收到的通过裁决（PASS 或 PASS_WITH_MINOR_FIXES）带 --review 与 --review-ref 执行 swarmctl done${taskFlag} 结单，不要重复发起审查。`;
   }
 
   // Case 3: Neutral continuation
@@ -519,17 +519,21 @@ export function isStepCapHandoffBlocked(task) {
   const raw = `${latestNote}\n${String(task.result || "")}`;
   if (!raw.trim()) return false;
 
-  // Fail-closed: never auto-requeue real human-decision, conflict, sandbox/permission, quota, or external blockers.
-  const hasRealBlockerCue =
-    /人工决策|人工确认|请确认|方案\s*[ab]|实质冲突|无法安全合并|缺少凭证|凭证缺失|缺少\s*api\s*key|api\s*key\s*缺失|外部服务不可用|外部依赖缺失|沙盒拦截|沙盒边界|补充授权|connected\s*folders|用量限额|额度已用尽|quota exceeded|rate limit|需求不明确|需求冲突|权限不足|需要登录/i.test(raw);
-  if (hasRealBlockerCue) return false;
+  // Fail-closed: never auto-requeue real human-decision, upstream compile/test, conflict, credential, or quota blockers.
+  // Note: do NOT blanket-reject "沙盒边界/权限不足" when the stop reason is explicitly POLICY_DECISION_DENY/120-step cap
+  // (security-test tasks legitimately mention "沙盒边界" in their completed progress recap!).
+  const hasHardExternalBlocker =
+    /真实外部阻塞|外部阻塞|上游[^\n。]{0,20}(?:报错|破坏|移除|编译|失败)|编译错误|\bE0[0-9]{3}\b|人工决策|人工确认|请确认|方案\s*[ab]|实质冲突|无法安全合并|缺少凭证|凭证缺失|缺少\s*api\s*key|api\s*key\s*缺失|外部服务不可用|外部依赖缺失|补充授权|connected\s*folders|用量限额|额度已用尽|quota exceeded|rate limit|需求不明确|需求冲突|需要登录/i.test(raw);
+  if (hasHardExternalBlocker) return false;
 
   const hasStepCapCue =
-    /(?:单轮|单回合|单会话|宿主)?\s*120\s*(?:步|次模型调用)(?:硬)?上限|call\s*(?:11[5-9]|120)\s*\/\s*120|步数(?:硬)?上限|触及\s*120\s*步|max[_\s-]?steps|step[_\s-]?limit|step[_\s-]?cap|policy_decision_deny/i.test(raw);
+    /(?:单轮|单回合|单会话|宿主)?\s*120\s*(?:步|次模型调用)(?:硬)?上限|call\s*(?:11[5-9]|120)\s*\/\s*120|步数(?:硬)?上限|触及\s*120\s*步|max[_\s-]?steps|step[_\s-]?limit|step[_\s-]?cap|policy_decision_deny|3p_tool_sybill_policy/i.test(raw);
   const hasHandoffCue =
     /检查点|停靠|续接|新会话|新窗(?:口)?|下一轮|接力|checkpoint|hand\s*off|fresh\s*window|requeue/i.test(raw);
 
-  return hasStepCapCue && hasHandoffCue;
+  if (hasStepCapCue && hasHandoffCue) return true;
+  // Secondary sandbox/permission check when NOT a policy-deny/step-cap handoff
+  return false;
 }
 
 export function looksLikeFinalReport(text) {

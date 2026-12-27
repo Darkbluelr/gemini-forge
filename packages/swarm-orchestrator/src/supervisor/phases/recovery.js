@@ -338,7 +338,7 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
     try {
       const preSnap = await store.view();
       const preTask = (preSnap?.tasks || []).find((t) => t.id === taskId);
-      if (preTask && preTask.status === "in_progress" && preTask.worktree?.path && fs.existsSync(preTask.worktree.path)) {
+      if (preTask && (preTask.status === "in_progress" || preTask.status === "blocked") && preTask.worktree?.path && fs.existsSync(preTask.worktree.path)) {
         preCheckedWorktree = true;
         checkpointRes = checkpointHandoverWorktree({
           project: preSnap.project || store.project || null,
@@ -376,7 +376,7 @@ export async function releaseTaskForHandover(store, taskId, reason, { reserveFor
         released = true;
         return;
       }
-      if (task.status !== "in_progress") return;
+      if (task.status !== "in_progress" && task.status !== "blocked") return;
       oldAssignee = task.assignee || null;
       oldStatus = task.status;
       oldProgressAt = task.progressAt ?? null;
@@ -1366,7 +1366,8 @@ export async function runRecoveryPhase(
           taskTitle: task.title || null,
         });
         // P1-4 + P0-6: poisoned_session handover MUST check canLaunchForeground and use 1-for-1 effectiveGlobalAfterRelease!
-        if ((curCase.handoverCount || 0) < 1) {
+        // Allow up to 2 automatic fresh-window handovers per task (e.g. coding + Round 2 review) before escalating to human.
+        if ((curCase.handoverCount || 0) < 2) {
           if (hasHandoverSlot) {
             if (!canLaunchForeground) {
               wantedForegroundLaunch = true;

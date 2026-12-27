@@ -10,6 +10,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
@@ -17,9 +18,42 @@ const MERGE_LOCK_STALE_MS = 60_000;
 const MERGE_LOCK_TIMEOUT_MS = 20_000;
 const GIT_TIMEOUT_MS = 30_000;
 const ROOT_DEP_CANDIDATES = [".venv", "venv", "node_modules"];
+const TOOL_CACHE_EXCLUDE_CANDIDATES = [".serena/", ".pnpm-store/", ".ckb/", ".tmp/"];
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let cachedGitEnv = null;
+function buildGitEnv() {
+  if (cachedGitEnv && cachedGitEnv._rawPath === (process.env.PATH || "")) {
+    return cachedGitEnv.env;
+  }
+  const rawPath = process.env.PATH || "";
+  const sep = process.platform === "win32" ? ";" : ":";
+  const parts = rawPath.split(sep).filter(Boolean);
+  const existing = new Set(parts);
+  const home = os.homedir();
+  const extraDirs =
+    process.platform === "win32"
+      ? []
+      : [
+          path.join(home, ".local", "bin"),
+          "/opt/homebrew/bin",
+          "/opt/homebrew/sbin",
+          "/usr/local/bin",
+          path.join(home, ".cargo", "bin"),
+        ];
+  const prefix = [];
+  for (const d of extraDirs) {
+    if (!existing.has(d) && fs.existsSync(d)) {
+      prefix.push(d);
+      existing.add(d);
+    }
+  }
+  const env = prefix.length ? { ...process.env, PATH: [...prefix, ...parts].join(sep) } : process.env;
+  cachedGitEnv = { _rawPath: rawPath, env };
+  return env;
+}
 
 function runGit(dir, args, { timeout = GIT_TIMEOUT_MS } = {}) {
   try {
@@ -28,6 +62,7 @@ function runGit(dir, args, { timeout = GIT_TIMEOUT_MS } = {}) {
       stdio: ["ignore", "pipe", "pipe"],
       timeout,
       windowsHide: true,
+      env: buildGitEnv(),
     });
     return { ok: true, stdout: stdout || "", stderr: "", status: 0 };
   } catch (err) {
@@ -110,7 +145,7 @@ function checkedOutBranches(root) {
   return map;
 }
 
-const EPHEMERAL_DIRTY_RE = /(?:^|\/)(?:\.swarm|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)(?:\/|$)|\.py[co]$/;
+const EPHEMERAL_DIRTY_RE = /(?:^|\/)(?:\.swarm|\.serena|\.pnpm-store|\.ckb|\.tmp|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)(?:\/|$)|\.py[co]$/;
 
 export function isEphemeralDirtyPath(relPath) {
   const norm = String(relPath || "")
@@ -470,6 +505,15 @@ export function ensureWorktreeExcluded(project) {
   if (!commonDir) return { ok: false, reason: "not_git_repo" };
   const excludeFile = path.join(commonDir, "info", "exclude");
   appendExcludeEntry(excludeFile, ".swarm/worktrees/");
+  // Auto-exclude untracked local tool-cache directories (never touching tracked paths) so parallel worktrees
+  // never collide on `.serena/project.yml` or trip repo hygiene hooks.
+  for (const dirEntry of TOOL_CACHE_EXCLUDE_CANDIDATES) {
+    const bare = dirEntry.replace(/\/+$/, "");
+    const tracked = runGit(root, ["ls-files", "--", bare]);
+    if (tracked.ok && tracked.stdout.trim() === "") {
+      appendExcludeEntry(excludeFile, dirEntry);
+    }
+  }
 
   const swarmDir = path.join(root, ".swarm");
   fs.mkdirSync(swarmDir, { recursive: true });
@@ -770,7 +814,9 @@ export function checkpointHandoverWorktree({ project, swarm, taskId, agent, summ
     const stagedDiff = runGit(wtDir, ["diff", "--cached", "--quiet"]);
     if (!stagedDiff.ok) {
       const msg = `swarm(${swarm}): [WIP handover] task #${taskId} (${agent || "worker"})`;
-      const commitArgs = [...gitCommitIdentityArgs(wtDir), "commit", "-m", msg];
+      // WIP handover checkpoints preserve unfinished work mid-task; bypass pre-commit hooks so incomplete edits
+      // are never rejected before a clean window takes over (final merge commits still run all hooks normally).
+      const commitArgs = [...gitCommitIdentityArgs(wtDir), "commit", "--no-verify", "-m", msg];
       if (summary && String(summary).trim()) {
         commitArgs.push("-m", String(summary).trim().slice(0, 500));
       }

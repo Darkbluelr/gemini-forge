@@ -165,19 +165,17 @@ export function buildWorkerLaunchPrompt({
         isolationRule,
         `3. 严禁调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`（避免云端上传与大仓检索超时）：代码阅读/检索/符号定位/校验统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / sym / outline / check）；改码按形态选工具（单文件含引号/反斜杠/模板字符串/正则或多处改动优先用原生 \`multi_replace_file_content\` / \`replace_file_content\` / \`write_to_file\`，禁止写 \`python3 - <<'PY' .replace()\` 改码脚本；跨文件或须原子生效用 \`gbatch patch\`）；查看截图使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
         `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把只读/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/sym/outline/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
-        `4. 结单与独立审查铁律：${
+        `4. 结单与独立审查：${
           requireReview
-            ? `【本看板已开启强制必审门禁】本地双门禁（测试 + 静态检查）全绿后，**严禁直接结单**！必须先调用可读取本地目录的外部 Harness（按当前已启用的本地外部 Harness Skill / CLI / 工具协议执行，**严禁使用内置云端子代理**）执行只读独立审查（传入工作区路径、任务 AC、改动文件范围与真实门禁退出码，并显式要求只读不得改码）拿到 \`VERDICT: PASS\`（若为 \`PASS_WITH_MINOR_FIXES\` 则原地修完 Minor 并复跑绿灯；严禁用本窗自审或内置子代理顶替），随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --review PASS --review-ref <外部审查会话或任务ID> --summary "<改动说明、验证退出码与审查结论>"\` 提交结单；缺少有效 \`--review\` / \`--review-ref\` 会被直接拒单（exit 1）。`
-            : `验证通过后，若看板说明/技能要求独立审查（或 \`claim\` 输出提示 \`REVIEW GATE: REQUIRED\`），须先调用可读取本地目录的外部 Harness（按当前已启用的本地外部 Harness Skill / CLI / 工具协议执行，**禁止内置云端子代理**）执行只读独立审查拿到 \`VERDICT: PASS\`（或修完 Minor 复跑绿灯）并带 \`--review PASS --review-ref <外部审查会话或任务ID>\`；随后运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --summary "<改动说明与验证退出码>"\` 提交结单。`
-        }看到 \`[SWARM_DONE]\` 回执才算完成；结束本轮前最后一个动作必须是这条 swarmctl done（或 --status todo/blocked），禁止只写总结汇报而不结单。若任何 \`swarmctl\` 命令返回 \`[SWARM_NOT_ASSIGNEE]\` 或 \`[SWARM_STALE_CLAIM]\`（说明任务已交接给其他窗口），必须立即停止修改文件与合并操作并结束本轮。**【一窗一任务铁律】本会话严格只允许完成这 1 个任务：看到 \`[SWARM_DONE]\` 回执后必须立即总结并停止本回合，绝对禁止再次调用 \`swarmctl claim\` 认领第二个任务（防止长上下文触发 POLICY_DECISION_DENY；后续任务由干净新窗接力）。**`,
-        `5. 跨代理协作消息（保持看板 Conversations 有效互通）：改动公共接口/Schema/导出符号、踩到影响并行或下游任务的坑、或需要给后续波次留交接提醒时，运行 \`/opt/homebrew/bin/swarmctl msg${baseFlags} --to "*" --text "<简短契约/踩坑提醒>"\`（或在结单时直接附带 \`--broadcast "<提醒>"\`）；\`claim\` / \`lock\` / \`progress\` 输出中若附带 \`Unread messages\`，必须优先阅读并遵守队友约定。`,
-        `6. 异常停靠与接力铁律（严格区分三类场景）：`,
-        `   - 本机命令通道临时断连，或窗口仍健康仅触及单回合 120 步上限 → 保持 \`in_progress\`（不要解锁、不要标 blocked），简洁列出检查点并请回复「继续」由 Supervisor 原地续跑；`,
-        `   - 上下文已压缩/过长触顶，或触发单会话策略误拦（POLICY_DECISION_DENY）需要换干净新窗接力 →`,
-        `     (a) 若 \`swarmctl\` 仍可执行：立即运行 \`swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --status todo --summary "【检查点接力】触发 POLICY_DECISION_DENY/上下文触顶。已完成：...；worktree/commit：...；review_session：...；剩余与下一步：..."\`（自动保存 WIP commit、释放锁并退回 todo；严禁标 \`--status blocked\`！）；`,
-        `     (b) 无论 \`swarmctl done\` 是否成功（尤其当连 \`swarmctl\` 也被 POLICY_DECISION_DENY 拦截时，立刻停手不要重试），必须在回复**最末尾**附带标准交接块（Supervisor / AX Bridge 会自动提取该块并开干净新窗携带上下文无缝续接，人工也可一键复制）：`,
+            ? `【已开启必审门禁】本地门禁全绿后，先调用可读取本地目录的外部 Harness（禁止内置云端子代理）做只读独立审查；若拿 \`VERDICT: PASS\` 或 \`VERDICT: PASS_WITH_MINOR_FIXES\`（仅当 critical=0 且 major=0 时，minor 无需再开第二轮），直接带 \`--review PASS --review-ref <job_id>\`（或 \`PASS_WITH_MINOR_FIXES\`）运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --summary "<改动、退出码与审查结论>"\` 结单。`
+            : `验证通过后，若看板要求审查则先完成外部只读审查并带 \`--review PASS --review-ref <job_id>\`（或 \`PASS_WITH_MINOR_FIXES\`），再运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --summary "<改动与退出码>"\` 结单。`
+        }看到 \`[SWARM_DONE]\` 即完成；遇 \`[SWARM_NOT_ASSIGNEE]\` / \`[SWARM_STALE_CLAIM]\` 立刻停手。**【一窗一任务铁律】本会话只做这 1 个任务：\`[SWARM_DONE]\` 后立刻停回合，禁止再调 \`swarmctl claim\`。**`,
+        `5. 跨代理协作：改公共契约或有踩坑提醒时可带 \`--broadcast "<提醒>"\` 或调 \`/opt/homebrew/bin/swarmctl msg${baseFlags} --to "*" --text "..."\`；留意 \`Unread messages\`。`,
+        `6. 异常停靠与接力：`,
+        `   - 达 120 步上限或工具临时断连：保持 \`in_progress\`，简述进度并请回复「继续」；`,
+        `   - 单会话策略拦截或上下文触顶需换新窗：(a) 若 \`swarmctl\` 可用则执行 \`swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --status todo --summary "【检查点接力】..."\`；(b) 无论是否成功，立刻停手并在末尾输出标准交接块供自动开新窗续接：`,
         `\`\`\`text\n<<<SWARM_HANDOFF>>>\ntask: #<id>\nworktree: <WorktreePath 或主仓路径>\nreview_session: <外部审查 --session / job_id，无则写 none>\ncompleted: <已完成要点与门禁结果>\nnext: <新窗口认领后要直接执行的精确下一步命令与结单条件>\n<<<END_SWARM_HANDOFF>>>\n\`\`\``,
-        `   - 仅当遇到真实外部阻塞（需求/架构分歧需人工决策、无法安全合并的实质冲突、外部凭证/服务缺失）时，才使用 \`swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --status blocked --summary "..."\`（后续若由新窗口接管该 blocked 任务，新窗直接执行 \`swarmctl claim ... --task <id> --takeover\` 即可原子存 WIP、清旧锁并接管，无需手动退回 todo）。`,
+        `   - 真实外部阻塞（需求分歧/实质冲突/上游编译错/缺凭证）：执行 \`swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --status blocked --summary "..."\`（后续新窗用 \`swarmctl claim ... --task <id> --takeover\` 即可一键接管，无需手动退回 todo）。`,
       );
     }
     if (focus && String(focus).trim()) {

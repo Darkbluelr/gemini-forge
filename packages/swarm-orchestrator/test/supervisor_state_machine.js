@@ -2084,6 +2084,90 @@ try {
     assert.equal(r15.acted, true);
   }
 
+  // -------------------------------------------------------------------------
+  // 16. Regression (Systemic Blocked Handling):
+  //     (a) Genuine blocked task (upstream E0277 compile error) is NOT falsely
+  //         auto-requeued, AND surfaces an actionable Supervisor card (`blocked_task:`)
+  //     (b) 1-click handover (_releaseTaskForHandover) works on `blocked` tasks too
+  //     (c) Policy-deny blocked task mentioning "沙盒边界" in progress recap WITH
+  //         leftover same-agent lock IS auto-requeued cleanly to todo!
+  // -------------------------------------------------------------------------
+  {
+    const { home, proj } = mkEnv("t16-blocked-systemic");
+    const swName = "阻塞系统化处理";
+    const store = await openBoard(swName, proj);
+    const nowIso = new Date().toISOString();
+    await store.update((st) => {
+      st.goal = "Systemic blocked handling";
+      st.project = proj;
+      st.agents["阻塞系统化处理-w1"] = { name: "阻塞系统化处理-w1", role: "worker", status: "offline", lastSeen: nowIso };
+      st.agents["阻塞系统化处理-w2"] = { name: "阻塞系统化处理-w2", role: "worker", status: "offline", lastSeen: nowIso };
+      st.tasks.push(
+        {
+          id: 48,
+          title: "[W4][coder][T48] Upstream compile blocker",
+          status: "blocked",
+          assignee: "阻塞系统化处理-w1",
+          dependsOn: [],
+          updatedAt: nowIso,
+          notes: [{ by: "阻塞系统化处理-w1", at: nowIso, text: "真实外部阻塞：上游移除 Deserialize 导致 observe_exp.rs:80 报 E0277，严禁越界改码。" }],
+        },
+        {
+          id: 49,
+          title: "[W3][test-owner][T49] Sandbox test policy deny",
+          status: "blocked",
+          assignee: "阻塞系统化处理-w2",
+          dependsOn: [],
+          updatedAt: nowIso,
+          notes: [{ by: "阻塞系统化处理-w2", at: nowIso, text: "【检查点接力】沙盒边界单测已全绿，执行 codex-run 触发 POLICY_DECISION_DENY 停靠检查点等待干净新窗接力。" }],
+        },
+      );
+      st.locks["crates/t49.rs"] = { by: "阻塞系统化处理-w2", taskId: 49, at: nowIso };
+    });
+
+    const launched = [];
+    const sup = new SwarmSupervisor({
+      homeDir: home,
+      axConfigPath: path.join(home, "none.json"),
+      supervisorConfigPath: path.join(home, "sup-16.json"),
+      ignoreTempProjects: false,
+      listBoardsFn: () => [{ swarm: swName, project: proj, label: swName }],
+      openStoreFn: async () => store,
+      launchFn: async (opts) => {
+        launched.push(opts);
+        return { ok: true, results: opts.workers.map((w) => ({ name: w.name, ok: true })) };
+      },
+      bridgeClient: {
+        baseUrl: "http://127.0.0.1:56433",
+        health: async () => ({ ok: true, authorized: true, launcher_lock_active: false }),
+        listSidebar: async () => ({ ok: true, user_interacting: false, idle_seconds: 60, entries: [] }),
+      },
+    });
+    sup.config.enabled = true;
+
+    await sup.runCycle({ force: true });
+    const stAfter = await store.view();
+    const t48 = stAfter.tasks.find((t) => t.id === 48);
+    const t49 = stAfter.tasks.find((t) => t.id === 49);
+    assert.equal(t48.status, "blocked", "genuine upstream compile blocker #48 must stay blocked");
+    assert.equal(t49.status, "todo", "policy-deny blocked task mentioning 沙盒边界 with same-agent lock must auto-requeue to todo");
+    assert.equal(stAfter.locks["crates/t49.rs"], undefined, "same-agent leftover lock on auto-requeued #49 must be cleared");
+    assert.equal(launched.length, 1, "wave_relay must immediately launch fresh worker for auto-requeued #49");
+    assert.equal(launched[0].workers[0].taskId, 49);
+
+    const cards = sup.store.readCards();
+    const blkCard = cards.find((c) => c.taskId === 48 && String(c.dedupKey || "").startsWith("blocked_task:"));
+    assert.ok(blkCard, "genuine blocked task #48 must surface an actionable blocked_task Supervisor card");
+    assert.match(blkCard.recommendation, /--takeover/);
+
+    // 1-click handover release MUST work on blocked task #48!
+    const rel48 = await sup._releaseTaskForHandover(store, 48, "人工修复上游后一键接管", { reserveFor: "阻塞系统化处理-w9" });
+    assert.equal(rel48.released, true, "_releaseTaskForHandover must release blocked tasks too");
+    const t48AfterRel = (await store.view()).tasks.find((t) => t.id === 48);
+    assert.equal(t48AfterRel.status, "todo");
+    assert.equal(t48AfterRel.assignee, "阻塞系统化处理-w9");
+  }
+
   console.log("supervisor_state_machine tests passed");
 } finally {
   if (prevHome === undefined) delete process.env.SWARM_MCP_HOME;

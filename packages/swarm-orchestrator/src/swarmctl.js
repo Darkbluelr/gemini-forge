@@ -749,7 +749,14 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         return t ? { status: t.status, worktree: t.worktree ? structuredClone(t.worktree) : null, project: st.project || project } : null;
       });
       if (pre && pre.status === "blocked" && pre.worktree?.path && pre.project) {
-        const cp = checkpointHandoverWorktree(pre.project, wantedId, pre.worktree, `takeover-by-${agent}`);
+        const cp = checkpointHandoverWorktree({
+          project: pre.project,
+          swarm: pre.swarm || swarm,
+          taskId: wantedId,
+          agent: pre.assignee || agent,
+          summary: `takeover-by-${agent}`,
+          worktree: pre.worktree,
+        });
         if (cp?.ok && cp.commitSha) takeoverHandoverCommit = cp.commitSha;
       }
     }
@@ -1457,7 +1464,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         );
         return 1;
       }
-    } else if (nextStatus === "todo" && activeWorktree) {
+    } else if ((nextStatus === "todo" || nextStatus === "blocked") && activeWorktree) {
       handoverRes = checkpointHandoverWorktree({
         project: preflight.project,
         swarm: preflight.swarm,
@@ -1466,7 +1473,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
         summary,
         worktree: activeWorktree,
       });
-      if (!handoverRes.ok) {
+      if (!handoverRes.ok && nextStatus === "todo") {
         emit(
           {
             ok: false,
@@ -1478,6 +1485,9 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           `[SWARM_HANDOVER_FAILED] Could not checkpoint worktree for #${taskId}: ${handoverRes.detail}`,
         );
         return 1;
+      }
+      if (!handoverRes.ok && nextStatus === "blocked") {
+        handoverRes = null;
       }
     } else if (nextStatus === "cancelled" && preflight.worktree?.path && preflight.worktree.status !== "merged") {
       cancelRes = cleanupTaskWorktree({
@@ -1601,7 +1611,7 @@ export async function runSwarmCtl(argv = process.argv.slice(2), io = { stdout: p
           }
         }
       }
-      if (nextStatus === "todo" && (summary || handoverRes?.worktree)) {
+      if ((nextStatus === "todo" || nextStatus === "blocked") && (summary || handoverRes?.worktree)) {
         t.handover = {
           from: agent,
           at: now(),
