@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for gbatch."""
 
+import importlib.machinery
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,13 +18,25 @@ GBATCH = os.environ.get("GBATCH_BIN") or (
 )
 
 
+def _load_gbatch_module():
+    loader = importlib.machinery.SourceFileLoader("gbatch_mod", str(_REPO_GBATCH))
+    spec = importlib.util.spec_from_loader("gbatch_mod", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
 def run_gb(args, *, cwd=None, stdin_text=None):
+    argv = [sys.executable, GBATCH, *args] if os.name == "nt" or not os.access(GBATCH, os.X_OK) else [GBATCH, *args]
     return subprocess.run(
-        [GBATCH, *args],
+        argv,
         cwd=cwd,
         input=stdin_text,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
 
@@ -101,12 +117,14 @@ class TestGBatch(unittest.TestCase):
         self.assertFalse(Path("/tmp/gbatch_should_not_exist.txt").exists())
 
     def test_check_pass_and_compact_fail(self):
-        r_ok = run_gb(["check", "-c", "echo '12 passed'", "-c", "true"], cwd=self.root)
-        self.assertEqual(r_ok.returncode, 0)
+        py = f'"{sys.executable}"'
+        r_ok = run_gb(["check", "-c", f"{py} -c \"print('12 passed')\"", "-c", f"{py} -c \"pass\""], cwd=self.root)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
         self.assertIn("[PASS", r_ok.stdout)
         self.assertIn("12 passed", r_ok.stdout)
 
-        r_fail = run_gb(["check", "-c", "python3 -c 'print(\"noise\\n\"*150 + \"FAIL tests/x.test.ts\\nAssertionError: boom\")'; exit 1"], cwd=self.root)
+        fail_cmd = f"{py} -c \"import sys; print('noise\\n'*150 + 'FAIL tests/x.test.ts\\nAssertionError: boom'); sys.exit(1)\""
+        r_fail = run_gb(["check", "-c", fail_cmd], cwd=self.root)
         self.assertEqual(r_fail.returncode, 1)
         self.assertIn("[FAIL rc=1", r_fail.stdout)
         self.assertIn("AssertionError: boom", r_fail.stdout)
@@ -114,33 +132,37 @@ class TestGBatch(unittest.TestCase):
 
     def test_check_parallel_default_vs_serial(self):
         import time
+        py = f'"{sys.executable}"'
+        sleep_p1 = f"{py} -c \"import time; time.sleep(0.55); print('p1')\""
+        sleep_p2 = f"{py} -c \"import time; time.sleep(0.55); print('p2')\""
         t0 = time.monotonic()
-        r_par = run_gb(["check", "-c", "sleep 0.55 && echo p1", "-c", "sleep 0.55 && echo p2"], cwd=self.root)
+        r_par = run_gb(["check", "-c", sleep_p1, "-c", sleep_p2], cwd=self.root)
         dt_par = time.monotonic() - t0
         self.assertEqual(r_par.returncode, 0, r_par.stderr)
         self.assertIn("parallel (2 cmds)", r_par.stdout)
         self.assertLess(dt_par, 1.0, f"Expected parallel <1.0s, got {dt_par:.2f}s")
 
         t1 = time.monotonic()
-        r_ser = run_gb(["check", "--serial", "-c", "sleep 0.55", "-c", "sleep 0.55"], cwd=self.root)
+        r_ser = run_gb(["check", "--serial", "-c", sleep_p1, "-c", sleep_p2], cwd=self.root)
         dt_ser = time.monotonic() - t1
         self.assertEqual(r_ser.returncode, 0, r_ser.stderr)
         self.assertGreaterEqual(dt_ser, 1.05, f"Expected serial >=1.05s, got {dt_ser:.2f}s")
 
-        r_stop = run_gb(["check", "--serial", "-c", "exit 7", "-c", "echo SHOULD_NOT_RUN"], cwd=self.root)
+        r_stop = run_gb(["check", "--serial", "-c", f"{py} -c \"import sys; sys.exit(7)\"", "-c", "echo SHOULD_NOT_RUN"], cwd=self.root)
         self.assertEqual(r_stop.returncode, 7)
         self.assertNotIn("SHOULD_NOT_RUN", r_stop.stdout)
 
     def test_batch_parallel_reads_then_patch_then_check(self):
         import time
+        py = f'"{sys.executable}"'
         steps = {
             "steps": [
                 {"read": ["a.ts:1-2"]},
                 {"refs": {"pattern": "alpha", "scope": "."}},
-                {"run": "sleep 0.5 && echo RUN_A"},
-                {"run": "sleep 0.5 && echo RUN_B"},
+                {"run": f"{py} -c \"import time; time.sleep(0.5); print('RUN_A')\""},
+                {"run": f"{py} -c \"import time; time.sleep(0.5); print('RUN_B')\""},
                 {"patch": [{"path": "a.ts", "target": "alpha = 1", "replacement": "alpha = 7"}]},
-                {"check": ["grep -q 'alpha = 7' a.ts && echo '1 passed'"]},
+                {"check": [f"{py} -c \"import pathlib, sys; sys.exit(0 if 'alpha = 7' in pathlib.Path('a.ts').read_text() else 1)\" && {py} -c \"print('1 passed')\""]},
             ]
         }
         t0 = time.monotonic()
@@ -225,12 +247,14 @@ class TestGBatch(unittest.TestCase):
     def test_check_failure_keeps_early_root_cause_hint(self):
         # 300-line failing output: root cause on line 25 does NOT match ERROR_LINE_RE,
         # the assertion appears on line 220. The hint line must survive compaction.
+        py = f'"{sys.executable}"'
         script = (
-            "for i in $(seq 1 24); do echo setup-$i; done; "
-            "echo '[MockServer] port 56432 already in use, skipped mock server'; "
-            "for i in $(seq 26 219); do echo noise-$i; done; "
-            "echo 'AssertionError: expected 200, got 503'; "
-            "for i in $(seq 221 300); do echo teardown-$i; done; exit 1"
+            f"{py} -c \"import sys; "
+            "[print(f'setup-{i}') for i in range(1,25)]; "
+            "print('[MockServer] port 56432 already in use, skipped mock server'); "
+            "[print(f'noise-{i}') for i in range(26,220)]; "
+            "print('AssertionError: expected 200, got 503'); "
+            "[print(f'teardown-{i}') for i in range(221,301)]; sys.exit(1)\""
         )
         r = run_gb(["check", "-c", script], cwd=self.root)
         self.assertNotEqual(r.returncode, 0)
@@ -239,9 +263,31 @@ class TestGBatch(unittest.TestCase):
         self.assertIn("teardown-300", r.stdout, "tail must still be kept")
         self.assertNotIn("noise-100\n", r.stdout)
 
+    def test_cross_platform_windows_helpers(self):
+        mod = _load_gbatch_module()
+        # Drive-letter Windows paths must parse cleanly with and without line ranges
+        self.assertEqual(mod._parse_read_spec(r"C:\repo\src\app.ts", 250), (r"C:\repo\src\app.ts", None, None))
+        self.assertEqual(mod._parse_read_spec(r"C:\repo\src\app.ts:10-25", 250), (r"C:\repo\src\app.ts", 10, 25))
+        self.assertEqual(mod._parse_read_spec(r"C:\repo\src\app.ts:50", 250), (r"C:\repo\src\app.ts", 35, 85))
+
+        # Shell selection for batch `run` steps
+        self.assertEqual(mod._shell_run_argv("echo hi", is_windows=False), ["/bin/bash", "-c", "echo hi"])
+        win_argv = mod._shell_run_argv("echo hi", is_windows=True)
+        self.assertIn("echo hi", win_argv)
+        self.assertNotEqual(win_argv[0], "/bin/bash")
+
+        # Pure-Python PNG dimension fallback
+        import struct, zlib
+        def chunk(tag, data):
+            return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        ihdr = struct.pack("!IIBBBBB", 123, 77, 8, 2, 0, 0, 0)
+        png_path = self.root / "probe.png"
+        png_path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b""))
+        self.assertEqual(mod._probe_image_dimensions_pure(str(png_path)), (123, 77))
+
 
 @unittest.skipUnless(
-    any(Path(p).is_file() for p in ("/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep")),
+    bool(shutil.which("ast-grep")) or any(Path(p).is_file() for p in ("/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep")),
     "ast-grep not installed",
 )
 class TestGBatchSym(unittest.TestCase):

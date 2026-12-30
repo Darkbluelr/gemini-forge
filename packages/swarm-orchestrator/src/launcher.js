@@ -62,28 +62,36 @@ export function normalizeWorkerName(raw) {
     .replace(/\s+/g, "-");
 }
 
-export function buildManagerPrompt({ project, swarm = "", goal = "" } = {}) {
+export function resolveCliCommand(binName, platform = process.platform) {
+  return platform === "darwin" ? `/opt/homebrew/bin/${binName}` : binName;
+}
+
+export function buildManagerPrompt({ project, swarm = "", goal = "", platform = process.platform } = {}) {
   const cleanSwarm = String(swarm || "").trim();
   const useNamed = cleanSwarm && cleanSwarm !== "default";
   const swarmValue = useNamed ? cleanSwarm : "<本次任务中文名>";
   const projFlag = project ? ` --project "${project}"` : "";
   const swarmFlag = ` --swarm "${swarmValue}"`;
+  const swarmctlCmd = resolveCliCommand("swarmctl", platform);
+  const gbatchCmd = resolveCliCommand("gbatch", platform);
   return [
     `You are the MANAGER on a local Swarm Board${useNamed ? ` "${cleanSwarm}"` : ""}${project ? ` in "${project}"` : ""}.`,
     `SWARM NAMING RULE (STRICT): NEVER use "--swarm default". ${useNamed ? `Keep using the board name "${cleanSwarm}" on every swarmctl command.` : `Derive a concise task name (4–12 chars, e.g. "用户认证重构" / "支付模块迁移" / "搜索性能优化") from the user's goal and replace "${swarmValue}" with that exact name across ALL swarmctl commands.`}`,
-    `ZERO-MCP + STOP-ON-IDLE PROTOCOL (use run_command with /opt/homebrew/bin/swarmctl & /opt/homebrew/bin/gbatch; NEVER call list_mcp, view_file on code, grep_search, list_dir, find_by_name, or poll in a loop; inspect screenshots with \`gbatch image <paths...>\`):`,
-    `1. Inspect codebase with gbatch (read/refs/tree/sym/outline/image) and join the board: \`/opt/homebrew/bin/swarmctl join${projFlag}${swarmFlag} --agent manager --role manager --goal "${goal || "<填写本次任务目标>"}"\`.`,
+    `ZERO-MCP + STOP-ON-IDLE PROTOCOL (use run_command with ${swarmctlCmd} & ${gbatchCmd}; NEVER call list_mcp, view_file on code, grep_search, list_dir, find_by_name, or poll in a loop; inspect screenshots with \`gbatch image <paths...>\`):`,
+    `1. Inspect codebase with gbatch (read/refs/tree/sym/outline/image) and join the board: \`${swarmctlCmd} join${projFlag}${swarmFlag} --agent manager --role manager --goal "${goal || "<填写本次任务目标>"}"\`.`,
     `2. Save shared architecture contracts via \`swarmctl note-set${projFlag}${swarmFlag} --agent manager --key contract --value "..."\`.`,
     `3. Batch-create disjoint file-ownership tasks (with \`depends_on\` for waves) in ONE call via \`swarmctl create${projFlag}${swarmFlag} --agent manager <<'JSON' ... JSON\`.`,
     `4. IMMEDIATELY STOP THIS TURN after creating tasks (0 quota burn). Tell the user the exact Chinese board name and how many Wave 1 tasks are ready so they can select that board and click "启动本波" on http://127.0.0.1:56432. NEVER loop or wait on inbox.`,
   ].join("\n");
 }
 
-export function buildManagerCloseoutPrompt({ name = "manager-closeout", project, swarm = "default", briefing = "", reason = "全部前置波次已完成，进入终验核查与结项" } = {}) {
+export function buildManagerCloseoutPrompt({ name = "manager-closeout", project, swarm = "default", briefing = "", reason = "全部前置波次已完成，进入终验核查与结项", platform = process.platform } = {}) {
   const cleanName = normalizeWorkerName(name) || "manager-closeout";
   const cleanSwarm = String(swarm || "default").trim() || "default";
   const baseFlags = `${project ? ` --project "${project}"` : ""} --swarm "${cleanSwarm}" --agent "${cleanName}"`;
   const cleanBrief = String(briefing || "").trim().slice(0, 1500);
+  const swarmctlCmd = resolveCliCommand("swarmctl", platform);
+  const gbatchCmd = resolveCliCommand("gbatch", platform);
   const lines = [
     cleanName,
     `请帮我作为${project ? `项目 ${project} ` : ""}本地任务看板「${cleanSwarm}」的终验协调负责人，完成最后阶段的核查、阻塞处置与结项收尾（本次协同署名使用 ${cleanName}）。`,
@@ -94,14 +102,14 @@ export function buildManagerCloseoutPrompt({ name = "manager-closeout", project,
   }
   lines.push(
     `请按以下步骤处理：`,
-    `1. 先运行 \`/opt/homebrew/bin/swarmctl join${baseFlags} --role manager && /opt/homebrew/bin/swarmctl status${baseFlags}\` 核对看板实时进度、剩余任务（review / blocked / todo）与共享说明。`,
-    `2. 严格聚焦既有目标收尾（全程禁止调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`，读取/检索/符号定位/校验统一走 \`run_command\` + \`/opt/homebrew/bin/gbatch\`；单文件复杂引号/正则改码可用原生 \`multi_replace_file_content\` / \`replace_file_content\`，跨文件原子改动用 \`gbatch patch\`；查看截图用 \`/opt/homebrew/bin/gbatch image <路径...>\` 本地离线 OCR 与视觉诊断）：`,
-    `   - 若有 review 任务，用 \`/opt/homebrew/bin/gbatch\`（read / refs / sym / outline / check / image）检查改动与校验结果，通过则执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，不通过则退回 \`--status todo\` 并写清修改点。`,
+    `1. 先运行 \`${swarmctlCmd} join${baseFlags} --role manager && ${swarmctlCmd} status${baseFlags}\` 核对看板实时进度、剩余任务（review / blocked / todo）与共享说明。`,
+    `2. 严格聚焦既有目标收尾（全程禁止调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`，读取/检索/符号定位/校验统一走 \`run_command\` + \`${gbatchCmd}\`；单文件复杂引号/正则改码可用原生 \`multi_replace_file_content\` / \`replace_file_content\`，跨文件原子改动用 \`gbatch patch\`；查看截图用 \`${gbatchCmd} image <路径...>\` 本地离线 OCR 与视觉诊断）：`,
+    `   - 若有 review 任务，用 \`${gbatchCmd}\`（read / refs / sym / outline / check / image）检查改动与校验结果，通过则执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，不通过则退回 \`--status todo\` 并写清修改点。`,
     `   - 若有 blocked 任务或遗留收尾项，确认真实根因并就地收口、拆出最小修复项，或明确汇报需我拍板的阻塞点。`,
     `   - 若全部任务均已 done 且末项任务结果已包含完整 Gate 验证通过证据，直接做定向核查/抽验即可，无需盲目重跑耗时全仓大套件；发现缺口再补最小范围校验。`,
     `   - 严禁在既有目标之外临时发散新需求或 P2/P3 扩展项。`,
-    `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把读/搜/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
-    `3. 所有有效任务验收通过且无未解阻塞后，通过 \`/opt/homebrew/bin/swarmctl finish${baseFlags} --summary "<终验结论与验证退出码>"\` 正式结项，然后直接总结回复结束本轮。`,
+    `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把读/搜/改/测合并成一次 \`${gbatchCmd} batch\`（JSON steps：read/refs/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
+    `3. 所有有效任务验收通过且无未解阻塞后，通过 \`${swarmctlCmd} finish${baseFlags} --summary "<终验结论与验证退出码>"\` 正式结项，然后直接总结回复结束本轮。`,
   );
   return lines.join("\n");
 }
@@ -125,17 +133,21 @@ export function buildWorkerLaunchPrompt({
   isolationMode = "worktree",
   taskId = null,
   taskTitle = null,
+  platform = process.platform,
 }) {
   const cleanName = normalizeWorkerName(name);
   const cleanRole = String(role || "worker").trim().toLowerCase() || "worker";
   const cleanSwarm = String(swarm || "default").trim() || "default";
   const cleanIsolation = String(isolationMode || "worktree").trim().toLowerCase() === "shared" ? "shared" : "worktree";
+  const swarmctlCmd = resolveCliCommand("swarmctl", platform);
+  const gbatchCmd = resolveCliCommand("gbatch", platform);
+  const ocrDesc = platform === "darwin" ? "本地离线 Apple Vision OCR + 视觉诊断" : "本地离线 OCR + 视觉诊断";
 
   if (mode === "cli") {
     const baseFlags = `${project ? ` --project "${project}"` : ""} --swarm "${cleanSwarm}" --agent "${cleanName}"`;
     const targetTaskId = Number.isInteger(Number(taskId)) && Number(taskId) > 0 ? Number(taskId) : null;
     const badge = extractTaskBadge(targetTaskId, taskTitle);
-    const projShort = project ? path.basename(String(project).replace(/\/+$/, "")) : "";
+    const projShort = project ? String(project).replace(/[\/\\]+$/, "").split(/[\/\\]/).pop() || "" : "";
     const shortTaskTitle = String(taskTitle || "").replace(/^\[[^\]]+\](\[[^\]]+\])*\s*/g, "").trim().slice(0, 36);
     const titleHeader = badge
       ? `【${badge}】${projShort ? `${projShort} ` : ""}${badge}${shortTaskTitle ? ` ${shortTaskTitle}` : " 任务交付"} (${cleanName})`
@@ -148,8 +160,8 @@ export function buildWorkerLaunchPrompt({
     ];
     if (cleanRole === "reviewer") {
       lines.push(
-        `1. 先运行 \`/opt/homebrew/bin/swarmctl join${baseFlags} --role reviewer && /opt/homebrew/bin/swarmctl status${baseFlags}\` 查看待评审任务与共享说明；如果没有待评审项，直接回复并结束本轮。`,
-        `2. 全程禁止对代码/文本调用内置 \`view_file\`，禁止 \`grep_search\` / \`list_dir\` / \`find_by_name\` 与空探 \`list_mcp\`，统一经 \`run_command\` 使用 \`/opt/homebrew/bin/gbatch\`（read / refs / sym / outline / check；查截图用 \`gbatch image <路径...>\`）检查改动与校验结果，确认通过后执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，如需退回则使用 \`--status todo\`。`,
+        `1. 先运行 \`${swarmctlCmd} join${baseFlags} --role reviewer && ${swarmctlCmd} status${baseFlags}\` 查看待评审任务与共享说明；如果没有待评审项，直接回复并结束本轮。`,
+        `2. 全程禁止对代码/文本调用内置 \`view_file\`，禁止 \`grep_search\` / \`list_dir\` / \`find_by_name\` 与空探 \`list_mcp\`，统一经 \`run_command\` 使用 \`${gbatchCmd}\`（read / refs / sym / outline / check；查截图用 \`gbatch image <路径...>\`）检查改动与校验结果，确认通过后执行 \`swarmctl done${baseFlags} --task <id> --status done --summary "..."\`，如需退回则使用 \`--status todo\`。`,
         `3. 若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
       );
     } else {
@@ -159,18 +171,18 @@ export function buildWorkerLaunchPrompt({
           : `   - 【共享工作区与分层校验】当前看板为共享工作目录（shared）模式：**必须先用 \`swarmctl lock\` 严格锁定归属文件**再改码；仅运行归属文件范围内的局部单测/类型检查（若仓库存在 \`.devbox/devbox.py\`，仅运行 \`python3 .devbox/devbox.py lint-files <files>\`）；并发改码期间**严禁**运行全仓严格门禁（如 \`devbox.py check --strict\`），避免并发校验 TOCTOU 与队友编译冲突（将完整全仓校验与归档留给最终集成阶段）。`;
       lines.push(
         targetTaskId
-          ? `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags} --task ${targetTaskId}\` 认领已为你预留的任务 #${targetTaskId}，并记下输出中的 \`ClaimToken\`（后续每次 \`lock\` / \`progress\` / \`done\` 必须附带 \`--claim-token <ClaimToken>\`）；如果输出包含 \`[SWARM_IDLE]\`、\`[SWARM_AGENT_BUSY]\`、\`[SWARM_ONE_TASK_LIMIT]\` 或提示该任务已被他人认领/完成，直接回复并结束本轮，严禁转抢其他任务。`
-          : `1. 先运行 \`/opt/homebrew/bin/swarmctl claim${baseFlags}\` 认领 1 个待执行任务并查看共享设计说明，记下输出中的 \`ClaimToken\`（后续每次 \`lock\` / \`progress\` / \`done\` 必须附带 \`--claim-token <ClaimToken>\`）；如果输出包含 \`[SWARM_IDLE]\`、\`[SWARM_AGENT_BUSY]\` 或 \`[SWARM_ONE_TASK_LIMIT]\`，直接回复结束本轮即可。`,
-        `2. 编辑源码前先运行 \`/opt/homebrew/bin/swarmctl lock${baseFlags} --task <id> --claim-token <ClaimToken> <文件路径...>\` 登记要修改的文件。`,
+          ? `1. 先运行 \`${swarmctlCmd} claim${baseFlags} --task ${targetTaskId}\` 认领已为你预留的任务 #${targetTaskId}，并记下输出中的 \`ClaimToken\`（后续每次 \`lock\` / \`progress\` / \`done\` 必须附带 \`--claim-token <ClaimToken>\`）；如果输出包含 \`[SWARM_IDLE]\`、\`[SWARM_AGENT_BUSY]\`、\`[SWARM_ONE_TASK_LIMIT]\` 或提示该任务已被他人认领/完成，直接回复并结束本轮，严禁转抢其他任务。`
+          : `1. 先运行 \`${swarmctlCmd} claim${baseFlags}\` 认领 1 个待执行任务并查看共享设计说明，记下输出中的 \`ClaimToken\`（后续每次 \`lock\` / \`progress\` / \`done\` 必须附带 \`--claim-token <ClaimToken>\`）；如果输出包含 \`[SWARM_IDLE]\`、\`[SWARM_AGENT_BUSY]\` 或 \`[SWARM_ONE_TASK_LIMIT]\`，直接回复结束本轮即可。`,
+        `2. 编辑源码前先运行 \`${swarmctlCmd} lock${baseFlags} --task <id> --claim-token <ClaimToken> <文件路径...>\` 登记要修改的文件。`,
         isolationRule,
-        `3. 严禁调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`（避免云端上传与大仓检索超时）：代码阅读/检索/符号定位/校验统一通过 \`run_command\` 调用 \`/opt/homebrew/bin/gbatch\`（read / refs / tree / sym / outline / check）；改码按形态选工具（单文件含引号/反斜杠/模板字符串/正则或多处改动优先用原生 \`multi_replace_file_content\` / \`replace_file_content\` / \`write_to_file\`，禁止写 \`python3 - <<'PY' .replace()\` 改码脚本；跨文件或须原子生效用 \`gbatch patch\`）；查看截图使用 \`/opt/homebrew/bin/gbatch image <图片路径...>\`（本地离线 Apple Vision OCR + 视觉诊断）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
-        `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把只读/改/测合并成一次 \`/opt/homebrew/bin/gbatch batch\`（JSON steps：read/refs/sym/outline/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
+        `3. 严禁调用内置 \`view_file\`（代码/文本）、\`grep_search\` / \`list_dir\` / \`find_by_name\`（避免云端上传与大仓检索超时）：代码阅读/检索/符号定位/校验统一通过 \`run_command\` 调用 \`${gbatchCmd}\`（read / refs / tree / sym / outline / check）；改码按形态选工具（单文件含引号/反斜杠/模板字符串/正则或多处改动优先用原生 \`multi_replace_file_content\` / \`replace_file_content\` / \`write_to_file\`，禁止写 \`python3 - <<'PY' .replace()\` 改码脚本；跨文件或须原子生效用 \`gbatch patch\`）；查看截图使用 \`${gbatchCmd} image <图片路径...>\`（${ocrDesc}）；若仓库根目录存在 \`AGENTS.md\` / \`GEMINI.md\` / \`CLAUDE.md\`，请同时遵守其中规范，不顺手修改无关模块。`,
+        `   - 提速纪律：同一轮只发 1 个 run_command（App 会把并发命令串行排队），把只读/改/测合并成一次 \`${gbatchCmd} batch\`（JSON steps：read/refs/sym/outline/run 并行、patch 原子、check 收尾）；构建/测试转后台时调用 command_status 并设 WaitDurationSeconds=45，禁止短间隔轮询，禁止调用 list_mcp。`,
         `4. 结单与独立审查：${
           requireReview
-            ? `【已开启必审门禁】本地门禁全绿后，先调用可读取本地目录的外部 Harness（禁止内置云端子代理）做只读独立审查；若拿 \`VERDICT: PASS\` 或 \`VERDICT: PASS_WITH_MINOR_FIXES\`（仅当 critical=0 且 major=0 时，minor 无需再开第二轮），直接带 \`--review PASS --review-ref <job_id>\`（或 \`PASS_WITH_MINOR_FIXES\`）运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --summary "<改动、退出码与审查结论>"\` 结单。`
-            : `验证通过后，若看板要求审查则先完成外部只读审查并带 \`--review PASS --review-ref <job_id>\`（或 \`PASS_WITH_MINOR_FIXES\`），再运行 \`/opt/homebrew/bin/swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --summary "<改动与退出码>"\` 结单。`
+            ? `【已开启必审门禁】本地门禁全绿后，先调用可读取本地目录的外部 Harness（禁止内置云端子代理）做只读独立审查；若拿 \`VERDICT: PASS\` 或 \`VERDICT: PASS_WITH_MINOR_FIXES\`（仅当 critical=0 且 major=0 时，minor 无需再开第二轮），直接带 \`--review PASS --review-ref <job_id>\`（或 \`PASS_WITH_MINOR_FIXES\`）运行 \`${swarmctlCmd} done${baseFlags} --task <id> --claim-token <ClaimToken> --summary "<改动、退出码与审查结论>"\` 结单。`
+            : `验证通过后，若看板要求审查则先完成外部只读审查并带 \`--review PASS --review-ref <job_id>\`（或 \`PASS_WITH_MINOR_FIXES\`），再运行 \`${swarmctlCmd} done${baseFlags} --task <id> --claim-token <ClaimToken> --summary "<改动与退出码>"\` 结单。`
         }看到 \`[SWARM_DONE]\` 即完成；遇 \`[SWARM_NOT_ASSIGNEE]\` / \`[SWARM_STALE_CLAIM]\` 立刻停手。**【一窗一任务铁律】本会话只做这 1 个任务：\`[SWARM_DONE]\` 后立刻停回合，禁止再调 \`swarmctl claim\`。**`,
-        `5. 跨代理协作：改公共契约或有踩坑提醒时可带 \`--broadcast "<提醒>"\` 或调 \`/opt/homebrew/bin/swarmctl msg${baseFlags} --to "*" --text "..."\`；留意 \`Unread messages\`。`,
+        `5. 跨代理协作：改公共契约或有踩坑提醒时可带 \`--broadcast "<提醒>"\` 或调 \`${swarmctlCmd} msg${baseFlags} --to "*" --text "..."\`；留意 \`Unread messages\`。`,
         `6. 异常停靠与接力：`,
         `   - 达 120 步上限或工具临时断连：保持 \`in_progress\`，简述进度并请回复「继续」；`,
         `   - 单会话策略拦截或上下文触顶需换新窗：(a) 若 \`swarmctl\` 可用则执行 \`swarmctl done${baseFlags} --task <id> --claim-token <ClaimToken> --status todo --summary "【检查点接力】..."\`；(b) 无论是否成功，立刻停手并在末尾输出标准交接块供自动开新窗续接：`,
@@ -611,6 +623,7 @@ export async function launchDesktopWorkers({
       isolationMode: w?.isolationMode ?? isolationMode,
       taskId: w?.taskId ?? null,
       taskTitle: w?.taskTitle ?? null,
+      platform,
     });
     return { name, role, prompt };
   });
@@ -635,11 +648,32 @@ export async function launchDesktopWorkers({
     };
   }
 
+  const cleanTargetPid = Number.isInteger(Number(targetPid)) && Number(targetPid) > 0 ? Number(targetPid) : null;
+  const payload = {
+    workers: prepared.map((w) => ({ name: w.name, prompt: w.prompt })),
+    autoSend: Boolean(autoSend),
+    autoRename: Boolean(autoRename),
+    requireTaskMode: Boolean(requireTaskMode),
+    returnToPreviousChat: Boolean(returnToPreviousChat),
+    projectBasename: project ? path.basename(project) : null,
+    projectPath: project ? path.resolve(project) : null,
+    ignoreKeyboardGuard: Boolean(ignoreKeyboardGuard),
+    dryRun: Boolean(dryRun),
+    ...(cleanTargetPid ? { targetPid: cleanTargetPid } : {}),
+    ...(targetBundleId ? { targetBundleId: String(targetBundleId) } : {}),
+    ...(targetAppPath ? { targetAppPath: String(targetAppPath) } : {}),
+  };
+
   if (platform !== "darwin") {
+    // Allow Phase-2 Windows UIA Bridge (127.0.0.1:56433) to proxy /launch-workers seamlessly when running.
+    if (platform === "win32" && !runBinary) {
+      const bridged = await tryLaunchViaAxBridge(payload, Math.max(55_000, prepared.length * 16_000));
+      if (bridged) return buildLauncherOutcome(bridged, prepared);
+    }
     return {
       ok: false,
       code: "UNSUPPORTED_PLATFORM",
-      message: `Auto-launching Gemini windows is only supported on macOS (current: ${platform}).`,
+      message: `Auto-launching Gemini windows requires macOS or a running local UIA Bridge (current: ${platform}).`,
       remediation: remediationForCode("UNSUPPORTED_PLATFORM"),
       returnedToPreviousChat: false,
       results: [],
@@ -659,21 +693,7 @@ export async function launchDesktopWorkers({
     };
   }
 
-  const cleanTargetPid = Number.isInteger(Number(targetPid)) && Number(targetPid) > 0 ? Number(targetPid) : null;
-  const payload = {
-    workers: prepared.map((w) => ({ name: w.name, prompt: w.prompt })),
-    autoSend: Boolean(autoSend),
-    autoRename: Boolean(autoRename),
-    requireTaskMode: Boolean(requireTaskMode),
-    returnToPreviousChat: Boolean(returnToPreviousChat),
-    projectBasename: project ? path.basename(project) : null,
-    projectPath: project ? path.resolve(project) : null,
-    ignoreKeyboardGuard: Boolean(ignoreKeyboardGuard),
-    dryRun: Boolean(dryRun),
-    ...(cleanTargetPid ? { targetPid: cleanTargetPid } : {}),
-    ...(targetBundleId ? { targetBundleId: String(targetBundleId) } : {}),
-    ...(targetAppPath ? { targetAppPath: String(targetAppPath) } : {}),
-  };
+
 
   const runner = runBinary || defaultRunBinary;
   const timeoutMs = Math.max(45_000, prepared.length * 16_000);
@@ -722,7 +742,7 @@ export async function launchManagerCloseoutWindow({
   platform = process.platform,
 }) {
   const cleanName = normalizeWorkerName(name || `${swarm}-mgr-1`);
-  const prompt = buildManagerCloseoutPrompt({ name: cleanName, project, swarm, briefing, reason });
+  const prompt = buildManagerCloseoutPrompt({ name: cleanName, project, swarm, briefing, reason, platform });
   const prepared = [{ name: cleanName, role: "manager", prompt }];
 
   if (dryRun && !runBinary) {
@@ -733,28 +753,6 @@ export async function launchManagerCloseoutWindow({
       remediation: null,
       returnedToPreviousChat: false,
       results: [{ name: cleanName, status: "dry_run", taskModeConfirmed: requireTaskMode, connectedFolderDetected: false, pasted: false, submitted: false, note: "Dry run only." }],
-      prompts: prepared,
-    };
-  }
-  if (platform !== "darwin") {
-    return {
-      ok: false,
-      code: "UNSUPPORTED_PLATFORM",
-      message: `Auto-launching Gemini windows is only supported on macOS (current: ${platform}).`,
-      remediation: remediationForCode("UNSUPPORTED_PLATFORM"),
-      returnedToPreviousChat: false,
-      results: [],
-      prompts: prepared,
-    };
-  }
-  if (!runBinary && !fs.existsSync(binPath)) {
-    return {
-      ok: false,
-      code: "LAUNCHER_BINARY_MISSING",
-      message: `Launcher binary not found at ${binPath}.`,
-      remediation: remediationForCode("LAUNCHER_BINARY_MISSING"),
-      returnedToPreviousChat: false,
-      results: [],
       prompts: prepared,
     };
   }
@@ -774,6 +772,33 @@ export async function launchManagerCloseoutWindow({
     ...(targetBundleId ? { targetBundleId: String(targetBundleId) } : {}),
     ...(targetAppPath ? { targetAppPath: String(targetAppPath) } : {}),
   };
+
+  if (platform !== "darwin") {
+    if (platform === "win32" && !runBinary) {
+      const bridged = await tryLaunchViaAxBridge(payload, 55_000);
+      if (bridged) return buildLauncherOutcome(bridged, prepared);
+    }
+    return {
+      ok: false,
+      code: "UNSUPPORTED_PLATFORM",
+      message: `Auto-launching Gemini windows requires macOS or a running local UIA Bridge (current: ${platform}).`,
+      remediation: remediationForCode("UNSUPPORTED_PLATFORM"),
+      returnedToPreviousChat: false,
+      results: [],
+      prompts: prepared,
+    };
+  }
+  if (!runBinary && !fs.existsSync(binPath)) {
+    return {
+      ok: false,
+      code: "LAUNCHER_BINARY_MISSING",
+      message: `Launcher binary not found at ${binPath}.`,
+      remediation: remediationForCode("LAUNCHER_BINARY_MISSING"),
+      returnedToPreviousChat: false,
+      results: [],
+      prompts: prepared,
+    };
+  }
 
   const runner = runBinary || defaultRunBinary;
   const r = await runner(binPath, ["--launch"], JSON.stringify(payload), 45_000);

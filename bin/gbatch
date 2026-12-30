@@ -42,7 +42,11 @@ DEFAULT_IGNORES = (
     "Cargo.lock",
 )
 
-RG_BIN = "/opt/homebrew/bin/rg" if Path("/opt/homebrew/bin/rg").is_file() else shutil.which("rg")
+RG_BIN = (
+    "/opt/homebrew/bin/rg"
+    if os.name != "nt" and Path("/opt/homebrew/bin/rg").is_file()
+    else shutil.which("rg")
+)
 
 
 def _parse_read_spec(spec: str, default_max: int) -> tuple[str, int | None, int | None]:
@@ -141,7 +145,7 @@ def cmd_refs(args: argparse.Namespace) -> int:
                 cmd.extend(["--glob", g])
         cmd.append(args.pattern)
         cmd.extend(scopes)
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=args.timeout)
         if proc.returncode not in (0, 1):
             print(proc.stderr.strip(), file=sys.stderr)
             return proc.returncode
@@ -472,6 +476,8 @@ def _run_one_check(
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
         dt = time.monotonic() - t0
@@ -548,11 +554,27 @@ def cmd_check(args: argparse.Namespace) -> int:
     return overall_rc
 
 
+def _resolve_powershell_bin() -> str | None:
+    return shutil.which("powershell") or shutil.which("pwsh")
+
+
 def _resolve_vision_bin() -> Path:
     env_bin = os.environ.get("GBATCH_VISION_BIN")
     if env_bin:
         return Path(env_bin)
     here = Path(__file__).resolve().parent
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        candidates = [
+            here / "gbatch-vision.exe",
+            here / "gbatch-vision.ps1",
+            local_app / "gemini-forge" / "bin" / "gbatch-vision.exe",
+            local_app / "gemini-forge" / "bin" / "gbatch-vision.ps1",
+        ]
+        for c in candidates:
+            if c.is_file():
+                return c
+        return candidates[1]
     candidates = [
         here / "gbatch-vision",
         Path("/opt/homebrew/lib/gemini-mcp/bin/gbatch-vision"),
@@ -567,19 +589,77 @@ def _resolve_vision_bin() -> Path:
 VISION_BIN = _resolve_vision_bin()
 
 
+def _probe_image_dimensions_pure(resolved: str) -> tuple[int, int]:
+    """Cross-platform pure-Python image dimension reader for PNG/GIF/BMP/JPEG."""
+    try:
+        with open(resolved, "rb") as fh:
+            head = fh.read(65536)
+    except OSError:
+        return 0, 0
+    if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
+        return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+    if len(head) >= 10 and head[:6] in (b"GIF87a", b"GIF89a"):
+        return int.from_bytes(head[6:8], "little"), int.from_bytes(head[8:10], "little")
+    if len(head) >= 26 and head[:2] == b"BM":
+        w = int.from_bytes(head[18:22], "little", signed=True)
+        h = abs(int.from_bytes(head[22:26], "little", signed=True))
+        return max(0, w), max(0, h)
+    if len(head) >= 4 and head[:2] == b"\xff\xd8":
+        idx = 2
+        n = len(head)
+        while idx + 9 < n:
+            if head[idx] != 0xFF:
+                idx += 1
+                continue
+            marker = head[idx + 1]
+            idx += 2
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if idx + 2 > n:
+                break
+            seg_len = int.from_bytes(head[idx : idx + 2], "big")
+            if seg_len < 2:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if idx + 7 <= n:
+                    h = int.from_bytes(head[idx + 3 : idx + 5], "big")
+                    w = int.from_bytes(head[idx + 5 : idx + 7], "big")
+                    return w, h
+                break
+            idx += seg_len
+    return 0, 0
+
+
+def _build_vision_cmd(vision_bin: Path, resolved: str, no_ocr: bool, fast: bool, max_lines: int) -> list[str] | None:
+    if vision_bin.suffix.lower() == ".ps1":
+        if not vision_bin.is_file():
+            return None
+        ps = _resolve_powershell_bin()
+        if not ps:
+            return None
+        cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(vision_bin), "--max-lines", str(max_lines)]
+    else:
+        if not vision_bin.is_file():
+            return None
+        if os.name != "nt" and not os.access(vision_bin, os.X_OK):
+            return None
+        cmd = [str(vision_bin), "--max-lines", str(max_lines)]
+    if no_ocr:
+        cmd.append("--no-ocr")
+    if fast:
+        cmd.append("--fast")
+    cmd.append(resolved)
+    return cmd
+
+
 def _inspect_one_image(img_path: str, no_ocr: bool, fast: bool, max_lines: int, timeout: int) -> dict[str, Any]:
     resolved = os.path.abspath(img_path)
     if not os.path.exists(resolved):
         return {"path": img_path, "ok": False, "error": "file not found"}
-    if VISION_BIN.is_file() and os.access(VISION_BIN, os.X_OK):
-        cmd = [str(VISION_BIN), "--max-lines", str(max_lines)]
-        if no_ocr:
-            cmd.append("--no-ocr")
-        if fast:
-            cmd.append("--fast")
-        cmd.append(resolved)
+    vision_cmd = _build_vision_cmd(VISION_BIN, resolved, no_ocr, fast, max_lines)
+    if vision_cmd:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(vision_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
             raw = (proc.stdout or "").strip()
             if raw:
                 arr = json.loads(raw)
@@ -592,34 +672,39 @@ def _inspect_one_image(img_path: str, no_ocr: bool, fast: bool, max_lines: int, 
             return {"path": img_path, "ok": False, "error": f"timeout after {timeout}s"}
         except Exception as exc:
             return {"path": img_path, "ok": False, "error": str(exc)}
-    # Fallback when native vision binary is unavailable: basic sips metadata
-    try:
-        proc = subprocess.run(
-            ["sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "format", resolved],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        w = h = 0
-        for ln in proc.stdout.splitlines():
-            if "pixelWidth:" in ln:
-                w = int(ln.split(":", 1)[1].strip())
-            elif "pixelHeight:" in ln:
-                h = int(ln.split(":", 1)[1].strip())
-        return {
-            "path": img_path,
-            "ok": w > 0 and h > 0,
-            "width": w,
-            "height": h,
-            "file_bytes": os.path.getsize(resolved),
-            "theme": "unknown",
-            "blank_screen": False,
-            "ocr_count": 0,
-            "ocr_lines": [],
-            "error": None if (w > 0 and h > 0) else "gbatch-vision binary missing and sips failed",
-        }
-    except Exception as exc:
-        return {"path": img_path, "ok": False, "error": str(exc)}
+    # Fallback when native vision engine is unavailable: macOS sips or cross-platform header parser
+    w = h = 0
+    if os.name != "nt" and shutil.which("sips"):
+        try:
+            proc = subprocess.run(
+                ["sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "format", resolved],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            for ln in proc.stdout.splitlines():
+                if "pixelWidth:" in ln:
+                    w = int(ln.split(":", 1)[1].strip())
+                elif "pixelHeight:" in ln:
+                    h = int(ln.split(":", 1)[1].strip())
+        except Exception:
+            w = h = 0
+    if w <= 0 or h <= 0:
+        w, h = _probe_image_dimensions_pure(resolved)
+    return {
+        "path": img_path,
+        "ok": w > 0 and h > 0,
+        "width": w,
+        "height": h,
+        "file_bytes": os.path.getsize(resolved),
+        "theme": "unknown",
+        "blank_screen": False,
+        "ocr_count": 0,
+        "ocr_lines": [],
+        "error": None if (w > 0 and h > 0) else "gbatch-vision engine unavailable and image header decode failed",
+    }
 
 
 def cmd_image(args: argparse.Namespace) -> int:
@@ -686,8 +771,10 @@ def cmd_image(args: argparse.Namespace) -> int:
 # Name-based, NOT type-resolved: same-name symbols in different modules are not
 # disambiguated (check the import origin; use an LSP for type-resolved references).
 # ---------------------------------------------------------------------------
-SG_BIN = next(
-    (p for p in ("/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep") if Path(p).is_file()), None
+SG_BIN = (
+    next((p for p in ("/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep") if Path(p).is_file()), None)
+    if os.name != "nt"
+    else None
 ) or shutil.which("ast-grep")
 
 _TS_DEF_KINDS = (
@@ -755,7 +842,7 @@ def _sg_scan(rules_text: str, scopes: list[str], timeout: int) -> tuple[list[dic
     for g in _SG_IGNORE_GLOBS:
         cmd += ["--globs", g]
     try:
-        proc = subprocess.run([*cmd, *scopes], capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run([*cmd, *scopes], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, f"ast-grep timed out after {timeout}s; narrow --scope"
     finally:
@@ -936,7 +1023,7 @@ def _batch_step_argv(kind: str, spec: Any) -> tuple[list[str] | None, str | None
         cmd = spec.get("cmd") if isinstance(spec, dict) else spec
         if not isinstance(cmd, str) or not cmd.strip():
             return None, None, "run: empty command"
-        return ["/bin/bash", "-c", cmd], None, f"run {cmd[:120]}"
+        return _shell_run_argv(cmd), None, f"run {cmd[:120]}"
     if kind == "patch":
         opts = spec if isinstance(spec, dict) and "edits" in spec else {"edits": spec}
         edits = opts.get("edits")
@@ -975,7 +1062,7 @@ def _run_batch_step(idx: int, step: Any, cwd: str | None, timeout: int, max_outp
     if argv is None:
         return 2, f"=== [{idx}] INVALID {label} ==="
     try:
-        proc = subprocess.run(argv, cwd=cwd, input=stdin_text, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(argv, cwd=cwd, input=stdin_text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         rc = proc.returncode
         out = "\n".join(x for x in (proc.stdout.rstrip(), proc.stderr.rstrip()) if x)
     except subprocess.TimeoutExpired:
@@ -1127,7 +1214,28 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _shell_run_argv(cmd: str, is_windows: bool | None = None) -> list[str]:
+    win = (os.name == "nt") if is_windows is None else is_windows
+    custom_shell = os.environ.get("GBATCH_SHELL", "").strip()
+    if custom_shell:
+        if win and custom_shell.lower().endswith(("powershell.exe", "powershell", "pwsh.exe", "pwsh")):
+            return [custom_shell, "-NoProfile", "-NonInteractive", "-Command", cmd]
+        if win and custom_shell.lower().endswith(("cmd.exe", "cmd")):
+            return [custom_shell, "/c", cmd]
+        return [custom_shell, "-c", cmd]
+    if win:
+        ps = shutil.which("pwsh") or shutil.which("powershell")
+        if ps:
+            return [ps, "-NoProfile", "-NonInteractive", "-Command", cmd]
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", cmd]
+    return ["/bin/bash", "-c", cmd]
+
+
 def main() -> int:
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args()
     return args.func(args)
 

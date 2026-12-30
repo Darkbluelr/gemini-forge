@@ -9,8 +9,26 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+function resolveDefaultLogDir() {
+  if (process.platform === "win32") {
+    const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    const roamingApp = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+    const candidates = [
+      path.join(localApp, "Google", "Gemini", "Logs"),
+      path.join(localApp, "Gemini", "Logs"),
+      path.join(localApp, "Google", "GeminiDesktop", "Logs"),
+      path.join(roamingApp, "Google", "Gemini", "Logs"),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return candidates[0];
+  }
+  return path.join(os.homedir(), "Library", "Caches", "com.google.GeminiMacOS", "Logs");
+}
+
 const args = process.argv.slice(2);
-let logDir = path.join(os.homedir(), "Library", "Caches", "com.google.GeminiMacOS", "Logs");
+let logDir = resolveDefaultLogDir();
 let minutes = 0;
 
 for (let i = 0; i < args.length; i++) {
@@ -24,6 +42,9 @@ for (let i = 0; i < args.length; i++) {
 
 if (!fs.existsSync(logDir)) {
   console.error(`❌ 未找到 Gemini Desktop App 日志目录: ${logDir}`);
+  if (process.platform === "win32") {
+    console.error("💡 Windows 端可通过 --dir <实际日志目录> 手动指定（可先运行 windows\\probe-gemini-uia.ps1 探测日志路径）。");
+  }
   process.exit(1);
 }
 

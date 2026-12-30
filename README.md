@@ -15,6 +15,8 @@
 
 > 官方 Gemini Desktop App 自带旗舰模型与充裕订阅额度，但默认用于中大型项目编码时，受限于串行工具派发、读文件走云端上传、大仓搜索超时、缺少多窗并行协同以及频繁审批中断，体验与 **Antigravity / Claude Code / Codex** 等专业编码 Agent 存在明显代差。  
 > **Gemini Forge** 基于对 `diagnostic*.log` 诊断日志的定量剖析与 **5,000+ 次生产级工具调用** 实测，用一套纯本地开源工具链补齐这些短板——**既可轻量单窗当编码主力，也可按需开启多窗并行与 0%→100% 自动调度闭环**。
+>
+> **Windows 用户**：阶段一（`gbatch` + Windows WinRT 离线 OCR + `swarmctl` + 实时 Web 看板）已就绪，请查看 [`windows/README.md`](./windows/README.md) 使用 `.\scripts\install.ps1` 安装；阶段二（`GeminiUIABridge` 后台审批与全自动闭环）的 UIA 探针与契约见 [`windows/BRIDGE-CONTRACT.md`](./windows/BRIDGE-CONTRACT.md)。
 
 ---
 

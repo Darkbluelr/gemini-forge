@@ -11,6 +11,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import {
   DEFAULT_LAUNCHER_BIN,
   HARD_MAX_WORKERS,
+  buildManagerCloseoutPrompt,
+  buildManagerPrompt,
   buildWorkerLaunchPrompt,
   detectRunningGeminiInstances,
   formatLaunchOutcome,
@@ -487,6 +489,30 @@ if (process.platform === "darwin" && fs.existsSync(DEFAULT_LAUNCHER_BIN)) {
     assert.match(titledPrompt, /一窗一任务铁律/);
     assert.match(titledPrompt, /--takeover/);
     assert.doesNotMatch(titledPrompt, /允许顺手再认领/, "must never invite worker to claim a 2nd task");
+
+    // Cross-platform Windows prompt generation: must use PATH commands (`swarmctl`/`gbatch`), never `/opt/homebrew/bin/`
+    const winWorkerPrompt = buildWorkerLaunchPrompt({
+      name: "win-w1",
+      role: "worker",
+      project: "C:\\Users\\dev\\my-app",
+      swarm: "win_test",
+      mode: "cli",
+      taskId: 3,
+      taskTitle: "[T03] Win port",
+      platform: "win32",
+    });
+    assert.doesNotMatch(winWorkerPrompt, /\/opt\/homebrew\/bin\//);
+    assert.match(winWorkerPrompt, /`swarmctl claim/);
+    assert.match(winWorkerPrompt, /`gbatch`/);
+    assert.match(winWorkerPrompt, /^【T03】my-app T03 /);
+
+    const winMgrPrompt = buildManagerPrompt({ project: "C:\\Users\\dev\\my-app", swarm: "win_test", platform: "win32" });
+    assert.doesNotMatch(winMgrPrompt, /\/opt\/homebrew\/bin\//);
+    assert.match(winMgrPrompt, /swarmctl join/);
+
+    const winCloseoutPrompt = buildManagerCloseoutPrompt({ project: "C:\\Users\\dev\\my-app", swarm: "win_test", platform: "win32" });
+    assert.doesNotMatch(winCloseoutPrompt, /\/opt\/homebrew\/bin\//);
+    assert.match(winCloseoutPrompt, /`swarmctl finish/);
 
     console.log("launcher & host CLI tests passed");
   } finally {
